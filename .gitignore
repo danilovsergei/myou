@@ -1,0 +1,13 @@
+.dart_tool/
+.packages
+build/
+pubspec.lock
+*.apk
+server/bin/myou-proxy-server
+server/*.log
+client/.flutter-plugins
+client/.flutter-plugins-dependencies
+client/.idea/
+client/android/.gradle/
+client/android/local.properties
+client/android/app/src/main/jniLibs/

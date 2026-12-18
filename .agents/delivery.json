@@ -1,0 +1,51 @@
+{
+  "prod_regexes": [
+    "^client/lib/.*\\.dart$",
+    "^client/packages/.*/lib/.*\\.dart$",
+    "^server/(lib|bin)/.*\\.dart$"
+  ],
+  "test_regexes": [
+    "^client/test/.*\\.dart$",
+    "^client/integration_test/.*\\.dart$",
+    "^server/test/.*\\.dart$"
+  ],
+  "ignored_regexes": [
+    "(^|/)\\.dart_tool/",
+    "(^|/)__pycache__/",
+    "\\.pyc$"
+  ],
+  "high_risk_path_regexes": [
+    "\\.sql$",
+    "(^|/)migrations/",
+    "\\.(keystore|jks)$",
+    "^server/start_server\\.sh$",
+    "^client/download_mpv_v41\\.sh$",
+    "^\\.github/workflows/"
+  ],
+  "artifact_checks": [
+    {
+      "name": "myou-proxy-server",
+      "source_match": "^server/(lib|bin)/.*\\.dart$",
+      "artifact_path": "server/bin/myou-proxy-server",
+      "hint": "Run /home/geonix/Build/flutter/bin/dart compile exe server/bin/main.dart -o server/bin/myou-proxy-server (or restart ./server/start_server.sh)."
+    },
+    {
+      "name": "android-release-apk",
+      "source_match": "^client/(lib|packages/.*/lib)/.*\\.dart$",
+      "artifact_path": "client/build/app/outputs/flutter-apk/app-release.apk",
+      "hint": "Run (cd client && /home/geonix/Build/flutter/bin/flutter build apk --release)"
+    }
+  ],
+  "suites": [
+    {
+      "name": "client",
+      "match": "^client/",
+      "command": "cd client && /home/geonix/Build/flutter/bin/flutter test"
+    },
+    {
+      "name": "server",
+      "match": "^server/",
+      "command": "cd server && /home/geonix/Build/flutter/bin/dart test"
+    }
+  ]
+}
