@@ -2,6 +2,37 @@ import 'package:flutter/material.dart';
 
 import '../models/video_models.dart';
 
+/// YouTube-style red watch-progress bar pinned along the bottom edge of a thumbnail.
+class VideoWatchProgressBar extends StatelessWidget {
+  final RecommendedVideo video;
+
+  const VideoWatchProgressBar({super.key, required this.video});
+
+  @override
+  Widget build(BuildContext context) {
+    final pct = video.watchedPercent;
+    if (video.isLive || pct == null || pct <= 0) {
+      return const SizedBox.shrink();
+    }
+    final factor = pct.clamp(1, 100) / 100.0;
+    return Positioned(
+      key: Key('video_progress_bar_${video.id}'),
+      left: 0,
+      right: 0,
+      bottom: 0,
+      height: 3.5,
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.30)),
+        child: FractionallySizedBox(
+          alignment: Alignment.centerLeft,
+          widthFactor: factor,
+          child: const ColoredBox(color: Color(0xFFFF0033)),
+        ),
+      ),
+    );
+  }
+}
+
 /// Shared YouTube-style video card displaying 16:9 thumbnail, duration/live badge, title,
 /// and optional author channel row.
 class VideoThumbnailCard extends StatelessWidget {
@@ -68,6 +99,7 @@ class VideoThumbnailCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                VideoWatchProgressBar(video: video),
               ],
             ),
           ),

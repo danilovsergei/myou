@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/video_models.dart';
 import 'tv_focusable.dart';
+import 'video_thumbnail_card.dart';
 
 /// Shared thumbnail with bottom-right duration or LIVE badge for related video cards.
 class _RelatedThumbnail extends StatelessWidget {
@@ -54,6 +55,7 @@ class _RelatedThumbnail extends StatelessWidget {
                   ),
                 ),
               ),
+            VideoWatchProgressBar(video: video),
           ],
         ),
       ),

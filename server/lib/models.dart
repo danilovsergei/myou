@@ -10,6 +10,8 @@ class RecommendedVideo {
   final bool isLive;
   final int? uploadTimestamp;
   final String uploadDate;
+  final int? watchedPercent;
+  final int? resumePositionSeconds;
 
   const RecommendedVideo({
     required this.id,
@@ -22,6 +24,8 @@ class RecommendedVideo {
     this.isLive = false,
     this.uploadTimestamp,
     this.uploadDate = '',
+    this.watchedPercent,
+    this.resumePositionSeconds,
   });
 
   Map<String, dynamic> toJson() => {
@@ -35,6 +39,8 @@ class RecommendedVideo {
         'isLive': isLive,
         'uploadTimestamp': uploadTimestamp,
         'uploadDate': uploadDate,
+        'watchedPercent': watchedPercent,
+        'resumePositionSeconds': resumePositionSeconds,
       };
 }
 

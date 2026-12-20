@@ -153,7 +153,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
 
-    final initialPos = widget.initialPosition;
+    final initialPos = widget.initialPosition ?? widget.video.effectiveResumePosition;
     final hasInitialPos = initialPos != null && initialPos > Duration.zero;
     _position = hasInitialPos ? initialPos : _backend.position;
     _duration = widget.video.durationSeconds != null

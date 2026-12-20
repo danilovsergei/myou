@@ -9,6 +9,8 @@ class RecommendedVideo {
   final bool isLive;
   final int? uploadTimestamp;
   final String uploadDate;
+  final int? watchedPercent;
+  final int? resumePositionSeconds;
 
   const RecommendedVideo({
     required this.id,
@@ -21,9 +23,28 @@ class RecommendedVideo {
     this.isLive = false,
     this.uploadTimestamp,
     this.uploadDate = '',
+    this.watchedPercent,
+    this.resumePositionSeconds,
   });
 
+  /// Returns a safe initial playback position from YouTube watch progress,
+  /// or `null` for live, unwatched, or nearly-finished videos.
+  Duration? get effectiveResumePosition {
+    if (isLive) return null;
+    if (watchedPercent != null && watchedPercent! >= 95) return null;
+    final sec = resumePositionSeconds;
+    if (sec == null || sec <= 0) return null;
+    final dur = durationSeconds;
+    if (dur != null && dur > 0 && sec >= dur - 5) return null;
+    return Duration(seconds: sec);
+  }
+
   factory RecommendedVideo.fromJson(Map<String, dynamic> json) {
+    final rawPercent = (json['watchedPercent'] as num?)?.round();
+    final watchedPercent =
+        (rawPercent != null && rawPercent > 0) ? rawPercent.clamp(1, 100) : null;
+    final rawResume = (json['resumePositionSeconds'] as num?)?.round();
+    final resumePositionSeconds = (rawResume != null && rawResume > 0) ? rawResume : null;
     return RecommendedVideo(
       id: (json['id'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
@@ -35,6 +56,8 @@ class RecommendedVideo {
       isLive: json['isLive'] == true,
       uploadTimestamp: (json['uploadTimestamp'] as num?)?.toInt(),
       uploadDate: (json['uploadDate'] ?? '').toString(),
+      watchedPercent: watchedPercent,
+      resumePositionSeconds: resumePositionSeconds,
     );
   }
 }
@@ -213,8 +236,11 @@ String formatUploadDate(String rawYyyymmdd) {
   return '${_uploadMonths[month - 1]} $day, $year';
 }
 
+final RegExp _relativeAgoRegex = RegExp(r'\bago\b', caseSensitive: false);
+
 /// Formats a video upload time relative to [now] in YouTube style (e.g. `2 days ago`).
-/// Prefers [uploadTimestamp] (Unix seconds) and falls back to [uploadDate] (`YYYYMMDD`).
+/// Prefers [uploadTimestamp] (Unix seconds), then [uploadDate] (`YYYYMMDD`),
+/// and passes through pre-formatted relative strings from Innertube (e.g. `11 hours ago`).
 String formatRelativeUploadTime({
   int? uploadTimestamp,
   String uploadDate = '',
@@ -228,6 +254,11 @@ String formatRelativeUploadTime({
     if (parts != null) {
       final (year, month, day) = parts;
       uploadedAt = DateTime.utc(year, month, day);
+    } else {
+      final trimmed = uploadDate.trim();
+      if (trimmed.isNotEmpty && _relativeAgoRegex.hasMatch(trimmed)) {
+        return trimmed;
+      }
     }
   }
   if (uploadedAt == null) return '';

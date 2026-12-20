@@ -292,7 +292,9 @@ print(json.dumps({
 class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
   static const String _origin = 'https://www.youtube.com';
   static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
+  static const String _browseUrl = 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
   static const String _clientVersion = '2.20261201.00.00';
+  static const int _maxBrowseContinuationPages = 4;
   static const String _defaultUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   static final RegExp _relativeDateRegex = RegExp(r'\bago\b', caseSensitive: false);
@@ -340,15 +342,23 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     return _attemptFetch(videoId, limit: safeLimit);
   }
 
-  Future<List<RecommendedVideo>> _attemptFetch(
-    String videoId, {
-    required int limit,
+  static const Map<String, dynamic> _clientContext = {
+    'client': {
+      'clientName': 'WEB',
+      'clientVersion': _clientVersion,
+      'hl': 'en',
+      'gl': 'US',
+    },
+  };
+
+  Map<String, String> _buildHeaders({
+    required String referer,
     YouTubeCookieSnapshot? cookies,
-  }) async {
-    final headers = <String, String>{
+  }) {
+    return <String, String>{
       'Content-Type': 'application/json',
       'Origin': _origin,
-      'Referer': '$_origin/watch?v=$videoId',
+      'Referer': referer,
       'User-Agent': (cookies != null && cookies.userAgent.isNotEmpty)
           ? cookies.userAgent
           : _defaultUserAgent,
@@ -356,16 +366,17 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       if (cookies != null && cookies.sapisid.isNotEmpty)
         'Authorization': buildSapisidHash(cookies.sapisid, origin: _origin),
     };
+  }
+
+  Future<List<RecommendedVideo>> _attemptFetch(
+    String videoId, {
+    required int limit,
+    YouTubeCookieSnapshot? cookies,
+  }) async {
+    final headers = _buildHeaders(referer: '$_origin/watch?v=$videoId', cookies: cookies);
     final body = jsonEncode({
       'videoId': videoId,
-      'context': {
-        'client': {
-          'clientName': 'WEB',
-          'clientVersion': _clientVersion,
-          'hl': 'en',
-          'gl': 'US',
-        },
-      },
+      'context': _clientContext,
     });
 
     final resp = await _postJson(Uri.parse(_nextUrl), headers, body);
@@ -398,6 +409,169 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     final resp = await req.close().timeout(timeout);
     final text = await utf8.decodeStream(resp).timeout(timeout);
     return (statusCode: resp.statusCode, body: text);
+  }
+
+  /// Fetches authenticated Home recommendations via YouTube Innertube
+  /// `/youtubei/v1/browse` (`FEwhat_to_watch`) so watch progress and resume
+  /// timestamps are included. Returns an empty list if cookies are unavailable.
+  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async {
+    final provider = cookieProvider;
+    if (provider == null) return const [];
+    final snapshot = await provider.getCookies();
+    if (snapshot == null || snapshot.cookieHeader.isEmpty) {
+      return const [];
+    }
+
+    final safeLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
+    final headers = _buildHeaders(referer: '$_origin/', cookies: snapshot);
+
+    final seen = <String>{};
+    final out = <RecommendedVideo>[];
+    final usedTokens = <String>{};
+    String? continuationToken;
+
+    for (var page = 0; page <= _maxBrowseContinuationPages && out.length < safeLimit; page++) {
+      final payload = <String, dynamic>{
+        if (continuationToken == null)
+          'browseId': 'FEwhat_to_watch'
+        else
+          'continuation': continuationToken,
+        'context': _clientContext,
+      };
+
+      final ({int statusCode, String body}) resp;
+      final dynamic decoded;
+      try {
+        resp = await _postJson(Uri.parse(_browseUrl), headers, jsonEncode(payload));
+        if (resp.statusCode != HttpStatus.ok) {
+          final msg = 'Innertube /browse HTTP ${resp.statusCode} (page=$page)';
+          logger?.call('[RECS] $msg');
+          throw HttpException(msg);
+        }
+        decoded = jsonDecode(resp.body);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('Innertube /browse returned non-object JSON');
+        }
+      } catch (e) {
+        if (page > 0 && out.isNotEmpty) {
+          logger?.call('[RECS] Continuation page $page failed ($e); returning ${out.length} videos');
+          break;
+        }
+        rethrow;
+      }
+      final parsed = parseBrowseRecommendationsResponse(decoded, limit: safeLimit);
+      var added = 0;
+      for (final video in parsed.videos) {
+        if (out.length >= safeLimit) break;
+        if (seen.add(video.id)) {
+          out.add(video);
+          added++;
+        }
+      }
+      final nextToken = parsed.continuationToken;
+      if (added == 0 ||
+          nextToken == null ||
+          nextToken.isEmpty ||
+          !usedTokens.add(nextToken)) {
+        break;
+      }
+      continuationToken = nextToken;
+    }
+
+    return out;
+  }
+
+  /// Normalizes YouTube watch progress for thumbnail display and playback resume.
+  static ({int? watchedPercent, int? resumePositionSeconds}) normalizeWatchProgress({
+    required bool isLive,
+    int? rawPercent,
+    int? rawStartSeconds,
+    int? durationSeconds,
+  }) {
+    if (isLive) {
+      return (watchedPercent: null, resumePositionSeconds: null);
+    }
+    final percent = (rawPercent != null && rawPercent > 0)
+        ? (rawPercent > 100 ? 100 : rawPercent)
+        : null;
+
+    int? candidate;
+    if (rawStartSeconds != null && rawStartSeconds > 0) {
+      candidate = rawStartSeconds;
+    } else if (percent != null &&
+        percent < 95 &&
+        durationSeconds != null &&
+        durationSeconds > 0) {
+      candidate = ((durationSeconds * percent) / 100).round();
+    }
+
+    int? resumeSec = candidate;
+    if (resumeSec != null &&
+        (resumeSec <= 0 ||
+            (percent != null && percent >= 95) ||
+            (durationSeconds != null &&
+                durationSeconds > 0 &&
+                resumeSec >= durationSeconds - 5))) {
+      resumeSec = null;
+    }
+
+    return (watchedPercent: percent, resumePositionSeconds: resumeSec);
+  }
+
+  /// Parses video items and continuation token from YouTube `/youtubei/v1/browse` JSON.
+  static ({List<RecommendedVideo> videos, String? continuationToken})
+      parseBrowseRecommendationsResponse(
+    Map<String, dynamic> data, {
+    int limit = 30,
+  }) {
+    final rawItems = <dynamic>[];
+    final tabs = _asList(_asMap(_asMap(data['contents'])['twoColumnBrowseResultsRenderer'])['tabs']);
+    for (final rawTab in tabs) {
+      final tr = _asMap(_asMap(rawTab)['tabRenderer']);
+      if (tr['selected'] == true) {
+        rawItems.addAll(_asList(_asMap(_asMap(tr['content'])['richGridRenderer'])['contents']));
+        break;
+      }
+    }
+    for (final rawAction in _asList(data['onResponseReceivedActions'])) {
+      final action = _asMap(_asMap(rawAction)['appendContinuationItemsAction']);
+      rawItems.addAll(_asList(action['continuationItems']));
+    }
+
+    final seen = <String>{};
+    final out = <RecommendedVideo>[];
+    String? continuationToken;
+
+    for (final raw in rawItems) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('continuationItemRenderer')) {
+        final token = (_asMap(
+          _asMap(_asMap(entry['continuationItemRenderer'])['continuationEndpoint'])[
+              'continuationCommand'],
+        )['token'] ??
+                '')
+            .toString()
+            .trim();
+        if (token.isNotEmpty) continuationToken ??= token;
+        continue;
+      }
+      if (out.length >= limit) continue;
+
+      final content = _asMap(entry['richItemRenderer'])['content'];
+      final itemMap = content is Map<String, dynamic> ? content : entry;
+      RecommendedVideo? parsed;
+      if (itemMap.containsKey('lockupViewModel')) {
+        parsed = _parseLockupViewModel(_asMap(itemMap['lockupViewModel']));
+      } else if (itemMap.containsKey('videoRenderer')) {
+        parsed = _parseVideoRenderer(_asMap(itemMap['videoRenderer']), preferOwnerText: true);
+      }
+      if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
+        continue;
+      }
+      out.add(parsed);
+    }
+
+    return (videos: out, continuationToken: continuationToken);
   }
 
   /// Parses related video items from YouTube `/youtubei/v1/next` JSON.
@@ -477,24 +651,54 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
 
     String badgeText = '';
     var isLive = false;
+    int? rawPercent;
     for (final overlay in _asList(thumbVm['overlays'])) {
-      final badges = _asList(_asMap(_asMap(overlay)['thumbnailBottomOverlayViewModel'])['badges']);
-      for (final b in badges) {
-        final bvm = _asMap(_asMap(b)['thumbnailBadgeViewModel']);
-        final text = (bvm['text'] ?? '').toString().trim();
-        final style = (bvm['badgeStyle'] ?? '').toString();
-        if (text.isNotEmpty) {
-          badgeText = text;
-          if (style.contains('LIVE') || text.toUpperCase() == 'LIVE') {
-            isLive = true;
+      final overlayMap = _asMap(overlay);
+      final bottom = _asMap(overlayMap['thumbnailBottomOverlayViewModel']);
+      if (rawPercent == null) {
+        final progressVm = _asMap(_asMap(bottom['progressBar'])['thumbnailOverlayProgressBarViewModel']);
+        final directProgressVm = _asMap(overlayMap['thumbnailOverlayProgressBarViewModel']);
+        final pctNum = progressVm['startPercent'] ?? directProgressVm['startPercent'];
+        if (pctNum is num) rawPercent = pctNum.round();
+      }
+      if (badgeText.isEmpty) {
+        final badges = _asList(bottom['badges']);
+        for (final b in badges) {
+          final bvm = _asMap(_asMap(b)['thumbnailBadgeViewModel']);
+          final text = (bvm['text'] ?? '').toString().trim();
+          final style = (bvm['badgeStyle'] ?? '').toString();
+          if (text.isNotEmpty) {
+            badgeText = text;
+            if (style.contains('LIVE') || text.toUpperCase() == 'LIVE') {
+              isLive = true;
+            }
+            break;
           }
-          break;
         }
       }
-      if (badgeText.isNotEmpty) break;
     }
 
+    final onTapWatch = _asMap(
+      _asMap(
+        _asMap(_asMap(vm['rendererContext'])['commandContext'])['onTap'],
+      )['innertubeCommand'],
+    )['watchEndpoint'];
+    final inlineWatch = _asMap(
+      _asMap(
+        _asMap(_asMap(vm['itemPlayback'])['inlinePlayerData'])['onSelect'],
+      )['innertubeCommand'],
+    )['watchEndpoint'];
+    final startNum =
+        _asMap(onTapWatch)['startTimeSeconds'] ?? _asMap(inlineWatch)['startTimeSeconds'];
+    final rawStartSeconds = startNum is num ? startNum.round() : null;
+
     final durationSeconds = isLive ? null : parseDurationText(badgeText);
+    final progress = normalizeWatchProgress(
+      isLive: isLive,
+      rawPercent: rawPercent,
+      rawStartSeconds: rawStartSeconds,
+      durationSeconds: durationSeconds,
+    );
     return RecommendedVideo(
       id: videoId,
       title: title,
@@ -505,19 +709,30 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       durationText: isLive ? 'LIVE' : badgeText,
       isLive: isLive,
       uploadDate: uploadDate,
+      watchedPercent: progress.watchedPercent,
+      resumePositionSeconds: progress.resumePositionSeconds,
     );
   }
 
-  static RecommendedVideo? _parseCompactVideoRenderer(Map<String, dynamic> r) {
+  static RecommendedVideo? _parseCompactVideoRenderer(Map<String, dynamic> r) =>
+      _parseVideoRenderer(r, preferOwnerText: false);
+
+  static RecommendedVideo? _parseVideoRenderer(
+    Map<String, dynamic> r, {
+    required bool preferOwnerText,
+  }) {
     final videoId = (r['videoId'] ?? '').toString().trim();
     if (videoId.isEmpty) return null;
 
     final title = _extractText(r['title']);
     if (title.isEmpty) return null;
 
-    final bylineRuns = _asList(_asMap(r['shortBylineText'])['runs']);
+    final bylineNode = preferOwnerText
+        ? (r['ownerText'] ?? r['shortBylineText'])
+        : (r['shortBylineText'] ?? r['ownerText']);
+    final bylineRuns = _asList(_asMap(bylineNode)['runs']);
     final firstRun = bylineRuns.isNotEmpty ? _asMap(bylineRuns.first) : const <String, dynamic>{};
-    final channel = (firstRun['text'] ?? _extractText(r['shortBylineText'])).toString().trim();
+    final channel = (firstRun['text'] ?? _extractText(bylineNode)).toString().trim();
     final channelId = (_asMap(_asMap(firstRun['navigationEndpoint'])['browseEndpoint'])['browseId'] ?? '')
         .toString();
 
@@ -530,6 +745,24 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     final durationSeconds = isLive ? null : parseDurationText(lengthText);
     final uploadDate = _extractText(r['publishedTimeText']).replaceAll('\u00a0', ' ');
 
+    int? rawPercent;
+    for (final overlay in _asList(r['thumbnailOverlays'])) {
+      final resumeRenderer = _asMap(_asMap(overlay)['thumbnailOverlayResumePlaybackRenderer']);
+      final pctNum = resumeRenderer['percentDurationWatched'];
+      if (pctNum is num) {
+        rawPercent = pctNum.round();
+        break;
+      }
+    }
+    final startNum = _asMap(_asMap(r['navigationEndpoint'])['watchEndpoint'])['startTimeSeconds'];
+    final rawStartSeconds = startNum is num ? startNum.round() : null;
+    final progress = normalizeWatchProgress(
+      isLive: isLive,
+      rawPercent: rawPercent,
+      rawStartSeconds: rawStartSeconds,
+      durationSeconds: durationSeconds,
+    );
+
     return RecommendedVideo(
       id: videoId,
       title: title,
@@ -540,6 +773,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       durationText: isLive ? 'LIVE' : lengthText,
       isLive: isLive,
       uploadDate: uploadDate,
+      watchedPercent: progress.watchedPercent,
+      resumePositionSeconds: progress.resumePositionSeconds,
     );
   }
 

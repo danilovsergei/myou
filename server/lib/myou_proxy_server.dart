@@ -21,6 +21,8 @@ class _CachedEntry<T> {
   bool get isExpired => DateTime.now().isAfter(expiresAt);
 }
 
+typedef RecommendationsFetcher = Future<List<RecommendedVideo>> Function({required int limit});
+
 class MyouProxyServer {
   static const String _desktopUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -41,6 +43,7 @@ class MyouProxyServer {
   final SearchVideosRunner? _searchRunner;
   RelatedVideosRunner? _relatedRunner;
   final bool _ownsRelatedRunner;
+  RecommendationsFetcher? _recommendationsInnertubeFetcher;
   WatchProgressReporter? _watchProgressReporter;
   final bool _ownsWatchProgressReporter;
   final Duration transientRetryDelay;
@@ -85,6 +88,7 @@ class MyouProxyServer {
     ChannelVideosRunner? channelRunner,
     SearchVideosRunner? searchRunner,
     RelatedVideosRunner? relatedRunner,
+    RecommendationsFetcher? recommendationsInnertubeFetcher,
     WatchProgressReporter? watchProgressReporter,
     WatchSessionExtractor? watchSessionExtractorOverride,
     WatchPingTransport? watchPingTransportOverride,
@@ -107,6 +111,7 @@ class MyouProxyServer {
           (resolvedRunner is SearchVideosRunner ? resolvedRunner as SearchVideosRunner : null),
       relatedRunner: relatedRunner,
       ownsRelatedRunner: ownsRelated,
+      recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
       watchProgressReporter: watchProgressReporter,
       ownsWatchProgressReporter: ownsReporter,
       transientRetryDelay: transientRetryDelay,
@@ -117,7 +122,7 @@ class MyouProxyServer {
     );
     if (ownsRelated) {
       final procRunner = resolvedRunner;
-      server._relatedRunner = InnertubeRelatedVideosFetcher(
+      final innertubeFetcher = InnertubeRelatedVideosFetcher(
         cookieProvider: ProcessYouTubeCookieProvider(
           browser: procRunner.browser,
           ytdlpOverride: procRunner.ytdlpOverride,
@@ -125,6 +130,8 @@ class MyouProxyServer {
         ),
         logger: server._log,
       );
+      server._relatedRunner = innertubeFetcher;
+      server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
     }
     if (ownsReporter) {
       final extractor = watchSessionExtractorOverride ??
@@ -152,6 +159,7 @@ class MyouProxyServer {
     required SearchVideosRunner? searchRunner,
     required RelatedVideosRunner? relatedRunner,
     required bool ownsRelatedRunner,
+    required RecommendationsFetcher? recommendationsInnertubeFetcher,
     required WatchProgressReporter? watchProgressReporter,
     required bool ownsWatchProgressReporter,
     required this.transientRetryDelay,
@@ -161,6 +169,7 @@ class MyouProxyServer {
         _searchRunner = searchRunner,
         _relatedRunner = relatedRunner,
         _ownsRelatedRunner = ownsRelatedRunner,
+        _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
         _watchProgressReporter = watchProgressReporter,
         _ownsWatchProgressReporter = ownsWatchProgressReporter,
         _updateCatalog = updateCatalog;
@@ -197,6 +206,7 @@ class MyouProxyServer {
 
   void _invalidateRecommendationsCache() {
     _recommendationsCache.clear();
+    _relatedCache.clear();
   }
 
   Map<String, dynamic> _discoveryPayload() => {
@@ -332,7 +342,7 @@ class MyouProxyServer {
 
     final future = _inFlightRecommendations.putIfAbsent(
       limit,
-      () => runner.fetchRecommendations(limit: limit).whenComplete(() {
+      () => _fetchRecommendationsWithWatchProgress(limit: limit).whenComplete(() {
         _inFlightRecommendations.remove(limit);
       }),
     );
@@ -347,6 +357,24 @@ class MyouProxyServer {
       'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
       'cached': false,
     });
+  }
+
+  Future<List<RecommendedVideo>> _fetchRecommendationsWithWatchProgress({
+    required int limit,
+  }) async {
+    final innertubeFetcher = _recommendationsInnertubeFetcher;
+    if (innertubeFetcher != null) {
+      try {
+        final videos = await innertubeFetcher(limit: limit);
+        if (videos.isNotEmpty) {
+          return videos;
+        }
+        _log('[RECS] Innertube /browse returned empty; falling back to yt-dlp');
+      } catch (e) {
+        _log('[RECS] Innertube /browse failed ($e); falling back to yt-dlp');
+      }
+    }
+    return runner.fetchRecommendations(limit: limit);
   }
 
   Future<void> _handleSearch(HttpRequest req) async {
