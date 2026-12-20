@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Nightly Update Timer for Myou yt-dlp
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+Unit=__UPDATE_SERVICE_NAME__.service
+
+[Install]
+WantedBy=timers.target

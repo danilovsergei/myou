@@ -1,0 +1,17 @@
+[Unit]
+Description=Myou YouTube Stream Proxy & UDP Discovery (Pure Dart)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SERVER_DIR__
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart="__SERVER_DIR__/start_server.sh" --port __PORT__ --udp-port __UDP_PORT__ --browser __BROWSER__
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

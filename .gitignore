@@ -3,7 +3,10 @@
 build/
 pubspec.lock
 *.apk
+bin/.*.version.json
 server/bin/myou-proxy-server
+server/bin/yt-dlp
+server/bin/.yt-dlp.tmp.*
 server/*.log
 client/.flutter-plugins
 client/.flutter-plugins-dependencies

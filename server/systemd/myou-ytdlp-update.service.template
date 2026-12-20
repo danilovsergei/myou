@@ -1,0 +1,12 @@
+[Unit]
+Description=Myou yt-dlp Nightly Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__SERVER_DIR__
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart="__SERVER_DIR__/update_ytdlp.sh"
+StandardOutput=journal
+StandardError=journal
