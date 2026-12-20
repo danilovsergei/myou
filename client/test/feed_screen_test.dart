@@ -3,9 +3,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:myou_client/models/video_models.dart';
+import 'package:myou_client/services/app_update_service.dart';
 import 'package:myou_client/services/proxy_client.dart';
+import 'package:myou_client/ui/diagnostics_screen.dart';
 import 'package:myou_client/ui/feed_screen.dart';
 import 'package:myou_client/ui/tv_focusable.dart';
+import 'package:myou_client/ui/update_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeFeedProxyClient extends ProxyClient {
@@ -151,4 +154,158 @@ void main() {
     expect(find.text('First Video Title'), findsOneWidget);
     expect(find.textContaining('Proxy offline'), findsOneWidget);
   });
+
+  testWidgets('Shows clickable update banner when update is available and opens UpdateScreen on tap', (tester) async {
+    final client = _FakeFeedProxyClient()..videosToReturn = sampleVideos;
+    final fakeUpdate = _FakeFeedUpdateService(
+      AppUpdateInfo(
+        currentDetails: const AppVersionDetails(
+          versionName: '1.0.0',
+          buildNumber: '1797574000',
+          gitCommit: '27f0ca8',
+          formattedBuildTime: 'Dec 17, 22:45',
+        ),
+        latestVersionDisplay: 'v1.0.0 (Built Dec 17, 23:10 • #def5678)',
+        latestBuildNumber: '1797575500',
+        latestCommit: 'def5678',
+        apkName: 'myou-arm64.apk',
+        sizeBytes: 51 * 1024 * 1024,
+        hasUpdate: true,
+        downloadUrl: 'http://192.168.31.49:8090/download/myou-arm64.apk',
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FeedScreen(
+          proxyClient: client,
+          updateService: fakeUpdate,
+          isTv: false,
+          onSelectVideo: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('feed_update_banner')), findsOneWidget);
+    expect(find.textContaining('Update available'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('feed_update_banner')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(UpdateScreen), findsOneWidget);
+    expect(find.byKey(const Key('update_install_button')), findsOneWidget);
+  });
+
+  testWidgets('Hides update banner when up to date while AppBar Updates icon still opens UpdateScreen', (tester) async {
+    final client = _FakeFeedProxyClient()..videosToReturn = sampleVideos;
+    final fakeUpdate = _FakeFeedUpdateService(
+      AppUpdateInfo(
+        currentDetails: const AppVersionDetails(
+          versionName: '1.0.0',
+          buildNumber: '1797574000',
+          formattedBuildTime: 'Dec 17, 22:45',
+        ),
+        latestVersionDisplay: 'v1.0.0 (Built Dec 17, 22:45)',
+        latestBuildNumber: '1797574000',
+        apkName: 'myou-arm64.apk',
+        sizeBytes: 51 * 1024 * 1024,
+        hasUpdate: false,
+        downloadUrl: 'http://192.168.31.49:8090/download/myou-arm64.apk',
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FeedScreen(
+          proxyClient: client,
+          updateService: fakeUpdate,
+          isTv: false,
+          onSelectVideo: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('feed_update_banner')), findsNothing);
+    expect(find.byKey(const Key('feed_updates_button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('feed_updates_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(UpdateScreen), findsOneWidget);
+  });
+
+  testWidgets('Clears stale update banner when subsequent silent check fails', (tester) async {
+    final client = _FakeFeedProxyClient()..videosToReturn = sampleVideos;
+    final fakeUpdate = _FakeFeedUpdateService(
+      AppUpdateInfo(
+        currentDetails: const AppVersionDetails(
+          versionName: '1.0.0',
+          buildNumber: '1797574000',
+          formattedBuildTime: 'Dec 17, 22:45',
+        ),
+        latestVersionDisplay: 'v1.0.0 (Built Dec 17, 23:10)',
+        latestBuildNumber: '1797575500',
+        apkName: 'myou-arm64.apk',
+        sizeBytes: 51 * 1024 * 1024,
+        hasUpdate: true,
+        downloadUrl: 'http://192.168.31.49:8090/download/myou-arm64.apk',
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FeedScreen(
+          proxyClient: client,
+          updateService: fakeUpdate,
+          isTv: false,
+          onSelectVideo: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('feed_update_banner')), findsOneWidget);
+
+    // Simulate returning from UpdateScreen when server now 404s
+    fakeUpdate.errorToThrow = const ProxyHttpException(404, 'No APK');
+    await tester.tap(find.byKey(const Key('feed_updates_button')));
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.byType(UpdateScreen))).pop();
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('feed_update_banner')), findsNothing);
+  });
+
+  testWidgets('FeedScreen Logs button opens DiagnosticsScreen', (tester) async {
+    final client = _FakeFeedProxyClient()..videosToReturn = sampleVideos;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FeedScreen(
+          proxyClient: client,
+          isTv: false,
+          onSelectVideo: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('feed_logs_button')));
+    await tester.pumpAndSettle();
+    expect(find.byType(DiagnosticsScreen), findsOneWidget);
+  });
+}
+
+class _FakeFeedUpdateService extends AppUpdateService {
+  final AppUpdateInfo info;
+  Object? errorToThrow;
+
+  _FakeFeedUpdateService(this.info)
+      : super(httpClient: MockClient((_) async => http.Response('{}', 200)));
+
+  @override
+  Future<AppUpdateInfo> checkForUpdates(String baseUrl) async {
+    if (errorToThrow != null) throw errorToThrow!;
+    return info;
+  }
 }

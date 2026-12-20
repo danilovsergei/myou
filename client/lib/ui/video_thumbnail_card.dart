@@ -1,0 +1,171 @@
+import 'package:flutter/material.dart';
+
+import '../models/video_models.dart';
+
+/// Shared YouTube-style video card displaying 16:9 thumbnail, duration/live badge, title,
+/// and optional author channel row.
+class VideoThumbnailCard extends StatelessWidget {
+  final RecommendedVideo video;
+  final bool compact;
+  final bool showChannelRow;
+
+  const VideoThumbnailCard({
+    super.key,
+    required this.video,
+    required this.compact,
+    this.showChannelRow = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final uploadedAgo = video.isLive
+        ? ''
+        : formatRelativeUploadTime(
+            uploadTimestamp: video.uploadTimestamp,
+            uploadDate: video.uploadDate,
+          );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        AspectRatio(
+          aspectRatio: 16 / 9,
+          child: ClipRRect(
+            borderRadius: compact ? BorderRadius.zero : const BorderRadius.vertical(top: Radius.circular(8)),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (video.thumbnailUrl.isNotEmpty)
+                  Image.network(
+                    video.thumbnailUrl,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => _thumbnailFallback(),
+                  )
+                else
+                  _thumbnailFallback(),
+                if (video.durationText.isNotEmpty)
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: video.isLive
+                            ? const Color(0xCCFF0033)
+                            : Colors.black.withValues(alpha: 0.82),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        video.durationText,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(compact ? 12 : 10, 10, compact ? 12 : 10, compact ? 0 : 8),
+          child: showChannelRow
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    CircleAvatar(
+                      radius: 17,
+                      backgroundColor: const Color(0xFF2B2B33),
+                      child: Text(
+                        video.channel.isNotEmpty ? video.channel[0].toUpperCase() : 'Y',
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildTitle(),
+                          const SizedBox(height: 4),
+                          _buildChannelSubtitle(uploadedAgo),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _buildTitle(),
+                    if (uploadedAgo.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      _buildSubtitleText(uploadedAgo),
+                    ],
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildChannelSubtitle(String uploadedAgo) {
+    if (video.channel.isEmpty) {
+      return _buildSubtitleText(uploadedAgo);
+    }
+    if (uploadedAgo.isEmpty) {
+      return _buildSubtitleText(video.channel);
+    }
+    // Truncate only the channel name so the relative upload date stays readable.
+    return Row(
+      children: [
+        Flexible(child: _buildSubtitleText(video.channel)),
+        Text(
+          ' • $uploadedAgo',
+          maxLines: 1,
+          style: TextStyle(
+            color: Colors.grey[400],
+            fontSize: 13,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSubtitleText(String text) {
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: Colors.grey[400],
+        fontSize: 13,
+      ),
+    );
+  }
+
+  Widget _buildTitle() {
+    return Text(
+      video.title,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: Colors.white,
+        fontSize: compact ? 15 : 14,
+        fontWeight: FontWeight.w600,
+        height: 1.25,
+      ),
+    );
+  }
+
+  Widget _thumbnailFallback() {
+    return Container(
+      color: const Color(0xFF1F1F26),
+      child: const Center(
+        child: Icon(Icons.play_circle_outline, color: Colors.white54, size: 42),
+      ),
+    );
+  }
+}

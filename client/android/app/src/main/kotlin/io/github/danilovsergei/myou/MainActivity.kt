@@ -1,19 +1,36 @@
 package io.github.danilovsergei.myou
 
 import android.Manifest
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -43,6 +60,66 @@ class MainActivity : FlutterActivity() {
         private const val DEVICE_CHANNEL = "myou/device"
         private const val MEDIA_CHANNEL = "myou/media_service"
         private const val REQUEST_NOTIFICATIONS_CODE = 1001
+        private val uncaughtHandlerInstalled = AtomicBoolean(false)
+        private const val MAX_CRASH_LOG_CHARS = 32 * 1024
+        private const val MAX_EXIT_TRACE_BYTES = 8192
+
+        fun installUncaughtExceptionHandler(appContext: Context) {
+            if (!uncaughtHandlerInstalled.compareAndSet(false, true)) return
+            val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    val sw = StringWriter()
+                    PrintWriter(sw).use { pw -> throwable.printStackTrace(pw) }
+                    val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("UTC")
+                    }
+                    val report = buildString {
+                        appendLine("Timestamp: ${fmt.format(Date())}")
+                        appendLine("Source: AndroidJVM")
+                        appendLine("Thread: ${thread.name}")
+                        appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message ?: ""}")
+                        appendLine("StackTrace:")
+                        append(sw.toString())
+                    }
+                    val capped = if (report.length > MAX_CRASH_LOG_CHARS) {
+                        report.substring(0, MAX_CRASH_LOG_CHARS) + "\n... [truncated]"
+                    } else {
+                        report
+                    }
+                    val crashFile = File(appContext.filesDir, "last_crash.log")
+                    crashFile.parentFile?.mkdirs()
+                    crashFile.writeText(capped, Charsets.UTF_8)
+                } catch (_: Throwable) {
+                    // Best-effort crash persistence must never mask the default handler
+                } finally {
+                    previousHandler?.uncaughtException(thread, throwable)
+                }
+            }
+        }
+
+        private fun exitReasonName(reason: Int): String {
+            return when (reason) {
+                ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                ApplicationExitInfo.REASON_CRASH -> "CRASH"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+                ApplicationExitInfo.REASON_ANR -> "ANR"
+                ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+                ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+                ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+                ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+                ApplicationExitInfo.REASON_OTHER -> "OTHER"
+                ApplicationExitInfo.REASON_UNKNOWN -> "UNKNOWN"
+                14 -> "FREEZER"
+                15 -> "PACKAGE_STATE_CHANGE"
+                16 -> "PACKAGE_UPDATED"
+                else -> "REASON_$reason"
+            }
+        }
     }
 
     private var mediaChannel: MethodChannel? = null
@@ -50,6 +127,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installUncaughtExceptionHandler(applicationContext)
         maybeRequestNotificationPermission()
     }
 
@@ -58,6 +136,64 @@ class MainActivity : FlutterActivity() {
         val isTvMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
         val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         return isTvMode || hasLeanback
+    }
+
+    @Suppress("DEPRECATION")
+    private fun detectNetworkType(): String {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return "wifi"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val active = cm.activeNetwork
+                val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+                if (caps != null) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) {
+                        return "wifi"
+                    }
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        return "cellular"
+                    }
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        var hasValidatedWifi = false
+                        var hasValidatedCellular = false
+                        var hasUnvalidatedWifi = false
+                        var hasUnvalidatedCellular = false
+
+                        // Evaluate all underlying non-VPN networks because allNetworks order is unspecified.
+                        for (network in cm.allNetworks) {
+                            val netCaps = cm.getNetworkCapabilities(network) ?: continue
+                            if (netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                            if (!netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                            val validated = netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                            val isWifiLike = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                netCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                            val isCellular = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            if (isWifiLike) {
+                                if (validated) hasValidatedWifi = true else hasUnvalidatedWifi = true
+                            } else if (isCellular) {
+                                if (validated) hasValidatedCellular = true else hasUnvalidatedCellular = true
+                            }
+                        }
+
+                        return when {
+                            hasValidatedWifi -> "wifi"
+                            hasValidatedCellular -> "cellular"
+                            cm.isActiveNetworkMetered -> "cellular"
+                            hasUnvalidatedWifi -> "wifi"
+                            hasUnvalidatedCellular -> "cellular"
+                            else -> "wifi"
+                        }
+                    }
+                }
+                return "wifi"
+            }
+            val info = cm.activeNetworkInfo
+            if (info?.type == ConnectivityManager.TYPE_MOBILE) "cellular" else "wifi"
+        } catch (_: Throwable) {
+            "wifi"
+        }
     }
 
     private fun maybeRequestNotificationPermission() {
@@ -85,6 +221,31 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "isTv" -> result.success(isAndroidTvDevice())
+                    "getNetworkType" -> result.success(detectNetworkType())
+                    "getDeviceUpdateTarget" -> {
+                        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: ""
+                        result.success(
+                            mapOf(
+                                "isTv" to isAndroidTvDevice(),
+                                "abi" to primaryAbi
+                            )
+                        )
+                    }
+                    "getFilesDir" -> result.success(applicationContext.filesDir.absolutePath)
+                    "canRequestPackageInstalls" -> {
+                        val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            packageManager.canRequestPackageInstalls()
+                        } else {
+                            true
+                        }
+                        result.success(allowed)
+                    }
+                    "openInstallSettings" -> openInstallPermissionSettings(result)
+                    "installApk" -> handleInstallApk(call.argument<String>("filePath"), result)
+                    "getHistoricalExitReasons" -> {
+                        val maxCount = (call.argument<Number>("maxCount")?.toInt() ?: 5).coerceIn(1, 20)
+                        handleHistoricalExitReasons(maxCount, result)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -123,6 +284,146 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun handleHistoricalExitReasons(maxCount: Int, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            result.success(emptyList<Map<String, Any?>>())
+            return
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        Thread {
+            val entries = mutableListOf<Map<String, Any?>>()
+            try {
+                val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val reasons = am?.getHistoricalProcessExitReasons(
+                    applicationContext.packageName,
+                    0,
+                    maxCount
+                ) ?: emptyList()
+                for (info in reasons) {
+                    var traceSnippet = ""
+                    if (info.reason == ApplicationExitInfo.REASON_ANR) {
+                        try {
+                            info.traceInputStream?.use { stream ->
+                                val buf = ByteArray(MAX_EXIT_TRACE_BYTES)
+                                var total = 0
+                                while (total < buf.size) {
+                                    val n = stream.read(buf, total, buf.size - total)
+                                    if (n <= 0) break
+                                    total += n
+                                }
+                                if (total > 0) {
+                                    traceSnippet = String(buf, 0, total, Charsets.UTF_8).trim()
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    entries.add(
+                        mapOf(
+                            "timestampMs" to info.timestamp,
+                            "pid" to info.pid,
+                            "reasonCode" to info.reason,
+                            "reason" to exitReasonName(info.reason),
+                            "status" to info.status,
+                            "importance" to info.importance,
+                            "pssKb" to info.pss,
+                            "rssKb" to info.rss,
+                            "description" to (info.description ?: ""),
+                            "traceSnippet" to traceSnippet
+                        )
+                    )
+                }
+            } catch (e: Throwable) {
+                Log.w("MainActivity", "Failed to query historical exit reasons: ${e.message}")
+            }
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    result.success(entries)
+                }
+            }
+        }.start()
+    }
+
+    private fun openInstallPermissionSettings(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.success(true)
+            return
+        }
+        try {
+            val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:${applicationContext.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(settingsIntent)
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to open unknown-sources settings: ${e.message}", e)
+            result.error("PERMISSION_SETTINGS_FAILED", e.message, null)
+        }
+    }
+
+    private fun handleInstallApk(filePath: String?, result: MethodChannel.Result) {
+        if (filePath.isNullOrBlank()) {
+            result.error("INVALID_PATH", "filePath is required", null)
+            return
+        }
+        val file = File(filePath)
+        if (!file.exists()) {
+            result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null)
+            return
+        }
+
+        val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+
+        if (!canInstall) {
+            try {
+                val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    data = Uri.parse("package:${applicationContext.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(settingsIntent)
+                result.success("NEEDS_PERMISSION")
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to open unknown-sources settings: ${e.message}", e)
+                result.error("PERMISSION_SETTINGS_FAILED", e.message, null)
+            }
+            return
+        }
+
+        try {
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "${applicationContext.packageName}.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            }
+            val resolvedActivities = packageManager.queryIntentActivities(
+                intent,
+                PackageManager.MATCH_DEFAULT_ONLY
+            )
+            for (resolveInfo in resolvedActivities) {
+                grantUriPermission(
+                    resolveInfo.activityInfo.packageName,
+                    contentUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            startActivity(intent)
+            result.success("INSTALLING")
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to launch package installer: ${e.message}", e)
+            result.error("INSTALL_FAILED", e.message, null)
         }
     }
 

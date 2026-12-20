@@ -4,9 +4,13 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/video_models.dart';
+import 'log_service.dart';
+
+typedef HttpClientFactory = http.Client Function();
 
 class ProxyHttpException implements Exception {
   final int statusCode;
@@ -23,15 +27,41 @@ class ProxyClient extends ChangeNotifier {
   static const int defaultUdpDiscoveryPort = 8091;
   static const String _prefsKey = 'myou_proxy_base_url';
 
-  final http.Client _httpClient;
+  final HttpClientFactory? _httpClientFactory;
+  final Duration _initialRequestTimeout;
+  final Duration _retryRequestTimeout;
+  final Duration _retryDelay;
+  late http.Client _httpClient;
   String _baseUrl;
   bool _isConnected = false;
+  bool _disposed = false;
 
   ProxyClient({
     String? baseUrl,
     http.Client? httpClient,
+    HttpClientFactory? httpClientFactory,
+    Duration initialRequestTimeout = const Duration(seconds: 12),
+    Duration retryRequestTimeout = const Duration(seconds: 25),
+    Duration retryDelay = const Duration(milliseconds: 200),
   })  : _baseUrl = normalizeBaseUrl(baseUrl ?? defaultBaseUrl),
-        _httpClient = httpClient ?? http.Client();
+        _initialRequestTimeout = initialRequestTimeout,
+        _retryRequestTimeout = retryRequestTimeout,
+        _retryDelay = retryDelay,
+        assert(
+          httpClient == null || httpClientFactory == null,
+          'Provide either httpClient or httpClientFactory, not both',
+        ),
+        _httpClientFactory =
+            httpClient != null ? null : (httpClientFactory ?? _createDefaultHttpClient) {
+    _httpClient = httpClient ?? _httpClientFactory!();
+  }
+
+  static http.Client _createDefaultHttpClient() {
+    final ioHttp = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 5);
+    return IOClient(ioHttp);
+  }
 
   String get baseUrl => _baseUrl;
   bool get isConnected => _isConnected;
@@ -54,34 +84,102 @@ class ProxyClient extends ChangeNotifier {
 
   Future<void> loadSavedBaseUrl() async {
     final prefs = await SharedPreferences.getInstance();
+    if (_disposed) return;
     final saved = prefs.getString(_prefsKey);
     if (saved != null && saved.trim().isNotEmpty) {
-      _baseUrl = normalizeBaseUrl(saved);
-      notifyListeners();
+      final normalized = normalizeBaseUrl(saved);
+      if (normalized != _baseUrl) {
+        _baseUrl = normalized;
+        _resetHttpClient();
+        notifyListeners();
+      }
     }
   }
 
   Future<void> setBaseUrl(String url) async {
     final normalized = normalizeBaseUrl(url);
+    final changed = normalized != _baseUrl;
     _baseUrl = normalized;
+    if (changed) {
+      _resetHttpClient();
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefsKey, normalized);
+    if (_disposed) return;
     notifyListeners();
+  }
+
+  void _resetHttpClient({http.Client? ifSameAs}) {
+    if (_httpClientFactory == null || _disposed) return;
+    if (ifSameAs != null && !identical(_httpClient, ifSameAs)) return;
+    final old = _httpClient;
+    _httpClient = _httpClientFactory();
+    old.close();
+  }
+
+  static bool _isRetryableTransportError(Object error) {
+    return error is TimeoutException ||
+        error is SocketException ||
+        error is http.ClientException ||
+        error is HttpException ||
+        error is HandshakeException;
+  }
+
+  Future<http.Response> _getWithFreshSocketRetry(
+    Uri uri, {
+    required String label,
+    Duration? initialTimeout,
+    Duration? retryTimeout,
+  }) async {
+    final firstTimeout = initialTimeout ?? _initialRequestTimeout;
+    final secondTimeout = retryTimeout ?? _retryRequestTimeout;
+    final attemptClient = _httpClient;
+
+    try {
+      return await attemptClient.get(uri).timeout(firstTimeout);
+    } catch (e) {
+      if (!_isRetryableTransportError(e) || _disposed) rethrow;
+
+      LogService.instance.log(
+        '[PROXY] $label transport error ($e) -> resetting HTTP pool and retrying on fresh socket',
+      );
+      _resetHttpClient(ifSameAs: attemptClient);
+
+      if (_retryDelay > Duration.zero) {
+        await Future<void>.delayed(_retryDelay);
+        if (_disposed) rethrow;
+      }
+
+      try {
+        return await _httpClient.get(uri).timeout(secondTimeout);
+      } catch (_) {
+        _setConnected(false);
+        rethrow;
+      }
+    }
   }
 
   Future<bool> checkHealth({Duration timeout = const Duration(seconds: 3)}) async {
     try {
-      final resp = await _httpClient.get(Uri.parse('$_baseUrl/health')).timeout(timeout);
+      final resp = await _getWithFreshSocketRetry(
+        Uri.parse('$_baseUrl/health'),
+        label: 'checkHealth',
+        initialTimeout: timeout,
+        retryTimeout: timeout,
+      );
       if (resp.statusCode == 200) {
         final decoded = jsonDecode(resp.body);
         final ok = decoded is Map && decoded['status'] == 'ok';
         _setConnected(ok);
+        LogService.instance.log('[PROXY] checkHealth($_baseUrl) -> $ok');
         return ok;
       }
       _setConnected(false);
+      LogService.instance.log('[PROXY] checkHealth($_baseUrl) -> HTTP ${resp.statusCode}');
       return false;
-    } catch (_) {
+    } catch (e) {
       _setConnected(false);
+      LogService.instance.log('[PROXY] checkHealth($_baseUrl) failed: $e');
       return false;
     }
   }
@@ -126,8 +224,11 @@ class ProxyClient extends ChangeNotifier {
       await sub.cancel();
 
       if (discovered != null) {
+        LogService.instance.log('[PROXY] discoverOnLan found $discovered');
         await setBaseUrl(discovered);
         _setConnected(true);
+      } else {
+        LogService.instance.log('[PROXY] discoverOnLan found no servers');
       }
       return discovered;
     } catch (_) {
@@ -147,13 +248,54 @@ class ProxyClient extends ChangeNotifier {
         if (refresh) 'refresh': '1',
       },
     );
-    final resp = await _httpClient.get(uri).timeout(const Duration(seconds: 30));
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchRecommendations');
     if (resp.statusCode != 200) {
       _setConnected(false);
-      throw ProxyHttpException(resp.statusCode, _extractError(resp.body));
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchRecommendations HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
     }
     _setConnected(true);
-    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final videos = _parseRecommendedVideos(resp.body);
+    LogService.instance.log('[PROXY] fetchRecommendations -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms');
+    return videos;
+  }
+
+  /// Searches YouTube via the proxy server's `/api/search` endpoint.
+  Future<List<RecommendedVideo>> searchVideos(
+    String query, {
+    int limit = 30,
+    bool refresh = false,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const [];
+
+    final uri = Uri.parse('$_baseUrl/api/search').replace(
+      queryParameters: {
+        'q': trimmed,
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    LogService.instance.log('[PROXY] searchVideos GET $uri');
+    final resp = await _getWithFreshSocketRetry(uri, label: 'searchVideos($trimmed)');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] searchVideos($trimmed) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final videos = _parseRecommendedVideos(resp.body);
+    LogService.instance.log(
+      '[PROXY] searchVideos($trimmed) -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms',
+    );
+    return videos;
+  }
+
+  List<RecommendedVideo> _parseRecommendedVideos(String body) {
+    final decoded = jsonDecode(body) as Map<String, dynamic>;
     final list = (decoded['videos'] as List<dynamic>?) ?? const [];
     return list.whereType<Map<String, dynamic>>().map(RecommendedVideo.fromJson).toList();
   }
@@ -165,16 +307,105 @@ class ProxyClient extends ChangeNotifier {
     final uri = Uri.parse('$_baseUrl/api/resolve/$videoId').replace(
       queryParameters: refresh ? {'refresh': '1'} : null,
     );
-    final resp = await _httpClient.get(uri).timeout(const Duration(seconds: 30));
+    final sw = Stopwatch()..start();
+    LogService.instance.log('[PROXY] resolveVideo GET $uri');
+    final resp = await _getWithFreshSocketRetry(uri, label: 'resolveVideo($videoId)');
     if (resp.statusCode != 200) {
-      throw ProxyHttpException(resp.statusCode, _extractError(resp.body));
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] resolveVideo($videoId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
     }
     _setConnected(true);
     final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
-    return ResolvedStreamData.fromJson(decoded);
+    final data = ResolvedStreamData.fromJson(decoded);
+    LogService.instance.log('[PROXY] resolveVideo($videoId) -> ${data.videoStreams.length} streams in ${sw.elapsedMilliseconds}ms');
+    return data;
+  }
+
+  Future<ChannelVideosData> fetchChannelVideos(
+    String channelId, {
+    int limit = 30,
+    bool refresh = false,
+  }) async {
+    final encodedId = Uri.encodeComponent(channelId.trim());
+    final uri = Uri.parse('$_baseUrl/api/channel/$encodedId/videos').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    LogService.instance.log('[PROXY] fetchChannelVideos GET $uri');
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchChannelVideos($channelId)');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchChannelVideos($channelId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final data = ChannelVideosData.fromJson(decoded);
+    LogService.instance.log(
+      '[PROXY] fetchChannelVideos($channelId) -> ${data.videos.length} videos in ${sw.elapsedMilliseconds}ms',
+    );
+    return data;
+  }
+
+  /// Fetches related / "Up next" videos for [videoId] from `/api/related/<videoId>`.
+  Future<List<RecommendedVideo>> fetchRelatedVideos(
+    String videoId, {
+    int limit = 20,
+    bool refresh = false,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/related/$videoId').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchRelatedVideos($videoId)');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchRelatedVideos($videoId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final videos = _parseRecommendedVideos(resp.body);
+    LogService.instance.log(
+      '[PROXY] fetchRelatedVideos($videoId) -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms',
+    );
+    return videos;
+  }
+
+  /// Sends a best-effort watch-progress update without mutating connection state or throwing.
+  Future<void> reportWatchProgress({
+    required String videoId,
+    required Map<String, dynamic> payload,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (_disposed) return;
+    final uri = Uri.parse('$_baseUrl/api/watch-progress/$videoId');
+    try {
+      final resp = await _httpClient
+          .post(
+            uri,
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(timeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        LogService.instance.log(
+          '[PROXY] reportWatchProgress($videoId) HTTP ${resp.statusCode}: ${_extractError(resp.body)}',
+        );
+      }
+    } catch (e) {
+      LogService.instance.log('[PROXY] reportWatchProgress($videoId) failed: $e');
+    }
   }
 
   void _setConnected(bool value) {
+    if (_disposed) return;
     if (_isConnected != value) {
       _isConnected = value;
       notifyListeners();
@@ -193,6 +424,7 @@ class ProxyClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _httpClient.close();
     super.dispose();
   }

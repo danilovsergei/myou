@@ -7,26 +7,42 @@ import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/video_models.dart';
+import '../services/app_settings_service.dart';
+import '../services/log_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
+import '../ui/channel_screen.dart';
+import '../ui/diagnostics_screen.dart';
+import '../ui/related_videos_widgets.dart';
 import '../ui/tv_focusable.dart';
 import 'player_backend.dart';
 import 'player_lifecycle_coordinator.dart';
+import 'watch_progress_tracker.dart';
 
 class PlayerScreen extends StatefulWidget {
   final RecommendedVideo video;
   final ProxyClient proxyClient;
+  final AppSettingsService? settingsService;
   final bool isTv;
   final PlayerBackend? playerBackend;
   final MediaServiceBridge? mediaServiceBridge;
+  final Duration errorRetryDelay;
+  final Duration watchStartThreshold;
+  final Duration watchHeartbeatInterval;
+  final ValueChanged<RecommendedVideo>? onSelectRelatedVideo;
 
   const PlayerScreen({
     super.key,
     required this.video,
     required this.proxyClient,
+    this.settingsService,
     required this.isTv,
     this.playerBackend,
     this.mediaServiceBridge,
+    this.errorRetryDelay = const Duration(seconds: 2),
+    this.watchStartThreshold = const Duration(seconds: 5),
+    this.watchHeartbeatInterval = const Duration(seconds: 60),
+    this.onSelectRelatedVideo,
   });
 
   @override
@@ -39,6 +55,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   late final MediaServiceBridge _mediaBridge;
   late final bool _ownsMediaBridge;
   late final PlayerLifecycleCoordinator _lifecycleCoordinator;
+  late final WatchProgressTracker _watchTracker;
 
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<Duration>? _positionSub;
@@ -46,29 +63,53 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<String>? _errorSub;
   StreamSubscription<String>? _mediaCommandSub;
+  StreamSubscription<bool>? _firstFrameSub;
 
   Timer? _controlsHideTimer;
   Timer? _seekCommitTimer;
+  Timer? _autoRetryTimer;
+
+  final GlobalKey _videoViewKey = GlobalKey();
 
   List<VideoStreamOption> _streams = const [];
+  List<RecommendedVideo> _relatedVideos = const [];
+  bool _relatedLoading = false;
+  String? _relatedError;
+  bool _showRelatedCarousel = false;
   VideoStreamOption? _selectedStream;
   String _audioUrl = '';
+  late String _title;
+  late String _channel;
+  late String _channelId;
+  String _description = '';
+  String _uploadDate = '';
   bool _loading = true;
+  late final bool _tracksFirstFrame;
+  bool _awaitingFirstFrame = false;
+  Duration? _firstPostLoadPosition;
   bool _buffering = false;
   String? _error;
   bool _showControls = true;
   bool _isPlaying = false;
   bool _isExiting = false;
   bool _pendingResumePlay = false;
+  int _loadGeneration = 0;
+  int _autoRetryCount = 0;
+  bool _isAutoRetrying = false;
+  Duration _loadStartAnchor = Duration.zero;
 
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   Duration? _dragSeekPosition;
   Duration? _tvPendingSeek;
+  Duration? _seekFromPosition;
 
   final FocusNode _rootFocusNode = FocusNode(debugLabel: 'player_root');
+  final FocusNode _backButtonFocusNode = FocusNode(debugLabel: 'player_back_button');
+  final FocusNode _logsButtonFocusNode = FocusNode(debugLabel: 'player_logs_button');
   final FocusNode _playButtonFocusNode = FocusNode(debugLabel: 'player_play_pause');
   final FocusNode _progressFocusNode = FocusNode(debugLabel: 'player_progress_bar');
+  final FocusNode _firstRelatedCardFocusNode = FocusNode(debugLabel: 'first_related_card');
 
   static bool get _isTestBinding {
     try {
@@ -85,6 +126,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
     _ownsBackend = widget.playerBackend == null;
     _backend = widget.playerBackend ?? MediaKitPlayerBackend();
+    _tracksFirstFrame = _backend is FirstFrameAwarePlayerBackend;
+    _awaitingFirstFrame = _tracksFirstFrame;
+    _title = widget.video.title;
+    _channel = widget.video.channel;
+    _channelId = widget.video.channelId;
 
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
@@ -94,6 +140,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ? Duration(seconds: widget.video.durationSeconds!)
         : _backend.duration;
 
+    _watchTracker = WatchProgressTracker(
+      videoId: widget.video.id,
+      duration: _duration,
+      isLive: widget.video.isLive,
+      startThreshold: widget.watchStartThreshold,
+      heartbeatInterval: widget.watchHeartbeatInterval,
+      onReport: ({required videoId, required payload}) => widget.proxyClient.reportWatchProgress(
+        videoId: videoId,
+        payload: payload,
+      ),
+    );
+
     _lifecycleCoordinator = PlayerLifecycleCoordinator(
       isAndroidProvider: () => !kIsWeb && Platform.isAndroid && _ownsBackend,
       isPlayingProvider: () => _backend.isPlaying,
@@ -101,10 +159,86 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       setProperty: _backend.setProperty,
       pausePlayer: _backend.pause,
       onSetScreenWakelock: _setWakelock,
+      logger: (m) => LogService.instance.log('[LIFECYCLE] $m'),
     );
 
     _bindStreams();
     _loadAndPlay();
+    _loadRelatedVideos();
+  }
+
+  Future<void> _loadRelatedVideos({bool refresh = false}) async {
+    if (!mounted || _isExiting) return;
+    setState(() {
+      _relatedLoading = true;
+      _relatedError = null;
+    });
+    try {
+      final videos = await widget.proxyClient.fetchRelatedVideos(
+        widget.video.id,
+        refresh: refresh,
+      );
+      if (!mounted || _isExiting) return;
+      setState(() {
+        _relatedVideos = videos;
+        _relatedLoading = false;
+      });
+    } catch (e) {
+      LogService.instance.log('[MYOU_PLAYER] fetchRelatedVideos failed: $e');
+      if (!mounted || _isExiting) return;
+      setState(() {
+        _relatedError = e.toString();
+        _relatedLoading = false;
+      });
+    }
+  }
+
+  void _openRelatedCarousel() {
+    if (_relatedVideos.isEmpty || _showRelatedCarousel || _error != null) return;
+    _controlsHideTimer?.cancel();
+    setState(() => _showRelatedCarousel = true);
+    if (widget.isTv) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _showRelatedCarousel) {
+          _firstRelatedCardFocusNode.requestFocus();
+        }
+      });
+    }
+  }
+
+  void _closeRelatedCarousel() {
+    if (!_showRelatedCarousel) return;
+    setState(() => _showRelatedCarousel = false);
+    if (widget.isTv) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _progressFocusNode.requestFocus();
+        }
+      });
+    }
+    _scheduleControlsAutoHide();
+  }
+
+  Future<void> _openRelatedVideo(RecommendedVideo next) async {
+    if (_isExiting) return;
+    LogService.instance.log('[MYOU_PLAYER] Switching to related video ${next.id} (${next.title})');
+    await _stopAndCleanupPlayback();
+    if (!mounted) return;
+    final callback = widget.onSelectRelatedVideo;
+    if (callback != null) {
+      callback(next);
+      return;
+    }
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerScreen(
+          video: next,
+          proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
+          isTv: widget.isTv,
+        ),
+      ),
+    );
   }
 
   void _setWakelock(bool enabled) {
@@ -120,7 +254,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   void _bindStreams() {
     _playingSub = _backend.playingStream.listen((playing) {
-      if (!mounted) return;
+      if (!mounted || _isExiting || _error != null) return;
+      LogService.instance.log('[MYOU_PLAYER] playing=$playing (pos=${_position.inSeconds}s)');
       setState(() => _isPlaying = playing);
       if (playing) {
         _scheduleControlsAutoHide();
@@ -131,27 +266,115 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _controlsHideTimer?.cancel();
         _setWakelock(false);
       }
+      _watchTracker.onPlayingChanged(playing);
       _syncMediaNotification(playing);
     });
 
     _positionSub = _backend.positionStream.listen((pos) {
       if (!mounted || _dragSeekPosition != null) return;
+      if (_awaitingFirstFrame &&
+          !_loading &&
+          !_buffering &&
+          _isPlaying &&
+          _error == null &&
+          !_lifecycleCoordinator.isBackgrounded &&
+          pos >= _loadStartAnchor) {
+        if (_loadStartAnchor == Duration.zero && pos >= const Duration(milliseconds: 50)) {
+          LogService.instance.log('[MYOU_PLAYER] First frame ready via position progress (${pos.inMilliseconds}ms)');
+          setState(() => _awaitingFirstFrame = false);
+        } else if (_loadStartAnchor > Duration.zero) {
+          _firstPostLoadPosition ??= pos;
+          if (pos >= _firstPostLoadPosition! + const Duration(milliseconds: 50)) {
+            LogService.instance.log('[MYOU_PLAYER] First frame ready via resume progress (${pos.inMilliseconds}ms)');
+            setState(() => _awaitingFirstFrame = false);
+          }
+        }
+      }
+      if (_autoRetryCount > 0 &&
+          !_loading &&
+          !_buffering &&
+          _isPlaying &&
+          _error == null &&
+          pos >= _loadStartAnchor + const Duration(seconds: 2)) {
+        _autoRetryCount = 0;
+      }
       setState(() => _position = pos);
+      _watchTracker.onPositionTick(pos);
     });
+
+    if (_backend is FirstFrameAwarePlayerBackend) {
+      _firstFrameSub = (_backend as FirstFrameAwarePlayerBackend).firstFrameStream.listen((ready) {
+        if (!mounted || _isExiting || _error != null) return;
+        if (ready && _awaitingFirstFrame && !_lifecycleCoordinator.isBackgrounded) {
+          LogService.instance.log('[MYOU_PLAYER] First frame ready (pos=${_position.inMilliseconds}ms)');
+          setState(() => _awaitingFirstFrame = false);
+        } else if (!ready && !_awaitingFirstFrame) {
+          setState(() {
+            _firstPostLoadPosition = null;
+            _awaitingFirstFrame = true;
+          });
+        }
+      });
+    }
 
     _durationSub = _backend.durationStream.listen((dur) {
       if (!mounted || dur <= Duration.zero) return;
+      LogService.instance.log('[MYOU_PLAYER] duration=${dur.inSeconds}s');
       setState(() => _duration = dur);
+      _watchTracker.updateDuration(dur);
     });
 
     _bufferingSub = _backend.bufferingStream.listen((buffering) {
-      if (!mounted) return;
+      if (!mounted || _isExiting || _error != null) return;
+      LogService.instance.log('[MYOU_PLAYER] buffering=$buffering (pos=${_position.inSeconds}s)');
       setState(() => _buffering = buffering);
+      _watchTracker.onBufferingChanged(buffering);
     });
 
     _errorSub = _backend.errorStream.listen((err) {
-      if (!mounted || err.trim().isEmpty) return;
-      debugPrint('[MYOU_PLAYER] Stream error: $err');
+      if (!mounted || _isExiting || err.trim().isEmpty) return;
+      LogService.instance.log('[MYOU_PLAYER] errorStream: $err');
+      if (!_isFatalOpenError(err)) return;
+      if (_isAutoRetrying || _error != null) return;
+
+      if (_autoRetryCount < 1) {
+        _autoRetryCount++;
+        _isAutoRetrying = true;
+        _watchTracker.onStreamReloadStart();
+        final retryGen = _loadGeneration;
+        LogService.instance.log(
+          '[MYOU_PLAYER] Fatal open error; scheduling auto-retry '
+          '$_autoRetryCount/1 in ${widget.errorRetryDelay.inMilliseconds}ms',
+        );
+        setState(() {
+          _loading = true;
+          _buffering = false;
+          _awaitingFirstFrame = _tracksFirstFrame;
+        });
+        _autoRetryTimer = Timer(widget.errorRetryDelay, () {
+          if (!mounted || _isExiting || retryGen != _loadGeneration) return;
+          _loadAndPlay(
+            overrideStream: _selectedStream,
+            startAt: _position > Duration.zero ? _position : null,
+            isAutoRetry: true,
+          );
+        });
+        return;
+      }
+
+      LogService.instance.log('[MYOU_PLAYER] Fatal open error after retry; showing error overlay: $err');
+      _loadGeneration++;
+      _controlsHideTimer?.cancel();
+      _setWakelock(false);
+      _watchTracker.onPlayingChanged(false);
+      _watchTracker.onStreamReloadEnd(_position);
+      setState(() {
+        _loading = false;
+        _buffering = false;
+        _awaitingFirstFrame = false;
+        _isPlaying = false;
+        _error = err;
+      });
     });
 
     _mediaCommandSub = _mediaBridge.commands.listen((cmd) async {
@@ -175,39 +398,88 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _syncMediaNotification(bool playing) async {
     if (widget.isTv || _isExiting) return;
     await _mediaBridge.startOrUpdate(
-      title: widget.video.title,
-      channel: widget.video.channel,
+      title: _title,
+      channel: _channel,
       isPlaying: playing,
     );
   }
+
+  static bool _isFatalOpenError(String err) {
+    final lower = err.toLowerCase();
+    return lower.contains('failed to open') ||
+        lower.contains('could not open') ||
+        lower.contains('can not open external file') ||
+        lower.contains('http error 403') ||
+        lower.contains('http error 404') ||
+        lower.contains('http error 410') ||
+        lower.contains('http error 5') ||
+        lower.contains('unrecognized file format') ||
+        lower.contains('failed to recognize file format') ||
+        lower.contains('no video or audio streams selected');
+  }
+
+  bool _shouldAbortLoad(int gen) =>
+      !mounted || _isExiting || gen != _loadGeneration || _isAutoRetrying || _error != null;
 
   Future<void> _loadAndPlay({
     bool refresh = false,
     VideoStreamOption? overrideStream,
     Duration? startAt,
+    bool isAutoRetry = false,
   }) async {
+    _autoRetryTimer?.cancel();
+    _isAutoRetrying = false;
+    final gen = ++_loadGeneration;
+    final isReload = overrideStream != null || isAutoRetry;
+    if (isReload) {
+      _watchTracker.onStreamReloadStart();
+    }
+    _loadStartAnchor = startAt ?? Duration.zero;
+    _firstPostLoadPosition = null;
+    if (!isAutoRetry) {
+      _autoRetryCount = 0;
+    }
+
     setState(() {
       _loading = true;
+      _buffering = false;
+      _awaitingFirstFrame = _tracksFirstFrame;
       _error = null;
       _showControls = true;
     });
+    LogService.instance.log(
+      '[MYOU_PLAYER] _loadAndPlay START id=${widget.video.id} title="${widget.video.title}" override=${overrideStream != null ? "${overrideStream.height}p" : "none"} isAutoRetry=$isAutoRetry',
+    );
 
     try {
       final resolved = overrideStream != null
           ? null
           : await widget.proxyClient.resolveVideo(widget.video.id, refresh: refresh);
 
-      if (!mounted || _isExiting) return;
+      if (_shouldAbortLoad(gen)) return;
 
       if (resolved != null) {
         _streams = resolved.videoStreams;
         _audioUrl = resolved.audioUrl;
         if (resolved.durationSeconds != null && resolved.durationSeconds! > 0) {
           _duration = Duration(seconds: resolved.durationSeconds!);
+          _watchTracker.updateDuration(_duration);
         }
+        _watchTracker.updateIsLive(resolved.isLive);
+        if (resolved.title.isNotEmpty) _title = resolved.title;
+        if (resolved.channel.isNotEmpty) _channel = resolved.channel;
+        if (resolved.channelId.isNotEmpty) _channelId = resolved.channelId;
+        _description = resolved.description;
+        _uploadDate = resolved.uploadDate;
+        LogService.instance.log(
+          '[MYOU_PLAYER] resolved ${resolved.videoStreams.length} streams, audioUrl=${_audioUrl.isNotEmpty ? _audioUrl : "none"}, isLive=${resolved.isLive}',
+        );
       }
 
       if (_streams.isEmpty) {
+        LogService.instance.log('[MYOU_PLAYER] ERROR: No playable video streams found');
+        _watchTracker.onPlayingChanged(false);
+        _watchTracker.onStreamReloadEnd(startAt ?? _position);
         setState(() {
           _loading = false;
           _error = 'No playable video streams found.';
@@ -215,19 +487,29 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         return;
       }
 
-      final chosen = overrideStream ?? _pickDefaultStream(_streams);
+      final chosen = overrideStream ?? await _pickDefaultStream(_streams);
+      if (_shouldAbortLoad(gen)) return;
       _selectedStream = chosen;
+      LogService.instance.log(
+        '[MYOU_PLAYER] selected ${chosen.height}p (itag=${chosen.formatId}, hasAudio=${chosen.hasAudio}) url=${chosen.url}',
+      );
 
       await _lifecycleCoordinator.ensureSurfaceAttached();
+      if (_shouldAbortLoad(gen)) return;
+
       await _backend.open(chosen.url, start: startAt);
-      if (!mounted || _isExiting) return;
+      if (_shouldAbortLoad(gen)) return;
+
       if (!chosen.hasAudio && _audioUrl.isNotEmpty) {
         await _backend.setExternalAudio(_audioUrl);
+        if (_shouldAbortLoad(gen)) return;
       }
 
       if (_lifecycleCoordinator.isBackgrounded) {
         if (widget.isTv) {
+          LogService.instance.log('[MYOU_PLAYER] Deferring TV play() because app is backgrounded');
           _pendingResumePlay = true;
+          _watchTracker.onStreamReloadEnd(startAt ?? _position);
           setState(() {
             _loading = false;
             _isPlaying = false;
@@ -235,18 +517,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           return;
         }
         await _backend.setProperty('vid', 'no');
+        if (_shouldAbortLoad(gen)) return;
       }
 
       await _backend.play();
+      LogService.instance.log('[MYOU_PLAYER] play() call completed');
 
-      if (!mounted) return;
+      if (_shouldAbortLoad(gen)) return;
+      _watchTracker.onStreamReloadEnd(startAt ?? _position);
       setState(() {
         _loading = false;
         _isPlaying = true;
       });
       _scheduleControlsAutoHide();
-    } catch (e) {
-      if (!mounted) return;
+    } catch (e, stack) {
+      LogService.instance.log('[MYOU_PLAYER] EXCEPTION in _loadAndPlay: $e\n$stack');
+      if (_shouldAbortLoad(gen)) return;
+      _watchTracker.onPlayingChanged(false);
+      _watchTracker.onStreamReloadEnd(startAt ?? _position);
       setState(() {
         _loading = false;
         _error = e.toString();
@@ -254,16 +542,28 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  VideoStreamOption _pickDefaultStream(List<VideoStreamOption> streams) {
-    final prefer1080 = streams.where((s) => s.height <= 1080);
-    return prefer1080.isNotEmpty ? prefer1080.first : streams.first;
+  Future<VideoStreamOption> _pickDefaultStream(List<VideoStreamOption> streams) async {
+    final settings = widget.settingsService;
+    if (settings == null) {
+      return AppSettingsService.pickDefaultStream(streams, maxHeight: null);
+    }
+    final transport = await settings.detectNetworkTransport();
+    final maxHeight = settings.maxVideoHeightFor(transport);
+    LogService.instance.log(
+      '[MYOU_PLAYER] default quality cap for ${transport.name}: ${AppSettingsService.labelForMaxHeight(maxHeight)}',
+    );
+    return AppSettingsService.pickDefaultStream(streams, maxHeight: maxHeight);
   }
 
   void _scheduleControlsAutoHide() {
     _controlsHideTimer?.cancel();
-    if (!_isPlaying) return;
+    if (!_isPlaying || _showRelatedCarousel) return;
     _controlsHideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _isPlaying && _dragSeekPosition == null && _tvPendingSeek == null) {
+      if (mounted &&
+          _isPlaying &&
+          _dragSeekPosition == null &&
+          _tvPendingSeek == null &&
+          !_showRelatedCarousel) {
         setState(() => _showControls = false);
       }
     });
@@ -283,6 +583,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _tvSeekBy(int deltaSeconds) {
+    if (_tvPendingSeek == null) {
+      _seekFromPosition = _position;
+      _watchTracker.onSeekStart();
+    }
     final base = _tvPendingSeek ?? _position;
     final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 1;
     final nextMs = (base.inMilliseconds + deltaSeconds * 1000).clamp(0, maxMs);
@@ -297,7 +601,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _seekCommitTimer = Timer(const Duration(milliseconds: 250), () async {
       final commitTarget = _tvPendingSeek;
       if (commitTarget == null) return;
+      final fromPos = _seekFromPosition ?? _position;
+      _seekFromPosition = null;
       await _backend.seek(commitTarget);
+      _watchTracker.onSeekCommit(fromPos, commitTarget);
       if (mounted) {
         setState(() {
           _position = commitTarget;
@@ -314,11 +621,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     await _loadAndPlay(overrideStream: option, startAt: currentPos);
   }
 
-  Future<void> _handleExit() async {
-    if (_isExiting) return;
+  void _openDiagnostics() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DiagnosticsScreen(
+          proxyBaseUrl: widget.proxyClient.baseUrl,
+          isTv: widget.isTv,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _stopAndCleanupPlayback() async {
     _isExiting = true;
+    _watchTracker.onExit();
     _controlsHideTimer?.cancel();
     _seekCommitTimer?.cancel();
+    _autoRetryTimer?.cancel();
     _setWakelock(false);
     try {
       await _lifecycleCoordinator.detachForExit();
@@ -329,17 +648,60 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     try {
       await _mediaBridge.stop();
     } catch (_) {}
+  }
+
+  Future<void> _handleExit() async {
+    if (_isExiting) return;
+    if (_showRelatedCarousel) {
+      _closeRelatedCarousel();
+      return;
+    }
+    LogService.instance.log('[MYOU_PLAYER] Exiting player screen');
+    await _stopAndCleanupPlayback();
     if (mounted && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
     }
   }
 
+  Future<void> _openAuthorChannel() async {
+    if (_channelId.isEmpty || _isExiting) return;
+    LogService.instance.log('[MYOU_PLAYER] Opening channel $_channelId ($_channel)');
+    await _stopAndCleanupPlayback();
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => ChannelScreen(
+          channelId: _channelId,
+          initialChannelName: _channel,
+          proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
+          isTv: widget.isTv,
+        ),
+      ),
+    );
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final wasBackgrounded = _lifecycleCoordinator.isBackgrounded;
     _lifecycleCoordinator.onAppLifecycleStateChanged(state);
-    if (state == AppLifecycleState.resumed && _pendingResumePlay && !_isExiting) {
-      _pendingResumePlay = false;
-      _backend.play();
+    if ((state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.detached) &&
+        !_isExiting) {
+      _watchTracker.onAppBackgrounded(willPause: widget.isTv);
+    }
+    if (state == AppLifecycleState.resumed && !_isExiting) {
+      if (wasBackgrounded && _tracksFirstFrame && (_isPlaying || _pendingResumePlay)) {
+        setState(() {
+          _firstPostLoadPosition = null;
+          _awaitingFirstFrame = true;
+        });
+      }
+      if (_pendingResumePlay) {
+        _pendingResumePlay = false;
+        _backend.play();
+      }
     }
   }
 
@@ -348,16 +710,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.removeObserver(this);
     _controlsHideTimer?.cancel();
     _seekCommitTimer?.cancel();
+    _autoRetryTimer?.cancel();
     _playingSub?.cancel();
     _positionSub?.cancel();
     _durationSub?.cancel();
     _bufferingSub?.cancel();
     _errorSub?.cancel();
     _mediaCommandSub?.cancel();
+    _firstFrameSub?.cancel();
     _rootFocusNode.dispose();
+    _backButtonFocusNode.dispose();
+    _logsButtonFocusNode.dispose();
     _playButtonFocusNode.dispose();
     _progressFocusNode.dispose();
+    _firstRelatedCardFocusNode.dispose();
     _lifecycleCoordinator.dispose();
+    _watchTracker.dispose();
     _setWakelock(false);
     if (_ownsBackend) {
       _backend.dispose();
@@ -394,12 +762,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         key == LogicalKeyboardKey.mediaPlayPause;
     if (!isWakeKey) return KeyEventResult.ignored;
 
-    final controlsVisible = _showControls || !_isPlaying || _loading || _error != null;
+    if (_showRelatedCarousel) {
+      if (key == LogicalKeyboardKey.mediaPlayPause) {
+        _togglePlayPause();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    final showLoadingCover = (_loading || _awaitingFirstFrame) && _error == null;
+    final controlsVisible = _showControls || !_isPlaying || showLoadingCover || _error != null;
     if (!controlsVisible) {
       setState(() => _showControls = true);
       _scheduleControlsAutoHide();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _playButtonFocusNode.requestFocus();
+        if (mounted) {
+          _playButtonFocusNode.requestFocus();
+        }
       });
       return KeyEventResult.handled;
     }
@@ -416,7 +795,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final effectivePos = _dragSeekPosition ?? _tvPendingSeek ?? _position;
     final totalMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds : 1;
     final clampedPosMs = effectivePos.inMilliseconds.clamp(0, totalMs);
-    final controlsVisible = _showControls || !_isPlaying || _loading || _error != null;
+    final showLoadingCover = (_loading || _awaitingFirstFrame) && _error == null;
+    final controlsVisible = _showControls || !_isPlaying || showLoadingCover || _error != null;
+    final size = MediaQuery.sizeOf(context);
+    final isPortraitPhone = !widget.isTv && size.height > size.width;
 
     return PopScope(
       canPop: false,
@@ -426,53 +808,287 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
+        backgroundColor: isPortraitPhone ? const Color(0xFF0F0F0F) : Colors.black,
         body: Focus(
           focusNode: _rootFocusNode,
           autofocus: widget.isTv,
           onKeyEvent: _handleRootKeyEvent,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _toggleControls,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Center(
-                  child: AspectRatio(
-                    aspectRatio: 16 / 9,
-                    child: _backend.buildVideoView(
-                      onSurfaceCreated: _lifecycleCoordinator.onSurfaceCreated,
-                      onSurfaceChanged: _lifecycleCoordinator.onSurfaceChanged,
-                      onSurfaceDestroyed: _lifecycleCoordinator.onSurfaceDestroyed,
-                    ),
+          child: isPortraitPhone
+              ? SafeArea(
+                  child: Column(
+                    children: [
+                      Container(
+                        key: const Key('portrait_video_viewport'),
+                        color: Colors.black,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _toggleControls,
+                          child: _buildVideoViewport(
+                            showLoadingCover: showLoadingCover,
+                            controlsVisible: controlsVisible,
+                            effectivePos: Duration(milliseconds: clampedPosMs),
+                            totalMs: totalMs,
+                            compact: true,
+                          ),
+                        ),
+                      ),
+                      Expanded(child: _buildPortraitDetailsPanel()),
+                    ],
+                  ),
+                )
+              : GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (_showRelatedCarousel) {
+                      _closeRelatedCarousel();
+                    } else {
+                      _toggleControls();
+                    }
+                  },
+                  onVerticalDragEnd: (!widget.isTv && _error == null)
+                      ? (details) {
+                          final velocity = details.primaryVelocity ?? 0;
+                          if (velocity < -200) {
+                            _openRelatedCarousel();
+                          } else if (velocity > 200) {
+                            _closeRelatedCarousel();
+                          }
+                        }
+                      : null,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Center(
+                        child: _buildVideoViewport(
+                          showLoadingCover: showLoadingCover,
+                          controlsVisible: controlsVisible,
+                          effectivePos: Duration(milliseconds: clampedPosMs),
+                          totalMs: totalMs,
+                          compact: false,
+                        ),
+                      ),
+                      if (_error != null) _buildErrorOverlay(compact: false),
+                      if (controlsVisible && _error == null && !_showRelatedCarousel) ...[
+                        _buildTopBar(showLoadingCover: showLoadingCover, compact: false),
+                        if (!showLoadingCover) _buildCenterPlayButton(),
+                        _buildBottomProgressBar(
+                          effectivePos: Duration(milliseconds: clampedPosMs),
+                          totalMs: totalMs,
+                          showLoadingCover: showLoadingCover,
+                          compact: false,
+                        ),
+                      ],
+                      if (_showRelatedCarousel && _error == null)
+                        FullscreenRelatedCarousel(
+                          videos: _relatedVideos,
+                          isTv: widget.isTv,
+                          firstCardFocusNode: _firstRelatedCardFocusNode,
+                          onDismiss: _closeRelatedCarousel,
+                          onSelectVideo: _openRelatedVideo,
+                        ),
+                    ],
                   ),
                 ),
-
-                if (_loading || _buffering)
-                  const Center(
-                    child: CircularProgressIndicator(color: Color(0xFFFF0033)),
-                  ),
-
-                if (_error != null)
-                  _buildErrorOverlay(),
-
-                if (controlsVisible && _error == null) ...[
-                  _buildTopBar(),
-                  if (!_loading) _buildCenterPlayButton(),
-                  _buildBottomProgressBar(
-                    effectivePos: Duration(milliseconds: clampedPosMs),
-                    totalMs: totalMs,
-                  ),
-                ],
-              ],
-            ),
-          ),
         ),
       ),
     );
   }
 
-  Widget _buildTopBar() {
+  Widget _buildVideoViewport({
+    required bool showLoadingCover,
+    required bool controlsVisible,
+    required Duration effectivePos,
+    required int totalMs,
+    required bool compact,
+  }) {
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          KeyedSubtree(
+            key: _videoViewKey,
+            child: _backend.buildVideoView(
+              onSurfaceCreated: _lifecycleCoordinator.onSurfaceCreated,
+              onSurfaceChanged: _lifecycleCoordinator.onSurfaceChanged,
+              onSurfaceDestroyed: _lifecycleCoordinator.onSurfaceDestroyed,
+            ),
+          ),
+          if (showLoadingCover) _buildLoadingThumbnailCover(),
+          if (!showLoadingCover && _buffering && _error == null)
+            const Center(
+              child: CircularProgressIndicator(color: Color(0xFFFF0033)),
+            ),
+          if (compact && _error != null) _buildErrorOverlay(compact: true),
+          if (compact && controlsVisible && _error == null) ...[
+            _buildTopBar(showLoadingCover: showLoadingCover, compact: true),
+            if (!showLoadingCover) _buildCenterPlayButton(),
+            _buildBottomProgressBar(
+              effectivePos: effectivePos,
+              totalMs: totalMs,
+              showLoadingCover: showLoadingCover,
+              compact: true,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPortraitDetailsPanel() {
+    final formattedDate = formatUploadDate(_uploadDate);
+    final channelInitial = _channel.isNotEmpty ? _channel[0].toUpperCase() : 'C';
+    final canOpenChannel = _channelId.isNotEmpty;
+
+    return SingleChildScrollView(
+      key: const Key('portrait_video_details'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _title,
+            key: const Key('portrait_video_title'),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              height: 1.3,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Material(
+            color: const Color(0xFF18181F),
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              key: const Key('portrait_channel_button'),
+              borderRadius: BorderRadius.circular(10),
+              onTap: canOpenChannel ? _openAuthorChannel : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 18,
+                      backgroundColor: const Color(0xFFFF0033),
+                      child: Text(
+                        channelInitial,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _channel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (canOpenChannel)
+                            Text(
+                              'View channel videos',
+                              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (canOpenChannel) ...[
+                      const Icon(Icons.video_library_outlined, color: Colors.white70, size: 20),
+                      const SizedBox(width: 4),
+                      const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Container(
+            key: const Key('portrait_description_card'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF18181F),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.white10),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (formattedDate.isNotEmpty) ...[
+                  Text(
+                    'Uploaded $formattedDate',
+                    key: const Key('portrait_upload_date'),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                SelectableText(
+                  _description.isNotEmpty
+                      ? _description
+                      : (_loading ? 'Loading description...' : 'No description available.'),
+                  key: const Key('portrait_video_description'),
+                  style: TextStyle(
+                    color: _description.isNotEmpty ? Colors.grey[300] : Colors.grey[500],
+                    fontSize: 13,
+                    height: 1.45,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          PortraitRelatedVideosSection(
+            videos: _relatedVideos,
+            loading: _relatedLoading,
+            error: _relatedError,
+            onRetry: () => _loadRelatedVideos(refresh: true),
+            onSelectVideo: _openRelatedVideo,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLoadingThumbnailCover() {
+    return Container(
+      key: const Key('player_loading_cover'),
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (widget.video.thumbnailUrl.isNotEmpty)
+            Image.network(
+              widget.video.thumbnailUrl,
+              key: const Key('player_loading_thumbnail'),
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          Container(color: Colors.black.withValues(alpha: 0.45)),
+          const Center(
+            child: CircularProgressIndicator(color: Color(0xFFFF0033)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar({required bool showLoadingCover, required bool compact}) {
     return Positioned(
       top: 0,
       left: 0,
@@ -489,19 +1105,32 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           ),
         ),
         padding: EdgeInsets.fromLTRB(
-          12,
-          MediaQuery.paddingOf(context).top + 8,
-          12,
-          16,
+          compact ? 4 : 12,
+          compact ? 4 : MediaQuery.paddingOf(context).top + 8,
+          compact ? 8 : 12,
+          compact ? 8 : 16,
         ),
         child: Row(
           children: [
-            IconButton(
-              key: const Key('player_back_button'),
-              onPressed: _handleExit,
-              icon: const Icon(Icons.arrow_back, color: Colors.white),
-              tooltip: 'Back to videos',
-            ),
+            if (widget.isTv)
+              TvFocusable(
+                key: const Key('player_back_button'),
+                focusNode: _backButtonFocusNode,
+                onRight: () => _logsButtonFocusNode.requestFocus(),
+                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                borderRadius: BorderRadius.circular(24),
+                focusedBorderColor: Colors.white,
+                padding: const EdgeInsets.all(8),
+                onTap: _handleExit,
+                child: const Icon(Icons.arrow_back, color: Colors.white),
+              )
+            else
+              IconButton(
+                key: const Key('player_back_button'),
+                onPressed: _handleExit,
+                icon: const Icon(Icons.arrow_back, color: Colors.white),
+                tooltip: 'Back to videos',
+              ),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
@@ -509,7 +1138,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    widget.video.title,
+                    _title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -519,7 +1148,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                     ),
                   ),
                   Text(
-                    widget.video.channel,
+                    _channel,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: Colors.grey[300], fontSize: 12),
@@ -527,8 +1156,28 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 ],
               ),
             ),
+            if (widget.isTv)
+              TvFocusable(
+                key: const Key('player_logs_button'),
+                focusNode: _logsButtonFocusNode,
+                onLeft: () => _backButtonFocusNode.requestFocus(),
+                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                borderRadius: BorderRadius.circular(24),
+                focusedBorderColor: Colors.white,
+                padding: const EdgeInsets.all(8),
+                onTap: _openDiagnostics,
+                child: const Icon(Icons.bug_report_outlined, color: Colors.white),
+              )
+            else
+              IconButton(
+                key: const Key('player_logs_button'),
+                onPressed: _openDiagnostics,
+                icon: const Icon(Icons.bug_report_outlined, color: Colors.white),
+                tooltip: 'Diagnostics & Logs',
+              ),
             if (_streams.length > 1 && _selectedStream != null)
               PopupMenuButton<VideoStreamOption>(
+                key: const Key('player_quality_button'),
                 color: const Color(0xFF1E1E24),
                 onSelected: _selectQuality,
                 itemBuilder: (_) => _streams
@@ -583,6 +1232,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           key: const Key('player_play_pause_button'),
           focusNode: _playButtonFocusNode,
           autoFocus: true,
+          onUp: () => _logsButtonFocusNode.requestFocus(),
           onDown: () => _progressFocusNode.requestFocus(),
           borderRadius: BorderRadius.circular(100),
           normalBackgroundColor: Colors.black.withValues(alpha: 0.65),
@@ -615,6 +1265,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Widget _buildBottomProgressBar({
     required Duration effectivePos,
     required int totalMs,
+    required bool showLoadingCover,
+    required bool compact,
   }) {
     final progress = (effectivePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
 
@@ -634,16 +1286,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           ),
         ),
         padding: EdgeInsets.fromLTRB(
-          widget.isTv ? 32 : 16,
-          16,
-          widget.isTv ? 32 : 16,
-          MediaQuery.paddingOf(context).bottom + (widget.isTv ? 24 : 12),
+          widget.isTv ? 32 : 12,
+          compact ? 8 : 16,
+          widget.isTv ? 32 : 12,
+          compact ? 6 : MediaQuery.paddingOf(context).bottom + (widget.isTv ? 24 : 12),
         ),
         child: widget.isTv
             ? TvFocusable(
                 key: const Key('tv_progress_bar_focusable'),
                 focusNode: _progressFocusNode,
-                onUp: () => _playButtonFocusNode.requestFocus(),
+                onUp: () => (showLoadingCover ? _logsButtonFocusNode : _playButtonFocusNode).requestFocus(),
+                onDown: _relatedVideos.isNotEmpty ? _openRelatedCarousel : null,
                 onLeft: () => _tvSeekBy(-10),
                 onRight: () => _tvSeekBy(10),
                 onTap: _togglePlayPause,
@@ -678,47 +1331,77 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   ],
                 ),
               )
-            : Row(
+            : Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    _formatDuration(effectivePos),
-                    style: const TextStyle(color: Colors.white, fontSize: 12),
-                  ),
-                  Expanded(
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        activeTrackColor: const Color(0xFFFF0033),
-                        inactiveTrackColor: Colors.white24,
-                        thumbColor: const Color(0xFFFF0033),
-                        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                        trackHeight: 3,
-                      ),
-                      child: Slider(
-                        value: effectivePos.inMilliseconds.toDouble().clamp(0, totalMs.toDouble()),
-                        min: 0,
-                        max: totalMs.toDouble(),
-                        onChangeStart: (v) {
-                          _controlsHideTimer?.cancel();
-                          setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                        },
-                        onChanged: (v) {
-                          setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                        },
-                        onChangeEnd: (v) async {
-                          final target = Duration(milliseconds: v.round());
-                          setState(() {
-                            _position = target;
-                            _dragSeekPosition = null;
-                          });
-                          await _backend.seek(target);
-                          _scheduleControlsAutoHide();
-                        },
+                  if (!compact && _relatedVideos.isNotEmpty && !_showRelatedCarousel)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: TextButton.icon(
+                          key: const Key('fullscreen_up_next_button'),
+                          onPressed: _openRelatedCarousel,
+                          style: TextButton.styleFrom(
+                            backgroundColor: Colors.black.withValues(alpha: 0.65),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
+                          label: const Text('Up next', style: TextStyle(fontSize: 12)),
+                        ),
                       ),
                     ),
-                  ),
-                  Text(
-                    _formatDuration(_duration),
-                    style: TextStyle(color: Colors.grey[300], fontSize: 12),
+                  Row(
+                    children: [
+                      Text(
+                        _formatDuration(effectivePos),
+                        style: const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                      Expanded(
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            activeTrackColor: const Color(0xFFFF0033),
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: const Color(0xFFFF0033),
+                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                            trackHeight: 3,
+                          ),
+                          child: Slider(
+                            value: effectivePos.inMilliseconds.toDouble().clamp(0, totalMs.toDouble()),
+                            min: 0,
+                            max: totalMs.toDouble(),
+                            onChangeStart: (v) {
+                              _controlsHideTimer?.cancel();
+                              _seekFromPosition = _position;
+                              _watchTracker.onSeekStart();
+                              setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+                            },
+                            onChanged: (v) {
+                              setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+                            },
+                            onChangeEnd: (v) async {
+                              final target = Duration(milliseconds: v.round());
+                              final fromPos = _seekFromPosition ?? _position;
+                              _seekFromPosition = null;
+                              setState(() {
+                                _position = target;
+                                _dragSeekPosition = null;
+                              });
+                              await _backend.seek(target);
+                              _watchTracker.onSeekCommit(fromPos, target);
+                              _scheduleControlsAutoHide();
+                            },
+                          ),
+                        ),
+                      ),
+                      Text(
+                        _formatDuration(_duration),
+                        style: TextStyle(color: Colors.grey[300], fontSize: 12),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -726,43 +1409,52 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
-  Widget _buildErrorOverlay() {
+  Widget _buildErrorOverlay({required bool compact}) {
     return Container(
-      color: Colors.black.withValues(alpha: 0.9),
-      padding: const EdgeInsets.all(24),
+      color: Colors.black,
+      padding: EdgeInsets.all(compact ? 12 : 24),
       child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.error_outline, color: Color(0xFFFF5252), size: 44),
-              const SizedBox(height: 12),
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 14),
-              ),
-              const SizedBox(height: 20),
-              Wrap(
-                spacing: 12,
-                children: [
-                  OutlinedButton(
-                    onPressed: _handleExit,
-                    child: const Text('Back'),
-                  ),
-                  ElevatedButton.icon(
-                    onPressed: () => _loadAndPlay(refresh: true),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFFF0033),
-                      foregroundColor: Colors.white,
+        child: SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.error_outline, color: const Color(0xFFFF5252), size: compact ? 32 : 44),
+                SizedBox(height: compact ? 8 : 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white70, fontSize: compact ? 12 : 14),
+                ),
+                SizedBox(height: compact ? 12 : 20),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    OutlinedButton(
+                      onPressed: _handleExit,
+                      child: const Text('Back'),
                     ),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Retry'),
-                  ),
-                ],
-              ),
-            ],
+                    OutlinedButton.icon(
+                      onPressed: _openDiagnostics,
+                      icon: const Icon(Icons.bug_report_outlined, size: 18),
+                      label: const Text('Logs'),
+                    ),
+                    ElevatedButton.icon(
+                      onPressed: () => _loadAndPlay(refresh: true),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFFF0033),
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),

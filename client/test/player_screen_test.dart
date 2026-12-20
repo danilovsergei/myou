@@ -9,6 +9,7 @@ import 'package:myou_client/player/player_backend.dart';
 import 'package:myou_client/player/player_screen.dart';
 import 'package:myou_client/services/media_service_bridge.dart';
 import 'package:myou_client/services/proxy_client.dart';
+import 'package:myou_client/ui/diagnostics_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeProxyClient extends ProxyClient {
@@ -408,5 +409,65 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
     expect(backend.isPlaying, isTrue);
+  });
+
+  testWidgets('PlayerScreen Logs button opens DiagnosticsScreen while loading/spinning', (tester) async {
+    final pending = Completer<ResolvedStreamData>();
+    final proxy = _FakeProxyClient()..pendingResolve = pending;
+    final backend = _FakePlayerBackend();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PlayerScreen(
+          video: video,
+          proxyClient: proxy,
+          isTv: false,
+          playerBackend: backend,
+          mediaServiceBridge: _RecordingMediaBridge(),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byKey(const Key('player_logs_button')));
+    await tester.pumpAndSettle();
+    expect(find.byType(DiagnosticsScreen), findsOneWidget);
+  });
+
+  testWidgets('TV mode D-pad Up from progress bar while loading focuses Logs button instead of trapping', (tester) async {
+    tester.view.physicalSize = const Size(1920, 1080);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() => tester.view.resetPhysicalSize());
+
+    final pending = Completer<ResolvedStreamData>();
+    final proxy = _FakeProxyClient()..pendingResolve = pending;
+    final backend = _FakePlayerBackend();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PlayerScreen(
+          video: video,
+          proxyClient: proxy,
+          isTv: true,
+          playerBackend: backend,
+          mediaServiceBridge: _RecordingMediaBridge(),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final progressFinder = find.byKey(const Key('tv_progress_bar_focusable'));
+    final progressFocus = tester.widget<Focus>(
+      find.descendant(of: progressFinder, matching: find.byType(Focus)).first,
+    ).focusNode!;
+    progressFocus.requestFocus();
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(DiagnosticsScreen), findsOneWidget);
   });
 }

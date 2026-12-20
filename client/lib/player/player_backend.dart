@@ -7,6 +7,8 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:native_surface_view/native_surface_view.dart';
 
+import '../services/log_service.dart';
+
 abstract class PlayerBackend {
   bool get isPlaying;
   Duration get position;
@@ -36,18 +38,61 @@ abstract class PlayerBackend {
   Future<void> dispose();
 }
 
-class MediaKitPlayerBackend implements PlayerBackend {
+/// Optional interface for backends that signal when the first video frame is rendered.
+abstract interface class FirstFrameAwarePlayerBackend {
+  Stream<bool> get firstFrameStream;
+}
+
+class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBackend {
   late final Player _player;
   VideoController? _videoController;
+  final List<StreamSubscription<dynamic>> _logSubs = [];
+  final StreamController<bool> _firstFrameCtrl = StreamController<bool>.broadcast();
+  bool _firstFrameNotified = false;
+
+  @visibleForTesting
+  static bool isFirstFrameLog(String prefix, String text) {
+    if (prefix != 'cplayer') return false;
+    return text.contains('first video frame after restart shown') ||
+        (text.contains('playback restart complete') && text.contains('video=playing'));
+  }
 
   MediaKitPlayerBackend() {
     _player = Player(
       configuration: const PlayerConfiguration(
         osc: false,
         title: 'Myou',
+        logLevel: MPVLogLevel.v,
         bufferSize: 32 * 1024 * 1024,
       ),
     );
+    _logSubs.addAll([
+      _player.stream.log.listen((event) {
+        LogService.instance.log('[MPV] ${event.prefix}: ${event.text}');
+        if (!_firstFrameNotified && isFirstFrameLog(event.prefix, event.text)) {
+          _firstFrameNotified = true;
+          if (!_firstFrameCtrl.isClosed) {
+            _firstFrameCtrl.add(true);
+          }
+        }
+      }),
+      _player.stream.tracks.listen((tracks) {
+        final v = tracks.video.map((t) => '${t.id}:${t.title ?? ""}').join(',');
+        final a = tracks.audio.map((t) => '${t.id}:${t.title ?? ""}').join(',');
+        LogService.instance.log('[MPV_TRACKS] video=[$v] audio=[$a]');
+      }),
+      _player.stream.audioParams.listen((ap) {
+        LogService.instance.log(
+          '[MPV_AUDIO] format=${ap.format}, rate=${ap.sampleRate}, channels=${ap.channels}',
+        );
+      }),
+      _player.stream.error.listen((err) {
+        if (err.trim().isNotEmpty) {
+          LogService.instance.log('[MPV_ERROR] $err');
+        }
+      }),
+    ]);
+
     if (kIsWeb || !Platform.isAndroid) {
       _videoController = VideoController(_player);
     }
@@ -70,12 +115,21 @@ class MediaKitPlayerBackend implements PlayerBackend {
   Stream<bool> get bufferingStream => _player.stream.buffering;
   @override
   Stream<String> get errorStream => _player.stream.error;
+  @override
+  Stream<bool> get firstFrameStream => _firstFrameCtrl.stream;
 
   @override
   Future<void> setProperty(String key, String value) async {
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
-      await platform.setProperty(key, value);
+    if (key == 'vid' && value == 'auto') {
+      _firstFrameNotified = false;
+    }
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        await platform.setProperty(key, value);
+      }
+    } catch (e) {
+      LogService.instance.log('[MPV] setProperty($key=$value) error: $e');
     }
   }
 
@@ -100,7 +154,14 @@ class MediaKitPlayerBackend implements PlayerBackend {
 
   @override
   Future<void> open(String url, {Duration? start}) async {
+    LogService.instance.log('[MYOU_PLAYER] mpv open: $url (start=${start?.inSeconds ?? 0}s)');
+    // Suppress stale first-frame logs from any previous stream while configuring options.
+    _firstFrameNotified = true;
+    if (!_firstFrameCtrl.isClosed) {
+      _firstFrameCtrl.add(false);
+    }
     await _configureMpvDefaults();
+    _firstFrameNotified = false;
     await _player.open(
       Media(url, start: start),
       play: false,
@@ -110,23 +171,39 @@ class MediaKitPlayerBackend implements PlayerBackend {
   @override
   Future<void> setExternalAudio(String audioUrl) async {
     if (audioUrl.isEmpty) return;
+    LogService.instance.log('[MYOU_PLAYER] mpv setExternalAudio: $audioUrl');
     await _player.setAudioTrack(AudioTrack.uri(audioUrl));
   }
 
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() {
+    LogService.instance.log('[MYOU_PLAYER] mpv play()');
+    return _player.play();
+  }
 
   @override
-  Future<void> pause() => _player.pause();
+  Future<void> pause() {
+    LogService.instance.log('[MYOU_PLAYER] mpv pause()');
+    return _player.pause();
+  }
 
   @override
-  Future<void> playOrPause() => _player.playOrPause();
+  Future<void> playOrPause() {
+    LogService.instance.log('[MYOU_PLAYER] mpv playOrPause()');
+    return _player.playOrPause();
+  }
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) {
+    LogService.instance.log('[MYOU_PLAYER] mpv seek(${position.inSeconds}s)');
+    return _player.seek(position);
+  }
 
   @override
-  Future<void> stop() => _player.stop();
+  Future<void> stop() {
+    LogService.instance.log('[MYOU_PLAYER] mpv stop()');
+    return _player.stop();
+  }
 
   @override
   Widget buildVideoView({
@@ -149,5 +226,12 @@ class MediaKitPlayerBackend implements PlayerBackend {
   }
 
   @override
-  Future<void> dispose() => _player.dispose();
+  Future<void> dispose() async {
+    for (final sub in _logSubs) {
+      await sub.cancel();
+    }
+    _logSubs.clear();
+    await _firstFrameCtrl.close();
+    await _player.dispose();
+  }
 }

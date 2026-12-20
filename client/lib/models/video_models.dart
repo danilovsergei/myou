@@ -2,19 +2,25 @@ class RecommendedVideo {
   final String id;
   final String title;
   final String channel;
+  final String channelId;
   final String thumbnailUrl;
   final int? durationSeconds;
   final String durationText;
   final bool isLive;
+  final int? uploadTimestamp;
+  final String uploadDate;
 
   const RecommendedVideo({
     required this.id,
     required this.title,
     required this.channel,
+    this.channelId = '',
     required this.thumbnailUrl,
     required this.durationSeconds,
     required this.durationText,
     this.isLive = false,
+    this.uploadTimestamp,
+    this.uploadDate = '',
   });
 
   factory RecommendedVideo.fromJson(Map<String, dynamic> json) {
@@ -22,10 +28,13 @@ class RecommendedVideo {
       id: (json['id'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
       channel: (json['channel'] ?? 'YouTube').toString(),
+      channelId: (json['channelId'] ?? '').toString(),
       thumbnailUrl: (json['thumbnailUrl'] ?? '').toString(),
       durationSeconds: (json['durationSeconds'] as num?)?.toInt(),
       durationText: (json['durationText'] ?? '').toString(),
       isLive: json['isLive'] == true,
+      uploadTimestamp: (json['uploadTimestamp'] as num?)?.toInt(),
+      uploadDate: (json['uploadDate'] ?? '').toString(),
     );
   }
 }
@@ -57,6 +66,11 @@ class ResolvedStreamData {
   final String youtubeId;
   final bool isLive;
   final int? durationSeconds;
+  final String title;
+  final String channel;
+  final String channelId;
+  final String description;
+  final String uploadDate;
   final List<VideoStreamOption> videoStreams;
   final String audioUrl;
 
@@ -64,6 +78,11 @@ class ResolvedStreamData {
     required this.youtubeId,
     required this.isLive,
     required this.durationSeconds,
+    this.title = '',
+    this.channel = '',
+    this.channelId = '',
+    this.description = '',
+    this.uploadDate = '',
     required this.videoStreams,
     required this.audioUrl,
   });
@@ -74,6 +93,11 @@ class ResolvedStreamData {
       youtubeId: (json['youtubeId'] ?? '').toString(),
       isLive: json['isLive'] == true,
       durationSeconds: (json['durationSeconds'] as num?)?.toInt(),
+      title: (json['title'] ?? '').toString(),
+      channel: (json['channel'] ?? '').toString(),
+      channelId: (json['channelId'] ?? '').toString(),
+      description: (json['description'] ?? '').toString(),
+      uploadDate: (json['uploadDate'] ?? '').toString(),
       videoStreams: rawStreams
           .whereType<Map<String, dynamic>>()
           .map(VideoStreamOption.fromJson)
@@ -81,4 +105,109 @@ class ResolvedStreamData {
       audioUrl: (json['audioUrl'] ?? '').toString(),
     );
   }
+}
+
+class ChannelVideosData {
+  final String channelId;
+  final String channelName;
+  final String avatarUrl;
+  final List<RecommendedVideo> videos;
+
+  const ChannelVideosData({
+    required this.channelId,
+    required this.channelName,
+    required this.avatarUrl,
+    required this.videos,
+  });
+
+  factory ChannelVideosData.fromJson(Map<String, dynamic> json) {
+    final rawVideos = (json['videos'] as List<dynamic>?) ?? const [];
+    return ChannelVideosData(
+      channelId: (json['channelId'] ?? '').toString(),
+      channelName: (json['channelName'] ?? '').toString(),
+      avatarUrl: (json['avatarUrl'] ?? '').toString(),
+      videos: rawVideos
+          .whereType<Map<String, dynamic>>()
+          .map(RecommendedVideo.fromJson)
+          .toList(),
+    );
+  }
+}
+
+const List<String> _uploadMonths = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+(int year, int month, int day)? _parseYyyymmdd(String rawYyyymmdd) {
+  final s = rawYyyymmdd.trim();
+  if (!RegExp(r'^\d{8}$').hasMatch(s)) return null;
+  final year = int.tryParse(s.substring(0, 4));
+  final month = int.tryParse(s.substring(4, 6));
+  final day = int.tryParse(s.substring(6, 8));
+  if (year == null || month == null || day == null) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return (year, month, day);
+}
+
+/// Formats a yt-dlp `YYYYMMDD` upload date as e.g. `Oct 25, 2009`, or `''` if invalid.
+String formatUploadDate(String rawYyyymmdd) {
+  final parts = _parseYyyymmdd(rawYyyymmdd);
+  if (parts == null) return '';
+  final (year, month, day) = parts;
+  return '${_uploadMonths[month - 1]} $day, $year';
+}
+
+/// Formats a video upload time relative to [now] in YouTube style (e.g. `2 days ago`).
+/// Prefers [uploadTimestamp] (Unix seconds) and falls back to [uploadDate] (`YYYYMMDD`).
+String formatRelativeUploadTime({
+  int? uploadTimestamp,
+  String uploadDate = '',
+  DateTime? now,
+}) {
+  DateTime? uploadedAt;
+  if (uploadTimestamp != null && uploadTimestamp > 0) {
+    uploadedAt = DateTime.fromMillisecondsSinceEpoch(uploadTimestamp * 1000, isUtc: true);
+  } else {
+    final parts = _parseYyyymmdd(uploadDate);
+    if (parts != null) {
+      final (year, month, day) = parts;
+      uploadedAt = DateTime.utc(year, month, day);
+    }
+  }
+  if (uploadedAt == null) return '';
+
+  final reference = (now ?? DateTime.now()).toUtc();
+  final rawDiff = reference.difference(uploadedAt);
+  final diff = rawDiff.isNegative ? Duration.zero : rawDiff;
+
+  if (diff.inMinutes < 1) return 'Just now';
+  if (diff.inHours < 1) {
+    final mins = diff.inMinutes;
+    return mins == 1 ? '1 minute ago' : '$mins minutes ago';
+  }
+  if (diff.inDays < 1) {
+    final hours = diff.inHours;
+    return hours == 1 ? '1 hour ago' : '$hours hours ago';
+  }
+  if (diff.inDays < 30) {
+    final days = diff.inDays;
+    return days == 1 ? '1 day ago' : '$days days ago';
+  }
+  if (diff.inDays < 365) {
+    final months = (diff.inDays ~/ 30).clamp(1, 11);
+    return months == 1 ? '1 month ago' : '$months months ago';
+  }
+  final years = diff.inDays ~/ 365;
+  return years == 1 ? '1 year ago' : '$years years ago';
 }

@@ -13,6 +13,7 @@ class PlayerLifecycleCoordinator {
   final SetPlayerPropertyFn setProperty;
   final VoidAsyncFn pausePlayer;
   final void Function(bool enabled) onSetScreenWakelock;
+  final void Function(String message)? logger;
 
   int? _nativeSurfaceWid;
   int? _appliedSurfaceWid;
@@ -30,6 +31,7 @@ class PlayerLifecycleCoordinator {
     required this.setProperty,
     required this.pausePlayer,
     required this.onSetScreenWakelock,
+    this.logger,
   });
 
   bool get isBackgrounded => _isBackgrounded;
@@ -58,6 +60,7 @@ class PlayerLifecycleCoordinator {
     await setProperty('vid', 'auto');
     _appliedSurfaceWid = wid;
     _videoDisabledInBackground = false;
+    logger?.call('Attached surface wid=$wid (${_surfaceWidth}x$_surfaceHeight)');
   }
 
   Future<void> _detachSurfaceLocked() async {
@@ -73,6 +76,7 @@ class PlayerLifecycleCoordinator {
           isAndroidProvider()) {
         _videoDisabledInBackground = true;
         await setProperty('vid', 'no');
+        logger?.call('Backgrounded before surface attach: vid=no');
       }
       return;
     }
@@ -82,9 +86,11 @@ class PlayerLifecycleCoordinator {
     await setProperty('vo', 'null');
     await setProperty('wid', '0');
     _appliedSurfaceWid = null;
+    logger?.call('Detached surface (vid=no, vo=null, wid=0)');
   }
 
   Future<void> detachForExit() {
+    logger?.call('detachForExit');
     if (_disposed || !isAndroidProvider()) return Future<void>.value();
     _nativeSurfaceWid = null;
     return _serialize(() async {
@@ -93,10 +99,12 @@ class PlayerLifecycleCoordinator {
       await setProperty('vo', 'null');
       await setProperty('wid', '0');
       _appliedSurfaceWid = null;
+      logger?.call('Detached surface for exit');
     });
   }
 
   Future<void> onSurfaceCreated(int wid) {
+    logger?.call('onSurfaceCreated wid=$wid (bg=$_isBackgrounded)');
     if (_disposed || wid <= 0) return Future<void>.value();
     _nativeSurfaceWid = wid;
     if (_isBackgrounded) return Future<void>.value();
@@ -108,11 +116,15 @@ class PlayerLifecycleCoordinator {
   }
 
   void onSurfaceChanged(int width, int height) {
+    if (width != _surfaceWidth || height != _surfaceHeight) {
+      logger?.call('onSurfaceChanged ${width}x$height');
+    }
     if (width > 0) _surfaceWidth = width;
     if (height > 0) _surfaceHeight = height;
   }
 
   Future<void> onSurfaceDestroyed() {
+    logger?.call('onSurfaceDestroyed');
     if (_disposed) return Future<void>.value();
     _nativeSurfaceWid = null;
     return _serialize(() async {
@@ -133,6 +145,7 @@ class PlayerLifecycleCoordinator {
 
   Future<void> onAppLifecycleStateChanged(AppLifecycleState state) {
     if (_disposed) return Future<void>.value();
+    logger?.call('onAppLifecycleStateChanged $state (playing=${isPlayingProvider()})');
 
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||

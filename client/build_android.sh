@@ -66,7 +66,17 @@ for p in glob.glob("/home/geonix/.pub-cache/hosted/pub.dev/media_kit-*/lib/src/p
             f.write(src)
 PYEOF
 
-BUILD_ARGS=("apk" "--$BUILD_TYPE")
+BUILD_TIMESTAMP="$(date +%s)"
+GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo '')"
+
+BUILD_ARGS=(
+    "apk"
+    "--$BUILD_TYPE"
+    "--build-name=1.0.0"
+    "--build-number=$BUILD_TIMESTAMP"
+    "--dart-define=BUILD_TIMESTAMP=$BUILD_TIMESTAMP"
+    "--dart-define=GIT_COMMIT=$GIT_COMMIT"
+)
 if [ -n "$TARGET_ABI" ]; then
     BUILD_ARGS+=("--target-platform" "$TARGET_ABI")
 fi
@@ -84,6 +94,9 @@ else
 fi
 DEST_APK="$ROOT_DIR/bin/$OUTPUT_NAME"
 cp "$SOURCE_APK" "$DEST_APK"
+cat > "$ROOT_DIR/bin/.${OUTPUT_NAME}.version.json" << EOF
+{"version_name": "1.0.0", "build_number": "$BUILD_TIMESTAMP", "git_commit": "$GIT_COMMIT", "timestamp": $BUILD_TIMESTAMP, "apk": "$OUTPUT_NAME"}
+EOF
 ls -lh "$DEST_APK"
 
 if [ "$DO_INSTALL" = true ]; then
