@@ -59,6 +59,7 @@ class MainActivity : FlutterActivity() {
 
         private const val DEVICE_CHANNEL = "myou/device"
         private const val MEDIA_CHANNEL = "myou/media_service"
+        private const val LINKS_CHANNEL = "myou/links"
         private const val REQUEST_NOTIFICATIONS_CODE = 1001
         private val uncaughtHandlerInstalled = AtomicBoolean(false)
         private const val MAX_CRASH_LOG_CHARS = 32 * 1024
@@ -123,12 +124,50 @@ class MainActivity : FlutterActivity() {
     }
 
     private var mediaChannel: MethodChannel? = null
+    private var linksChannel: MethodChannel? = null
+    private var pendingIncomingLink: String? = null
+    private var initialLinkConsumed = false
     private var requestedNotificationPermission = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installUncaughtExceptionHandler(applicationContext)
+        if (savedInstanceState == null &&
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            pendingIncomingLink = extractIncomingLink(intent)
+        }
         maybeRequestNotificationPermission()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val link = extractIncomingLink(intent) ?: return
+        val ch = linksChannel
+        if (initialLinkConsumed && ch != null) {
+            ch.invokeMethod("onIncomingLink", link)
+        } else {
+            pendingIncomingLink = link
+        }
+    }
+
+    private fun extractIncomingLink(intent: Intent?): String? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString?.trim()?.takeIf { it.isNotEmpty() }
+            Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("text/") == true) {
+                    intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+                        ?.toString()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
     }
 
     private fun isAndroidTvDevice(): Boolean {
@@ -285,6 +324,20 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val linksCh = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LINKS_CHANNEL)
+        linksChannel = linksCh
+        linksCh.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "consumeInitialLink" -> {
+                    initialLinkConsumed = true
+                    val link = pendingIncomingLink
+                    pendingIncomingLink = null
+                    result.success(link)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     private fun handleHistoricalExitReasons(maxCount: Int, result: MethodChannel.Result) {
@@ -431,6 +484,8 @@ class MainActivity : FlutterActivity() {
         MediaPlaybackService.setCommandListener(null)
         mediaChannel?.setMethodCallHandler(null)
         mediaChannel = null
+        linksChannel?.setMethodCallHandler(null)
+        linksChannel = null
         super.onDestroy()
     }
 }

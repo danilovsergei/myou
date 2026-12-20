@@ -30,6 +30,7 @@ class PlayerScreen extends StatefulWidget {
   final Duration watchStartThreshold;
   final Duration watchHeartbeatInterval;
   final ValueChanged<RecommendedVideo>? onSelectRelatedVideo;
+  final Duration? initialPosition;
   @visibleForTesting
   final bool? isAndroidOverride;
   final Duration backgroundVideoDisableDelay;
@@ -47,6 +48,7 @@ class PlayerScreen extends StatefulWidget {
     this.watchStartThreshold = const Duration(seconds: 5),
     this.watchHeartbeatInterval = const Duration(seconds: 60),
     this.onSelectRelatedVideo,
+    this.initialPosition,
     this.isAndroidOverride,
     this.backgroundVideoDisableDelay = const Duration(seconds: 60),
     this.resumeCoverTimeout = const Duration(seconds: 6),
@@ -147,7 +149,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
 
-    _position = _backend.position;
+    final initialPos = widget.initialPosition;
+    final hasInitialPos = initialPos != null && initialPos > Duration.zero;
+    _position = hasInitialPos ? initialPos : _backend.position;
     _duration = widget.video.durationSeconds != null
         ? Duration(seconds: widget.video.durationSeconds!)
         : _backend.duration;
@@ -155,6 +159,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _watchTracker = WatchProgressTracker(
       videoId: widget.video.id,
       duration: _duration,
+      initialPosition: hasInitialPos ? initialPos : Duration.zero,
       isLive: widget.video.isLive,
       startThreshold: widget.watchStartThreshold,
       heartbeatInterval: widget.watchHeartbeatInterval,
@@ -177,7 +182,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
 
     _bindStreams();
-    _loadAndPlay();
+    _loadAndPlay(startAt: hasInitialPos ? initialPos : null);
     _loadRelatedVideos();
   }
 
@@ -890,6 +895,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _progressFocusNode.dispose();
     _firstRelatedCardFocusNode.dispose();
     _lifecycleCoordinator.dispose();
+    if (!_isExiting) {
+      _isExiting = true;
+      _watchTracker.onExit();
+    }
     _watchTracker.dispose();
     _setWakelock(false);
     if (_ownsBackend) {

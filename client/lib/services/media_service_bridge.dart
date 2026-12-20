@@ -5,18 +5,22 @@ import 'package:flutter/services.dart';
 
 class MediaServiceBridge {
   static const MethodChannel _channel = MethodChannel('myou/media_service');
+  static Future<dynamic> Function(MethodCall)? _activeHandler;
 
   final StreamController<String> _commandsController = StreamController<String>.broadcast();
   final bool _enabled;
+  Future<dynamic> Function(MethodCall)? _handler;
 
   MediaServiceBridge({bool? enabledOverride})
       : _enabled = enabledOverride ?? (!kIsWeb && Platform.isAndroid) {
     if (_enabled) {
-      _channel.setMethodCallHandler((call) async {
+      _handler = (call) async {
         if (call.method == 'onMediaCommand' && call.arguments is String) {
           _commandsController.add(call.arguments as String);
         }
-      });
+      };
+      _activeHandler = _handler;
+      _channel.setMethodCallHandler(_handler);
     }
   }
 
@@ -49,8 +53,9 @@ class MediaServiceBridge {
   }
 
   void dispose() {
-    if (_enabled) {
+    if (_enabled && _handler != null && identical(_activeHandler, _handler)) {
       _channel.setMethodCallHandler(null);
+      _activeHandler = null;
     }
     _commandsController.close();
   }

@@ -72,12 +72,20 @@ class WatchProgressTracker {
     String? sessionId,
     required this.onReport,
     Duration duration = Duration.zero,
+    Duration initialPosition = Duration.zero,
     bool isLive = false,
     this.startThreshold = const Duration(seconds: 5),
     this.heartbeatInterval = const Duration(seconds: 60),
   })  : sessionId = sessionId ?? _generateSessionId(),
         _duration = duration,
-        _isLive = isLive;
+        _isLive = isLive {
+    if (initialPosition > Duration.zero) {
+      final sec = _toSec(initialPosition);
+      _segmentStartSec = sec;
+      _currentPosSec = sec;
+      _lastTickPosition = initialPosition;
+    }
+  }
 
   static String _generateSessionId() {
     _sessionCounter++;
