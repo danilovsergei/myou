@@ -103,12 +103,37 @@ jobs:
           flutter analyze
           flutter test
 
+      - name: Decode Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required GitHub secret: $name"
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/myou-release.jks"
+          chmod 600 "$RUNNER_TEMP/myou-release.jks"
+          test -s "$RUNNER_TEMP/myou-release.jks"
+
       - name: Build Android phone (arm64) and TV APKs
         env:
           BUILD_NAME: ${{ needs.resolve-tag.outputs.build_name }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/myou-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ./client/build_android.sh --arm64
           ./client/build_android.sh --tv
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/myou-release.jks"
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
