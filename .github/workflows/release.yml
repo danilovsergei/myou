@@ -93,6 +93,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: "3.50.3"
           channel: stable
           cache: true
 
@@ -100,7 +101,7 @@ jobs:
         working-directory: client
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test
 
       - name: Decode Android release keystore

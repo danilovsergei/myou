@@ -46,7 +46,7 @@ class VideoShareService {
 
     await _deviceChannel.invokeMethod<bool>('shareText', {
       'text': url,
-      if (subject != null) 'subject': subject,
+      'subject': ?subject,
     });
   }
 

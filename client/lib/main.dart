@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -138,7 +137,7 @@ class _MyouAppState extends State<MyouApp> {
     if (replaceStack) {
       nav.pushAndRemoveUntil(
         PageRouteBuilder<void>(
-          pageBuilder: (ctx, _, __) => buildPlayer(ctx),
+          pageBuilder: (ctx, _, _) => buildPlayer(ctx),
           transitionDuration: Duration.zero,
           reverseTransitionDuration: Duration.zero,
         ),
