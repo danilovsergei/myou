@@ -30,6 +30,10 @@ class PlayerScreen extends StatefulWidget {
   final Duration watchStartThreshold;
   final Duration watchHeartbeatInterval;
   final ValueChanged<RecommendedVideo>? onSelectRelatedVideo;
+  @visibleForTesting
+  final bool? isAndroidOverride;
+  final Duration backgroundVideoDisableDelay;
+  final Duration resumeCoverTimeout;
 
   const PlayerScreen({
     super.key,
@@ -43,6 +47,9 @@ class PlayerScreen extends StatefulWidget {
     this.watchStartThreshold = const Duration(seconds: 5),
     this.watchHeartbeatInterval = const Duration(seconds: 60),
     this.onSelectRelatedVideo,
+    this.isAndroidOverride,
+    this.backgroundVideoDisableDelay = const Duration(seconds: 60),
+    this.resumeCoverTimeout = const Duration(seconds: 6),
   });
 
   @override
@@ -68,6 +75,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Timer? _controlsHideTimer;
   Timer? _seekCommitTimer;
   Timer? _autoRetryTimer;
+  Timer? _videoReenableCoverTimer;
 
   final GlobalKey _videoViewKey = GlobalKey();
 
@@ -86,6 +94,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _loading = true;
   late final bool _tracksFirstFrame;
   bool _awaitingFirstFrame = false;
+  bool _awaitingVideoReenableFrame = false;
   Duration? _firstPostLoadPosition;
   bool _buffering = false;
   String? _error;
@@ -153,12 +162,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
 
     _lifecycleCoordinator = PlayerLifecycleCoordinator(
-      isAndroidProvider: () => !kIsWeb && Platform.isAndroid && _ownsBackend,
+      isAndroidProvider: () => widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid && _ownsBackend),
       isPlayingProvider: () => _backend.isPlaying,
       allowBackgroundAudio: !widget.isTv,
       setProperty: _backend.setProperty,
       pausePlayer: _backend.pause,
       onSetScreenWakelock: _setWakelock,
+      backgroundVideoDisableDelay: widget.backgroundVideoDisableDelay,
+      onWillReenableVideo: _handleWillReenableVideo,
       logger: (m) => LogService.instance.log('[LIFECYCLE] $m'),
     );
 
@@ -241,6 +252,37 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  void _clearVideoReenableCover() {
+    _videoReenableCoverTimer?.cancel();
+    _videoReenableCoverTimer = null;
+    _awaitingVideoReenableFrame = false;
+  }
+
+  void _handleWillReenableVideo() {
+    if (!mounted ||
+        _isExiting ||
+        !_tracksFirstFrame ||
+        _error != null ||
+        _loading ||
+        (!_isPlaying && !_pendingResumePlay)) {
+      return;
+    }
+    _videoReenableCoverTimer?.cancel();
+    setState(() {
+      _firstPostLoadPosition = null;
+      _awaitingFirstFrame = true;
+      _awaitingVideoReenableFrame = true;
+    });
+    _videoReenableCoverTimer = Timer(widget.resumeCoverTimeout, () {
+      if (!mounted || _isExiting || !_awaitingVideoReenableFrame) return;
+      LogService.instance.log('[MYOU_PLAYER] Resume first-frame cover timed out; lifting cover');
+      setState(() {
+        _awaitingVideoReenableFrame = false;
+        _awaitingFirstFrame = false;
+      });
+    });
+  }
+
   void _setWakelock(bool enabled) {
     if (_isTestBinding || kIsWeb) return;
     try {
@@ -273,6 +315,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _positionSub = _backend.positionStream.listen((pos) {
       if (!mounted || _dragSeekPosition != null) return;
       if (_awaitingFirstFrame &&
+          !_awaitingVideoReenableFrame &&
           !_loading &&
           !_buffering &&
           _isPlaying &&
@@ -305,8 +348,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_backend is FirstFrameAwarePlayerBackend) {
       _firstFrameSub = (_backend as FirstFrameAwarePlayerBackend).firstFrameStream.listen((ready) {
         if (!mounted || _isExiting || _error != null) return;
-        if (ready && _awaitingFirstFrame && !_lifecycleCoordinator.isBackgrounded) {
+        if (ready && _awaitingFirstFrame && !_lifecycleCoordinator.isSurfaceHidden) {
           LogService.instance.log('[MYOU_PLAYER] First frame ready (pos=${_position.inMilliseconds}ms)');
+          _clearVideoReenableCover();
           setState(() => _awaitingFirstFrame = false);
         } else if (!ready && !_awaitingFirstFrame) {
           setState(() {
@@ -346,6 +390,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           '[MYOU_PLAYER] Fatal open error; scheduling auto-retry '
           '$_autoRetryCount/1 in ${widget.errorRetryDelay.inMilliseconds}ms',
         );
+        _clearVideoReenableCover();
         setState(() {
           _loading = true;
           _buffering = false;
@@ -365,6 +410,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       LogService.instance.log('[MYOU_PLAYER] Fatal open error after retry; showing error overlay: $err');
       _loadGeneration++;
       _controlsHideTimer?.cancel();
+      _clearVideoReenableCover();
       _setWakelock(false);
       _watchTracker.onPlayingChanged(false);
       _watchTracker.onStreamReloadEnd(_position);
@@ -436,6 +482,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     _loadStartAnchor = startAt ?? Duration.zero;
     _firstPostLoadPosition = null;
+    _clearVideoReenableCover();
     if (!isAutoRetry) {
       _autoRetryCount = 0;
     }
@@ -516,7 +563,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           });
           return;
         }
-        await _backend.setProperty('vid', 'no');
+        await _lifecycleCoordinator.disableVideoForBackground();
         if (_shouldAbortLoad(gen)) return;
       }
 
@@ -638,6 +685,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _controlsHideTimer?.cancel();
     _seekCommitTimer?.cancel();
     _autoRetryTimer?.cancel();
+    _clearVideoReenableCover();
     _setWakelock(false);
     try {
       await _lifecycleCoordinator.detachForExit();
@@ -683,7 +731,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final wasBackgrounded = _lifecycleCoordinator.isBackgrounded;
     _lifecycleCoordinator.onAppLifecycleStateChanged(state);
     if ((state == AppLifecycleState.paused ||
             state == AppLifecycleState.hidden ||
@@ -692,12 +739,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _watchTracker.onAppBackgrounded(willPause: widget.isTv);
     }
     if (state == AppLifecycleState.resumed && !_isExiting) {
-      if (wasBackgrounded && _tracksFirstFrame && (_isPlaying || _pendingResumePlay)) {
-        setState(() {
-          _firstPostLoadPosition = null;
-          _awaitingFirstFrame = true;
-        });
-      }
       if (_pendingResumePlay) {
         _pendingResumePlay = false;
         _backend.play();
@@ -711,6 +752,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _controlsHideTimer?.cancel();
     _seekCommitTimer?.cancel();
     _autoRetryTimer?.cancel();
+    _clearVideoReenableCover();
     _playingSub?.cancel();
     _positionSub?.cancel();
     _durationSub?.cancel();

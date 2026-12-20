@@ -49,6 +49,8 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
   final List<StreamSubscription<dynamic>> _logSubs = [];
   final StreamController<bool> _firstFrameCtrl = StreamController<bool>.broadcast();
   bool _firstFrameNotified = false;
+  bool _configuringOpen = false;
+  bool _voDetached = false;
 
   @visibleForTesting
   static bool isFirstFrameLog(String prefix, String text) {
@@ -56,6 +58,17 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
     return text.contains('first video frame after restart shown') ||
         (text.contains('playback restart complete') && text.contains('video=playing'));
   }
+
+  @visibleForTesting
+  static bool shouldResetFirstFrameNotification(
+    String key,
+    String value, {
+    bool voDetached = false,
+    bool configuringOpen = false,
+  }) =>
+      !configuringOpen &&
+      !voDetached &&
+      ((key == 'vid' && value == 'auto') || (key == 'vo' && value == 'gpu'));
 
   MediaKitPlayerBackend() {
     _player = Player(
@@ -120,7 +133,17 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
 
   @override
   Future<void> setProperty(String key, String value) async {
-    if (key == 'vid' && value == 'auto') {
+    if (key == 'vo' && value == 'null') {
+      _voDetached = true;
+    } else if (key == 'vo' && value == 'gpu') {
+      _voDetached = false;
+    }
+    if (shouldResetFirstFrameNotification(
+      key,
+      value,
+      voDetached: _voDetached,
+      configuringOpen: _configuringOpen,
+    )) {
       _firstFrameNotified = false;
     }
     try {
@@ -156,11 +179,16 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
   Future<void> open(String url, {Duration? start}) async {
     LogService.instance.log('[MYOU_PLAYER] mpv open: $url (start=${start?.inSeconds ?? 0}s)');
     // Suppress stale first-frame logs from any previous stream while configuring options.
+    _configuringOpen = true;
     _firstFrameNotified = true;
     if (!_firstFrameCtrl.isClosed) {
       _firstFrameCtrl.add(false);
     }
-    await _configureMpvDefaults();
+    try {
+      await _configureMpvDefaults();
+    } finally {
+      _configuringOpen = false;
+    }
     _firstFrameNotified = false;
     await _player.open(
       Media(url, start: start),
