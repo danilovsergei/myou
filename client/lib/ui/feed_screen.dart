@@ -6,11 +6,73 @@ import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
 import 'diagnostics_screen.dart';
 import 'myou_app_icon.dart';
+import 'playlist_videos_screen.dart';
 import 'search_screen.dart';
 import 'settings_screen.dart';
 import 'tv_focusable.dart';
 import 'update_screen.dart';
 import 'video_thumbnail_card.dart';
+
+enum FeedTab { home, subscriptions, history, playlists }
+
+class _FeedTabMeta {
+  final FeedTab tab;
+  final Key key;
+  final String label;
+  final IconData icon;
+  final IconData activeIcon;
+  final String errorTitle;
+  final String emptyMessage;
+
+  const _FeedTabMeta({
+    required this.tab,
+    required this.key,
+    required this.label,
+    required this.icon,
+    required this.activeIcon,
+    required this.errorTitle,
+    required this.emptyMessage,
+  });
+}
+
+const List<_FeedTabMeta> _feedTabs = [
+  _FeedTabMeta(
+    tab: FeedTab.home,
+    key: Key('feed_tab_home'),
+    label: 'Home',
+    icon: Icons.home_outlined,
+    activeIcon: Icons.home_rounded,
+    errorTitle: 'Unable to load recommendations',
+    emptyMessage: 'No recommended videos found.',
+  ),
+  _FeedTabMeta(
+    tab: FeedTab.subscriptions,
+    key: Key('feed_tab_subscriptions'),
+    label: 'Subscriptions',
+    icon: Icons.subscriptions_outlined,
+    activeIcon: Icons.subscriptions_rounded,
+    errorTitle: 'Unable to load subscriptions',
+    emptyMessage: 'No subscription videos found.',
+  ),
+  _FeedTabMeta(
+    tab: FeedTab.history,
+    key: Key('feed_tab_history'),
+    label: 'History',
+    icon: Icons.history_outlined,
+    activeIcon: Icons.history_rounded,
+    errorTitle: 'Unable to load history',
+    emptyMessage: 'No watch history found.',
+  ),
+  _FeedTabMeta(
+    tab: FeedTab.playlists,
+    key: Key('feed_tab_playlists'),
+    label: 'Playlists',
+    icon: Icons.playlist_play_outlined,
+    activeIcon: Icons.playlist_play_rounded,
+    errorTitle: 'Unable to load playlists',
+    emptyMessage: 'No playlists found.',
+  ),
+];
 
 class FeedScreen extends StatefulWidget {
   final ProxyClient proxyClient;
@@ -35,9 +97,14 @@ class FeedScreen extends StatefulWidget {
 class _FeedScreenState extends State<FeedScreen> {
   late final AppSettingsService _settingsService;
   late final AppUpdateService _updateService;
-  List<RecommendedVideo> _videos = const [];
-  bool _loading = true;
-  String? _error;
+  FeedTab _activeTab = FeedTab.home;
+  final Map<FeedTab, List<RecommendedVideo>> _videoTabs = {};
+  List<PlaylistSummary> _playlists = const [];
+  final Set<FeedTab> _loadedTabs = {};
+  final Set<FeedTab> _loadingTabs = {};
+  final Map<FeedTab, String> _tabErrors = {};
+  final Map<FeedTab, int> _tabRequestId = {};
+  int _serverGeneration = 0;
   AppUpdateInfo? _updateInfo;
 
   @override
@@ -48,7 +115,7 @@ class _FeedScreenState extends State<FeedScreen> {
       _settingsService.load();
     }
     _updateService = widget.updateService ?? AppUpdateService();
-    _loadRecommendations();
+    _loadTab(FeedTab.home);
     _checkForUpdatesSilent();
   }
 
@@ -65,26 +132,66 @@ class _FeedScreenState extends State<FeedScreen> {
     }
   }
 
-  Future<void> _loadRecommendations({bool refresh = false}) async {
+  _FeedTabMeta _metaFor(FeedTab tab) => _feedTabs.firstWhere((m) => m.tab == tab);
+
+  bool _hasContentFor(FeedTab tab) {
+    if (tab == FeedTab.playlists) return _playlists.isNotEmpty;
+    return (_videoTabs[tab] ?? const <RecommendedVideo>[]).isNotEmpty;
+  }
+
+  void _selectTab(FeedTab tab) {
+    if (_activeTab != tab) {
+      setState(() => _activeTab = tab);
+    }
+    if (!_loadedTabs.contains(tab) && !_loadingTabs.contains(tab)) {
+      _loadTab(tab);
+    }
+  }
+
+  Future<void> _loadTab(FeedTab tab, {bool refresh = false}) async {
+    final requestId = (_tabRequestId[tab] ?? 0) + 1;
+    _tabRequestId[tab] = requestId;
+    final generation = _serverGeneration;
+    bool isStale() =>
+        !mounted || _serverGeneration != generation || _tabRequestId[tab] != requestId;
+
     setState(() {
-      _loading = true;
-      _error = null;
+      _loadingTabs.add(tab);
+      _tabErrors.remove(tab);
     });
     try {
-      final items = await widget.proxyClient.fetchRecommendations(refresh: refresh);
-      if (!mounted) return;
-      setState(() {
-        _videos = items;
-        _loading = false;
-      });
+      if (tab == FeedTab.playlists) {
+        final items = await widget.proxyClient.fetchPlaylists(refresh: refresh);
+        if (isStale()) return;
+        setState(() {
+          _playlists = items;
+          _loadedTabs.add(tab);
+          _loadingTabs.remove(tab);
+        });
+      } else {
+        final List<RecommendedVideo> items;
+        if (tab == FeedTab.home) {
+          items = await widget.proxyClient.fetchRecommendations(refresh: refresh);
+        } else if (tab == FeedTab.subscriptions) {
+          items = await widget.proxyClient.fetchSubscriptions(refresh: refresh);
+        } else {
+          items = await widget.proxyClient.fetchHistory(refresh: refresh);
+        }
+        if (isStale()) return;
+        setState(() {
+          _videoTabs[tab] = items;
+          _loadedTabs.add(tab);
+          _loadingTabs.remove(tab);
+        });
+      }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || isStale()) return;
       final message = e.toString();
       setState(() {
-        _error = message;
-        _loading = false;
+        _tabErrors[tab] = message;
+        _loadingTabs.remove(tab);
       });
-      if (_videos.isNotEmpty) {
+      if (_hasContentFor(tab) && _activeTab == tab) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(
@@ -92,7 +199,7 @@ class _FeedScreenState extends State<FeedScreen> {
               content: Text('Refresh failed: $message'),
               action: SnackBarAction(
                 label: 'Retry',
-                onPressed: () => _loadRecommendations(refresh: true),
+                onPressed: () => _loadTab(tab, refresh: true),
               ),
             ),
           );
@@ -111,9 +218,17 @@ class _FeedScreenState extends State<FeedScreen> {
       ),
     );
     if (serverChanged == true && mounted) {
-      setState(() => _updateInfo = null);
+      _serverGeneration++;
+      setState(() {
+        _updateInfo = null;
+        _videoTabs.clear();
+        _playlists = const [];
+        _loadedTabs.clear();
+        _loadingTabs.clear();
+        _tabErrors.clear();
+      });
       await Future.wait([
-        _loadRecommendations(refresh: true),
+        _loadTab(_activeTab, refresh: true),
         _checkForUpdatesSilent(),
       ]);
     }
@@ -142,6 +257,19 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
+  void _openPlaylist(PlaylistSummary playlist) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PlaylistVideosScreen(
+          playlist: playlist,
+          proxyClient: widget.proxyClient,
+          isTv: widget.isTv,
+          onSelectVideo: widget.onSelectVideo,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openUpdatesPage() async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -160,6 +288,14 @@ class _FeedScreenState extends State<FeedScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final isLoading = _loadingTabs.contains(_activeTab);
+    final content = Column(
+      children: [
+        if (_updateInfo?.hasUpdate == true) _buildUpdateBanner(),
+        Expanded(child: _buildActiveTabBody()),
+      ],
+    );
+
     return Scaffold(
       backgroundColor: const Color(0xFF0F0F0F),
       appBar: AppBar(
@@ -220,16 +356,108 @@ class _FeedScreenState extends State<FeedScreen> {
           ),
           _buildActionIconButton(
             tooltip: 'Refresh',
-            onPressed: _loading ? null : () => _loadRecommendations(refresh: true),
+            onPressed: isLoading ? null : () => _loadTab(_activeTab, refresh: true),
             icon: const Icon(Icons.refresh, color: Colors.white),
           ),
         ],
       ),
-      body: Column(
-        children: [
-          if (_updateInfo?.hasUpdate == true) _buildUpdateBanner(),
-          Expanded(child: _buildBody()),
-        ],
+      body: widget.isTv
+          ? Row(
+              children: [
+                _buildTvNavRail(),
+                Expanded(child: content),
+              ],
+            )
+          : content,
+      bottomNavigationBar: widget.isTv ? null : _buildPhoneBottomBar(),
+    );
+  }
+
+  Widget _buildPhoneBottomBar() {
+    return Container(
+      key: const Key('phone_bottom_nav'),
+      decoration: const BoxDecoration(
+        color: Color(0xFF0F0F0F),
+        border: Border(top: BorderSide(color: Colors.white12)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 52,
+          child: Row(
+            children: _feedTabs.map((meta) {
+              final selected = _activeTab == meta.tab;
+              return Expanded(
+                child: Semantics(
+                  button: true,
+                  selected: selected,
+                  label: meta.label,
+                  child: Tooltip(
+                    message: meta.label,
+                    excludeFromSemantics: true,
+                    child: InkWell(
+                      key: meta.key,
+                      onTap: () => _selectTab(meta.tab),
+                      child: Center(
+                        child: Icon(
+                          selected ? meta.activeIcon : meta.icon,
+                          color: selected ? const Color(0xFFFF0033) : Colors.white60,
+                          size: 26,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTvNavRail() {
+    return Container(
+      key: const Key('tv_nav_rail'),
+      width: 72,
+      decoration: const BoxDecoration(
+        color: Color(0xFF141418),
+        border: Border(right: BorderSide(color: Colors.white12)),
+      ),
+      padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
+      child: Column(
+        children: _feedTabs.map((meta) {
+          final selected = _activeTab == meta.tab;
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Semantics(
+              button: true,
+              selected: selected,
+              label: meta.label,
+              child: Tooltip(
+                message: meta.label,
+                excludeFromSemantics: true,
+                child: TvFocusable(
+                  key: meta.key,
+                  normalBackgroundColor: selected ? const Color(0xFF281217) : Colors.transparent,
+                  normalBorderColor: selected ? const Color(0xFFFF0033) : Colors.transparent,
+                  focusedBackgroundColor: const Color(0xFF2A2A35),
+                  focusedBorderColor: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  padding: const EdgeInsets.all(12),
+                  onTap: () => _selectTab(meta.tab),
+                  child: Center(
+                    child: Icon(
+                      selected ? meta.activeIcon : meta.icon,
+                      color: selected ? const Color(0xFFFF0033) : Colors.white70,
+                      size: 26,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
       ),
     );
   }
@@ -320,75 +548,92 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
-  Widget _buildBody() {
-    if (_loading && _videos.isEmpty) {
+  Widget _buildActiveTabBody() {
+    final tab = _activeTab;
+    final meta = _metaFor(tab);
+    final loading = _loadingTabs.contains(tab);
+    final error = _tabErrors[tab];
+    final hasContent = _hasContentFor(tab);
+
+    if (loading && !hasContent) {
       return const Center(
         child: CircularProgressIndicator(color: Color(0xFFFF0033)),
       );
     }
 
-    if (_error != null && _videos.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.cloud_off_rounded, color: Color(0xFFFF5252), size: 48),
-                const SizedBox(height: 16),
-                Text(
-                  'Unable to load recommendations',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(color: Colors.white),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.grey[400], fontSize: 13),
-                ),
-                const SizedBox(height: 20),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    ElevatedButton.icon(
-                      onPressed: () => _loadRecommendations(refresh: true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFFFF0033),
-                        foregroundColor: Colors.white,
-                      ),
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Retry'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _openSettings,
-                      icon: const Icon(Icons.settings),
-                      label: const Text('Server Settings'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+    if (error != null && !hasContent) {
+      return _buildErrorState(tab, meta.errorTitle, error);
     }
 
-    if (_videos.isEmpty) {
+    if (!hasContent) {
       return Center(
         child: Text(
-          'No recommended videos found.',
+          meta.emptyMessage,
           style: TextStyle(color: Colors.grey[400], fontSize: 15),
         ),
       );
     }
 
+    if (tab == FeedTab.playlists) {
+      return _buildPlaylistsBody();
+    }
+    return _buildVideosBody(tab, _videoTabs[tab] ?? const <RecommendedVideo>[]);
+  }
+
+  Widget _buildErrorState(FeedTab tab, String title, String error) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.cloud_off_rounded, color: Color(0xFFFF5252), size: 48),
+              const SizedBox(height: 16),
+              Text(
+                title,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(color: Colors.white),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                error,
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey[400], fontSize: 13),
+              ),
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                alignment: WrapAlignment.center,
+                children: [
+                  ElevatedButton.icon(
+                    onPressed: () => _loadTab(tab, refresh: true),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFFF0033),
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _openSettings,
+                    icon: const Icon(Icons.settings),
+                    label: const Text('Server Settings'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideosBody(FeedTab tab, List<RecommendedVideo> videos) {
     if (widget.isTv) {
       return GridView.builder(
-        key: const Key('tv_feed_grid'),
+        key: tab == FeedTab.home ? const Key('tv_feed_grid') : Key('tv_${tab.name}_grid'),
         padding: const EdgeInsets.all(24),
         gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: 3,
@@ -396,11 +641,11 @@ class _FeedScreenState extends State<FeedScreen> {
           crossAxisSpacing: 20,
           childAspectRatio: 16 / 14,
         ),
-        itemCount: _videos.length,
+        itemCount: videos.length,
         itemBuilder: (context, index) {
-          final video = _videos[index];
+          final video = videos[index];
           return TvFocusable(
-            autoFocus: index == 0,
+            autoFocus: tab == FeedTab.home && index == 0,
             scaleFactor: 1.03,
             normalBackgroundColor: const Color(0xFF181818),
             focusedBackgroundColor: const Color(0xFF22222A),
@@ -414,13 +659,13 @@ class _FeedScreenState extends State<FeedScreen> {
 
     return RefreshIndicator(
       color: const Color(0xFFFF0033),
-      onRefresh: () => _loadRecommendations(refresh: true),
+      onRefresh: () => _loadTab(tab, refresh: true),
       child: ListView.builder(
-        key: const Key('phone_feed_list'),
+        key: tab == FeedTab.home ? const Key('phone_feed_list') : Key('phone_${tab.name}_list'),
         padding: const EdgeInsets.only(bottom: 24),
-        itemCount: _videos.length,
+        itemCount: videos.length,
         itemBuilder: (context, index) {
-          final video = _videos[index];
+          final video = videos[index];
           return InkWell(
             onTap: () => widget.onSelectVideo(video),
             child: Padding(
@@ -440,4 +685,189 @@ class _FeedScreenState extends State<FeedScreen> {
       ),
     );
   }
+
+  Widget _buildPlaylistsBody() {
+    if (widget.isTv) {
+      return GridView.builder(
+        key: const Key('tv_playlists_grid'),
+        padding: const EdgeInsets.all(24),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3,
+          mainAxisSpacing: 20,
+          crossAxisSpacing: 20,
+          childAspectRatio: 16 / 15,
+        ),
+        itemCount: _playlists.length,
+        itemBuilder: (context, index) {
+          final playlist = _playlists[index];
+          return TvFocusable(
+            scaleFactor: 1.03,
+            normalBackgroundColor: const Color(0xFF181818),
+            focusedBackgroundColor: const Color(0xFF22222A),
+            focusedBorderColor: Colors.white,
+            onTap: () => _openPlaylist(playlist),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: _buildPlaylistThumbnail(playlist),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        playlist.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        ),
+                      ),
+                      if (playlist.subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          playlist.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: Colors.grey[400], fontSize: 11),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    }
+
+    return RefreshIndicator(
+      color: const Color(0xFFFF0033),
+      onRefresh: () => _loadTab(FeedTab.playlists, refresh: true),
+      child: ListView.builder(
+        key: const Key('phone_playlists_list'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        itemCount: _playlists.length,
+        itemBuilder: (context, index) {
+          final playlist = _playlists[index];
+          return InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => _openPlaylist(playlist),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 150,
+                    height: 84,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: _buildPlaylistThumbnail(playlist),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          playlist.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
+                        if (playlist.subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            playlist.subtitle,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    key: Key('playlist_share_button_${playlist.id}'),
+                    tooltip: 'Share playlist',
+                    onPressed: () => VideoShareService.sharePlaylistWithFeedback(
+                      context,
+                      playlistId: playlist.id,
+                      title: playlist.title,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                    visualDensity: VisualDensity.standard,
+                    icon: Icon(Icons.share_outlined, color: Colors.grey[400], size: 20),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildPlaylistThumbnail(PlaylistSummary playlist) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (playlist.thumbnailUrl.isNotEmpty)
+          Image.network(
+            playlist.thumbnailUrl,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => _playlistFallbackBox(),
+          )
+        else
+          _playlistFallbackBox(),
+        if (playlist.videoCountText.isNotEmpty)
+          Positioned(
+            right: 6,
+            bottom: 6,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.8),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.playlist_play_rounded, color: Colors.white, size: 14),
+                  const SizedBox(width: 2),
+                  Text(
+                    playlist.videoCountText,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _playlistFallbackBox() => Container(
+        color: const Color(0xFF1F1F26),
+        child: const Center(
+          child: Icon(Icons.playlist_play_rounded, color: Colors.white54, size: 36),
+        ),
+      );
 }

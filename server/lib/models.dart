@@ -151,3 +151,48 @@ class ChannelVideosData {
         'videos': videos.map((v) => v.toJson()).toList(),
       };
 }
+
+class PlaylistSummary {
+  final String id;
+  final String title;
+  final String subtitle;
+  final String thumbnailUrl;
+  final String videoCountText;
+
+  const PlaylistSummary({
+    required this.id,
+    required this.title,
+    this.subtitle = '',
+    this.thumbnailUrl = '',
+    this.videoCountText = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'subtitle': subtitle,
+        'thumbnailUrl': thumbnailUrl,
+        'videoCountText': videoCountText,
+      };
+}
+
+class PlaylistVideosData {
+  final String playlistId;
+  final String title;
+  final String subtitle;
+  final List<RecommendedVideo> videos;
+
+  const PlaylistVideosData({
+    required this.playlistId,
+    required this.title,
+    this.subtitle = '',
+    required this.videos,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'playlistId': playlistId,
+        'title': title,
+        'subtitle': subtitle,
+        'videos': videos.map((v) => v.toJson()).toList(),
+      };
+}

@@ -262,6 +262,108 @@ class ProxyClient extends ChangeNotifier {
     return videos;
   }
 
+  Future<List<RecommendedVideo>> _fetchBrowseVideoList({
+    required String path,
+    required String label,
+    required int limit,
+    required bool refresh,
+  }) async {
+    final uri = Uri.parse('$_baseUrl$path').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: label);
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] $label HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final videos = _parseRecommendedVideos(resp.body);
+    LogService.instance.log('[PROXY] $label -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms');
+    return videos;
+  }
+
+  Future<List<RecommendedVideo>> fetchSubscriptions({
+    int limit = 30,
+    bool refresh = false,
+  }) =>
+      _fetchBrowseVideoList(
+        path: '/api/subscriptions',
+        label: 'fetchSubscriptions',
+        limit: limit,
+        refresh: refresh,
+      );
+
+  Future<List<RecommendedVideo>> fetchHistory({
+    int limit = 30,
+    bool refresh = false,
+  }) =>
+      _fetchBrowseVideoList(
+        path: '/api/history',
+        label: 'fetchHistory',
+        limit: limit,
+        refresh: refresh,
+      );
+
+  Future<List<PlaylistSummary>> fetchPlaylists({
+    int limit = 50,
+    bool refresh = false,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/playlists').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchPlaylists');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchPlaylists HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final list = (decoded['playlists'] as List<dynamic>?) ?? const [];
+    final playlists = list.whereType<Map<String, dynamic>>().map(PlaylistSummary.fromJson).toList();
+    LogService.instance.log(
+      '[PROXY] fetchPlaylists -> ${playlists.length} playlists in ${sw.elapsedMilliseconds}ms',
+    );
+    return playlists;
+  }
+
+  Future<PlaylistVideosData> fetchPlaylistVideos(
+    String playlistId, {
+    int limit = 50,
+    bool refresh = false,
+  }) async {
+    final encodedId = Uri.encodeComponent(playlistId.trim());
+    final uri = Uri.parse('$_baseUrl/api/playlists/$encodedId/videos').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchPlaylistVideos($playlistId)');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchPlaylistVideos($playlistId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final data = PlaylistVideosData.fromJson(decoded);
+    LogService.instance.log(
+      '[PROXY] fetchPlaylistVideos($playlistId) -> ${data.videos.length} videos in ${sw.elapsedMilliseconds}ms',
+    );
+    return data;
+  }
+
   /// Searches YouTube via the proxy server's `/api/search` endpoint.
   Future<List<RecommendedVideo>> searchVideos(
     String query, {

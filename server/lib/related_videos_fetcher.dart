@@ -32,6 +32,21 @@ abstract interface class YouTubeCookieProvider {
   Future<YouTubeCookieSnapshot?> getCookies();
 }
 
+/// Optional capability for cookie providers that cache snapshots and can
+/// re-extract fresh cookies when YouTube rotates session tokens (`PSIDTS`).
+abstract interface class RefreshableYouTubeCookieProvider implements YouTubeCookieProvider {
+  Future<YouTubeCookieSnapshot?> refreshCookies({YouTubeCookieSnapshot? staleSnapshot});
+}
+
+class _InnertubeAuthException implements Exception {
+  final String message;
+  final int? statusCode;
+  const _InnertubeAuthException(this.message, {this.statusCode});
+
+  @override
+  String toString() => message;
+}
+
 /// Transport hook for POSTing JSON payloads to YouTube Innertube endpoints.
 typedef InnertubePostTransport = Future<({int statusCode, String body})> Function(
   Uri uri,
@@ -122,7 +137,7 @@ String buildSapisidHash(
 }
 
 /// Extracts and caches YouTube cookies from the configured browser via `yt_dlp`.
-class ProcessYouTubeCookieProvider implements YouTubeCookieProvider {
+class ProcessYouTubeCookieProvider implements RefreshableYouTubeCookieProvider {
   static const String cookieScript = r'''
 import json
 import sys
@@ -223,6 +238,22 @@ print(json.dumps({
     return result;
   }
 
+  @override
+  Future<YouTubeCookieSnapshot?> refreshCookies({YouTubeCookieSnapshot? staleSnapshot}) async {
+    final cached = _cached;
+    if (staleSnapshot != null &&
+        cached != null &&
+        !identical(cached, staleSnapshot) &&
+        DateTime.now().difference(cached.fetchedAt) < ttl) {
+      return cached;
+    }
+    if (staleSnapshot == null || identical(cached, staleSnapshot)) {
+      _cached = null;
+    }
+    _lastFailureAt = null;
+    return getCookies();
+  }
+
   Future<ProcessResult> _runPython(String exe, List<String> args) async {
     if (processRunnerOverride != null) {
       return processRunnerOverride!(exe, args);
@@ -286,9 +317,8 @@ print(json.dumps({
   }
 }
 
-/// Fetches per-video related / "Up Next" recommendations via YouTube Innertube
-/// `/youtubei/v1/next`, authenticating with Chrome cookies when available and
-/// falling back cleanly to a cookieless request.
+/// Fetches related ("Up Next") videos and authenticated browse feeds directly
+/// from YouTube Innertube APIs (`/youtubei/v1/next`, `/youtubei/v1/browse`).
 class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
   static const String _origin = 'https://www.youtube.com';
   static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
@@ -411,6 +441,196 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     return (statusCode: resp.statusCode, body: text);
   }
 
+  Future<YouTubeCookieSnapshot> _requireCookies(String label) async {
+    final provider = cookieProvider;
+    if (provider == null) {
+      throw StateError('$label requires a YouTube cookie provider');
+    }
+    final snapshot = await provider.getCookies();
+    if (snapshot == null || snapshot.cookieHeader.isEmpty) {
+      throw StateError('$label requires authenticated YouTube cookies');
+    }
+    return snapshot;
+  }
+
+  /// Returns true when YouTube's `responseContext.serviceTrackingParams`
+  /// explicitly reports `logged_in: "0"` (and never `"1"`).
+  static bool isUnauthenticatedResponse(Map<String, dynamic> data) {
+    final tracking = _asList(_asMap(data['responseContext'])['serviceTrackingParams']);
+    var sawLoggedOut = false;
+    for (final rawService in tracking) {
+      final params = _asList(_asMap(rawService)['params']);
+      for (final rawParam in params) {
+        final param = _asMap(rawParam);
+        if (param['key'] == 'logged_in') {
+          final value = param['value']?.toString();
+          if (value == '1') {
+            return false;
+          }
+          if (value == '0') {
+            sawLoggedOut = true;
+          }
+        }
+      }
+    }
+    return sawLoggedOut;
+  }
+
+  Future<Map<String, dynamic>> _postBrowsePage({
+    required String browseId,
+    required Map<String, String> headers,
+    required String logTag,
+    required int page,
+    String? continuationToken,
+  }) async {
+    final payload = <String, dynamic>{
+      if (continuationToken == null)
+        'browseId': browseId
+      else
+        'continuation': continuationToken,
+      'context': _clientContext,
+    };
+    final resp = await _postJson(Uri.parse(_browseUrl), headers, jsonEncode(payload));
+    if (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden) {
+      final msg = 'Innertube /browse ($browseId) HTTP ${resp.statusCode} (page=$page)';
+      logger?.call('[$logTag] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /browse ($browseId) HTTP ${resp.statusCode} (page=$page)';
+      logger?.call('[$logTag] $msg');
+      throw HttpException(msg);
+    }
+    final decoded = jsonDecode(resp.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw FormatException('Innertube /browse ($browseId) returned non-object JSON');
+    }
+    if (isUnauthenticatedResponse(decoded)) {
+      throw _InnertubeAuthException(
+        'Innertube /browse ($browseId) returned unauthenticated session (logged_in=0, page=$page)',
+      );
+    }
+    return decoded;
+  }
+
+  Never _throwPublicAuthError(String logTag, _InnertubeAuthException err) {
+    if (err.statusCode != null) {
+      throw HttpException(err.message);
+    }
+    throw StateError('$logTag YouTube session is not logged in (refresh Chrome login)');
+  }
+
+  Future<List<T>> _fetchBrowsePagesOnce<T>({
+    required String browseId,
+    required String logTag,
+    required int limit,
+    required YouTubeCookieSnapshot cookies,
+    String? referer,
+    required ({List<T> items, String? continuationToken}) Function(
+      Map<String, dynamic> data, {
+      required int page,
+      required int limit,
+    }) parsePage,
+    required String Function(T item) idOf,
+  }) async {
+    final safeLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
+    final headers = _buildHeaders(referer: referer ?? '$_origin/', cookies: cookies);
+
+    final seen = <String>{};
+    final out = <T>[];
+    final usedTokens = <String>{};
+    String? continuationToken;
+
+    for (var page = 0; page <= _maxBrowseContinuationPages && out.length < safeLimit; page++) {
+      final Map<String, dynamic> decoded;
+      try {
+        decoded = await _postBrowsePage(
+          browseId: browseId,
+          headers: headers,
+          logTag: logTag,
+          page: page,
+          continuationToken: continuationToken,
+        );
+      } catch (e) {
+        if (page > 0 && out.isNotEmpty) {
+          logger?.call('[$logTag] Continuation page $page failed ($e); returning ${out.length} items');
+          break;
+        }
+        rethrow;
+      }
+      final parsed = parsePage(decoded, page: page, limit: safeLimit);
+      var added = 0;
+      for (final item in parsed.items) {
+        if (out.length >= safeLimit) break;
+        if (seen.add(idOf(item))) {
+          out.add(item);
+          added++;
+        }
+      }
+      final nextToken = parsed.continuationToken;
+      // Allow page 0 with added == 0 (e.g., Shorts-only first page) to follow a valid continuation token.
+      if ((page > 0 && added == 0) ||
+          nextToken == null ||
+          nextToken.isEmpty ||
+          !usedTokens.add(nextToken)) {
+        break;
+      }
+      continuationToken = nextToken;
+    }
+
+    return out;
+  }
+
+  Future<List<T>> _fetchBrowsePages<T>({
+    required String browseId,
+    required String logTag,
+    required int limit,
+    required YouTubeCookieSnapshot cookies,
+    String? referer,
+    required ({List<T> items, String? continuationToken}) Function(
+      Map<String, dynamic> data, {
+      required int page,
+      required int limit,
+    }) parsePage,
+    required String Function(T item) idOf,
+  }) async {
+    try {
+      return await _fetchBrowsePagesOnce<T>(
+        browseId: browseId,
+        logTag: logTag,
+        limit: limit,
+        cookies: cookies,
+        referer: referer,
+        parsePage: parsePage,
+        idOf: idOf,
+      );
+    } on _InnertubeAuthException catch (e) {
+      final provider = cookieProvider;
+      if (provider is RefreshableYouTubeCookieProvider) {
+        logger?.call('[$logTag] Stale YouTube session detected ($e); refreshing cookies and retrying once');
+        final refreshed = await provider.refreshCookies(staleSnapshot: cookies);
+        if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+          try {
+            return await _fetchBrowsePagesOnce<T>(
+              browseId: browseId,
+              logTag: logTag,
+              limit: limit,
+              cookies: refreshed,
+              referer: referer,
+              parsePage: parsePage,
+              idOf: idOf,
+            );
+          } on _InnertubeAuthException catch (retryErr) {
+            _throwPublicAuthError(logTag, retryErr);
+          }
+        } else {
+          logger?.call('[$logTag] Cookie refresh returned no usable cookies; skipping retry');
+        }
+      }
+      _throwPublicAuthError(logTag, e);
+    }
+  }
+
   /// Fetches authenticated Home recommendations via YouTube Innertube
   /// `/youtubei/v1/browse` (`FEwhat_to_watch`) so watch progress and resume
   /// timestamps are included. Returns an empty list if cookies are unavailable.
@@ -421,64 +641,102 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     if (snapshot == null || snapshot.cookieHeader.isEmpty) {
       return const [];
     }
+    return _fetchBrowsePages<RecommendedVideo>(
+      browseId: 'FEwhat_to_watch',
+      logTag: 'RECS',
+      limit: limit,
+      cookies: snapshot,
+      idOf: (v) => v.id,
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowseRecommendationsResponse(data, limit: limit);
+        return (items: parsed.videos, continuationToken: parsed.continuationToken);
+      },
+    );
+  }
 
-    final safeLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
-    final headers = _buildHeaders(referer: '$_origin/', cookies: snapshot);
+  /// Fetches authenticated Subscriptions feed via `FEsubscriptions` (excludes Shorts).
+  Future<List<RecommendedVideo>> fetchSubscriptions({int limit = 30}) async {
+    final snapshot = await _requireCookies('Subscriptions');
+    return _fetchBrowsePages<RecommendedVideo>(
+      browseId: 'FEsubscriptions',
+      logTag: 'SUBS',
+      limit: limit,
+      cookies: snapshot,
+      idOf: (v) => v.id,
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowseRecommendationsResponse(data, limit: limit);
+        return (items: parsed.videos, continuationToken: parsed.continuationToken);
+      },
+    );
+  }
 
-    final seen = <String>{};
-    final out = <RecommendedVideo>[];
-    final usedTokens = <String>{};
-    String? continuationToken;
+  /// Fetches authenticated Watch History via `FEhistory` (excludes Shorts).
+  Future<List<RecommendedVideo>> fetchHistory({int limit = 30}) async {
+    final snapshot = await _requireCookies('History');
+    return _fetchBrowsePages<RecommendedVideo>(
+      browseId: 'FEhistory',
+      logTag: 'HISTORY',
+      limit: limit,
+      cookies: snapshot,
+      idOf: (v) => v.id,
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowseHistoryResponse(data, limit: limit);
+        return (items: parsed.videos, continuationToken: parsed.continuationToken);
+      },
+    );
+  }
 
-    for (var page = 0; page <= _maxBrowseContinuationPages && out.length < safeLimit; page++) {
-      final payload = <String, dynamic>{
-        if (continuationToken == null)
-          'browseId': 'FEwhat_to_watch'
-        else
-          'continuation': continuationToken,
-        'context': _clientContext,
-      };
+  /// Fetches authenticated user playlists via `FEplaylist_aggregation`.
+  Future<List<PlaylistSummary>> fetchPlaylists({int limit = 50}) async {
+    final snapshot = await _requireCookies('Playlists');
+    return _fetchBrowsePages<PlaylistSummary>(
+      browseId: 'FEplaylist_aggregation',
+      logTag: 'PLAYLISTS',
+      limit: limit,
+      cookies: snapshot,
+      idOf: (p) => p.id,
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowsePlaylistsResponse(data, limit: limit);
+        return (items: parsed.playlists, continuationToken: parsed.continuationToken);
+      },
+    );
+  }
 
-      final ({int statusCode, String body}) resp;
-      final dynamic decoded;
-      try {
-        resp = await _postJson(Uri.parse(_browseUrl), headers, jsonEncode(payload));
-        if (resp.statusCode != HttpStatus.ok) {
-          final msg = 'Innertube /browse HTTP ${resp.statusCode} (page=$page)';
-          logger?.call('[RECS] $msg');
-          throw HttpException(msg);
+  /// Fetches videos inside a YouTube playlist (`VL<playlistId>`).
+  Future<PlaylistVideosData> fetchPlaylistVideos(
+    String playlistId, {
+    int limit = 50,
+  }) async {
+    final snapshot = await _requireCookies('Playlist videos');
+    final trimmedId = playlistId.trim();
+    final browseId = trimmedId.startsWith('VL') ? trimmedId : 'VL$trimmedId';
+    final rawListId = trimmedId.startsWith('VL') ? trimmedId.substring(2) : trimmedId;
+    String title = '';
+    String subtitle = '';
+
+    final videos = await _fetchBrowsePages<RecommendedVideo>(
+      browseId: browseId,
+      logTag: 'PLAYLIST',
+      limit: limit,
+      cookies: snapshot,
+      referer: rawListId.isNotEmpty ? '$_origin/playlist?list=$rawListId' : '$_origin/',
+      idOf: (v) => v.id,
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowsePlaylistVideosResponse(data, limit: limit);
+        if (page == 0) {
+          title = parsed.title;
+          subtitle = parsed.subtitle;
         }
-        decoded = jsonDecode(resp.body);
-        if (decoded is! Map<String, dynamic>) {
-          throw const FormatException('Innertube /browse returned non-object JSON');
-        }
-      } catch (e) {
-        if (page > 0 && out.isNotEmpty) {
-          logger?.call('[RECS] Continuation page $page failed ($e); returning ${out.length} videos');
-          break;
-        }
-        rethrow;
-      }
-      final parsed = parseBrowseRecommendationsResponse(decoded, limit: safeLimit);
-      var added = 0;
-      for (final video in parsed.videos) {
-        if (out.length >= safeLimit) break;
-        if (seen.add(video.id)) {
-          out.add(video);
-          added++;
-        }
-      }
-      final nextToken = parsed.continuationToken;
-      if (added == 0 ||
-          nextToken == null ||
-          nextToken.isEmpty ||
-          !usedTokens.add(nextToken)) {
-        break;
-      }
-      continuationToken = nextToken;
-    }
+        return (items: parsed.videos, continuationToken: parsed.continuationToken);
+      },
+    );
 
-    return out;
+    return PlaylistVideosData(
+      playlistId: trimmedId,
+      title: title,
+      subtitle: subtitle,
+      videos: videos,
+    );
   }
 
   /// Normalizes YouTube watch progress for thumbnail display and playback resume.
@@ -518,26 +776,16 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     return (watchedPercent: percent, resumePositionSeconds: resumeSec);
   }
 
+  static bool _isShortVideoRenderer(Map<String, dynamic> vr) =>
+      _asMap(vr['navigationEndpoint']).containsKey('reelWatchEndpoint');
+
   /// Parses video items and continuation token from YouTube `/youtubei/v1/browse` JSON.
   static ({List<RecommendedVideo> videos, String? continuationToken})
       parseBrowseRecommendationsResponse(
     Map<String, dynamic> data, {
     int limit = 30,
   }) {
-    final rawItems = <dynamic>[];
-    final tabs = _asList(_asMap(_asMap(data['contents'])['twoColumnBrowseResultsRenderer'])['tabs']);
-    for (final rawTab in tabs) {
-      final tr = _asMap(_asMap(rawTab)['tabRenderer']);
-      if (tr['selected'] == true) {
-        rawItems.addAll(_asList(_asMap(_asMap(tr['content'])['richGridRenderer'])['contents']));
-        break;
-      }
-    }
-    for (final rawAction in _asList(data['onResponseReceivedActions'])) {
-      final action = _asMap(_asMap(rawAction)['appendContinuationItemsAction']);
-      rawItems.addAll(_asList(action['continuationItems']));
-    }
-
+    final rawItems = _collectSelectedTabItems(data, gridMode: true);
     final seen = <String>{};
     final out = <RecommendedVideo>[];
     String? continuationToken;
@@ -545,14 +793,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     for (final raw in rawItems) {
       final entry = _asMap(raw);
       if (entry.containsKey('continuationItemRenderer')) {
-        final token = (_asMap(
-          _asMap(_asMap(entry['continuationItemRenderer'])['continuationEndpoint'])[
-              'continuationCommand'],
-        )['token'] ??
-                '')
-            .toString()
-            .trim();
-        if (token.isNotEmpty) continuationToken ??= token;
+        final token = _extractContinuationToken(entry);
+        if (token != null) continuationToken ??= token;
         continue;
       }
       if (out.length >= limit) continue;
@@ -563,7 +805,10 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       if (itemMap.containsKey('lockupViewModel')) {
         parsed = _parseLockupViewModel(_asMap(itemMap['lockupViewModel']));
       } else if (itemMap.containsKey('videoRenderer')) {
-        parsed = _parseVideoRenderer(_asMap(itemMap['videoRenderer']), preferOwnerText: true);
+        final vr = _asMap(itemMap['videoRenderer']);
+        if (!_isShortVideoRenderer(vr)) {
+          parsed = _parseVideoRenderer(vr, preferOwnerText: true);
+        }
       }
       if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
         continue;
@@ -572,6 +817,260 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     }
 
     return (videos: out, continuationToken: continuationToken);
+  }
+
+  /// Parses video items and continuation token from YouTube `/youtubei/v1/browse` (`FEhistory`) JSON.
+  static ({List<RecommendedVideo> videos, String? continuationToken})
+      parseBrowseHistoryResponse(
+    Map<String, dynamic> data, {
+    int limit = 30,
+  }) {
+    final rawItems = _unwrapItemSections(_collectSelectedTabItems(data, gridMode: false));
+    final seen = <String>{};
+    final out = <RecommendedVideo>[];
+    String? continuationToken;
+
+    for (final raw in rawItems) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('continuationItemRenderer')) {
+        final token = _extractContinuationToken(entry);
+        if (token != null) continuationToken ??= token;
+        continue;
+      }
+      if (out.length >= limit) continue;
+      if (entry.containsKey('reelShelfRenderer') || entry.containsKey('shortsLockupViewModel')) {
+        continue;
+      }
+
+      RecommendedVideo? parsed;
+      if (entry.containsKey('lockupViewModel')) {
+        parsed = _parseLockupViewModel(_asMap(entry['lockupViewModel']));
+      } else if (entry.containsKey('videoRenderer')) {
+        final vr = _asMap(entry['videoRenderer']);
+        if (!_isShortVideoRenderer(vr)) {
+          parsed = _parseVideoRenderer(vr, preferOwnerText: true);
+        }
+      }
+      if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
+        continue;
+      }
+      out.add(parsed);
+    }
+
+    return (videos: out, continuationToken: continuationToken);
+  }
+
+  /// Parses playlist cards and continuation token from `FEplaylist_aggregation` JSON.
+  static ({List<PlaylistSummary> playlists, String? continuationToken})
+      parseBrowsePlaylistsResponse(
+    Map<String, dynamic> data, {
+    int limit = 50,
+  }) {
+    final rawItems = _collectSelectedTabItems(data, gridMode: true);
+    final seen = <String>{};
+    final out = <PlaylistSummary>[];
+    String? continuationToken;
+
+    for (final raw in rawItems) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('continuationItemRenderer')) {
+        final token = _extractContinuationToken(entry);
+        if (token != null) continuationToken ??= token;
+        continue;
+      }
+      if (out.length >= limit) continue;
+
+      final content = _asMap(entry['richItemRenderer'])['content'];
+      final itemMap = content is Map<String, dynamic> ? content : entry;
+      if (!itemMap.containsKey('lockupViewModel')) continue;
+
+      final parsed = _parsePlaylistLockupViewModel(_asMap(itemMap['lockupViewModel']));
+      if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
+        continue;
+      }
+      out.add(parsed);
+    }
+
+    return (playlists: out, continuationToken: continuationToken);
+  }
+
+  /// Parses playlist header and videos from a `VL<playlistId>` browse response.
+  static ({String title, String subtitle, List<RecommendedVideo> videos, String? continuationToken})
+      parseBrowsePlaylistVideosResponse(
+    Map<String, dynamic> data, {
+    int limit = 50,
+  }) {
+    final header = _asMap(data['header']);
+    String title = '';
+    String subtitle = '';
+    if (header.containsKey('playlistHeaderRenderer')) {
+      final phr = _asMap(header['playlistHeaderRenderer']);
+      title = _extractText(phr['title']);
+      subtitle = _extractText(phr['numVideosText']);
+    } else if (header.containsKey('pageHeaderRenderer')) {
+      final phr = _asMap(header['pageHeaderRenderer']);
+      final vm = _asMap(_asMap(phr['content'])['pageHeaderViewModel']);
+      final dynamicTitle =
+          (_asMap(_asMap(_asMap(vm['title'])['dynamicTextViewModel'])['text'])['content'] ?? '')
+              .toString()
+              .trim();
+      title = dynamicTitle.isNotEmpty
+          ? dynamicTitle
+          : (phr['pageTitle'] ?? '').toString().trim();
+      final rows = _asList(_asMap(_asMap(vm['metadata'])['contentMetadataViewModel'])['metadataRows']);
+      subtitle = _joinMetadataRows(rows, skipBoilerplate: false);
+    }
+
+    final rawItems = <dynamic>[];
+    for (final rawInner in _unwrapItemSections(_collectSelectedTabItems(data, gridMode: false))) {
+      final inner = _asMap(rawInner);
+      if (inner.containsKey('playlistVideoListRenderer')) {
+        rawItems.addAll(_asList(_asMap(inner['playlistVideoListRenderer'])['contents']));
+      } else if (inner.containsKey('continuationItemRenderer') ||
+          inner.containsKey('playlistVideoRenderer')) {
+        rawItems.add(inner);
+      }
+    }
+
+    final seen = <String>{};
+    final out = <RecommendedVideo>[];
+    String? continuationToken;
+
+    for (final raw in rawItems) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('continuationItemRenderer')) {
+        final token = _extractContinuationToken(entry);
+        if (token != null) continuationToken ??= token;
+        continue;
+      }
+      if (out.length >= limit) continue;
+      if (!entry.containsKey('playlistVideoRenderer')) continue;
+
+      final parsed = _parseVideoRenderer(
+        _asMap(entry['playlistVideoRenderer']),
+        preferOwnerText: false,
+      );
+      if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
+        continue;
+      }
+      out.add(parsed);
+    }
+
+    return (
+      title: title,
+      subtitle: subtitle,
+      videos: out,
+      continuationToken: continuationToken,
+    );
+  }
+
+  static List<dynamic> _collectSelectedTabItems(
+    Map<String, dynamic> data, {
+    required bool gridMode,
+  }) {
+    final rawItems = <dynamic>[];
+    final tabs = _asList(_asMap(_asMap(data['contents'])['twoColumnBrowseResultsRenderer'])['tabs']);
+    for (final rawTab in tabs) {
+      final tr = _asMap(_asMap(rawTab)['tabRenderer']);
+      if (tr['selected'] == true) {
+        final content = _asMap(tr['content']);
+        rawItems.addAll(
+          _asList(_asMap(content[gridMode ? 'richGridRenderer' : 'sectionListRenderer'])['contents']),
+        );
+        break;
+      }
+    }
+    for (final rawAction in _asList(data['onResponseReceivedActions'])) {
+      final action = _asMap(_asMap(rawAction)['appendContinuationItemsAction']);
+      rawItems.addAll(_asList(action['continuationItems']));
+    }
+    return rawItems;
+  }
+
+  static List<dynamic> _unwrapItemSections(List<dynamic> items) {
+    final unwrapped = <dynamic>[];
+    for (final raw in items) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('itemSectionRenderer')) {
+        unwrapped.addAll(_asList(_asMap(entry['itemSectionRenderer'])['contents']));
+      } else {
+        unwrapped.add(entry);
+      }
+    }
+    return unwrapped;
+  }
+
+  static String? _extractContinuationToken(Map<String, dynamic> entry) {
+    final token = (_asMap(
+      _asMap(_asMap(entry['continuationItemRenderer'])['continuationEndpoint'])[
+          'continuationCommand'],
+    )['token'] ??
+            '')
+        .toString()
+        .trim();
+    return token.isEmpty ? null : token;
+  }
+
+  static PlaylistSummary? _parsePlaylistLockupViewModel(Map<String, dynamic> vm) {
+    final contentType = (vm['contentType'] ?? '').toString();
+    if (contentType != 'LOCKUP_CONTENT_TYPE_PLAYLIST') return null;
+
+    final id = (vm['contentId'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+
+    final metaVm = _asMap(_asMap(vm['metadata'])['lockupMetadataViewModel']);
+    final title = (_asMap(metaVm['title'])['content'] ?? '').toString().trim();
+    if (title.isEmpty) return null;
+
+    final rows = _asList(_asMap(_asMap(metaVm['metadata'])['contentMetadataViewModel'])['metadataRows']);
+    final subtitle = _joinMetadataRows(rows, skipBoilerplate: true);
+
+    final primaryThumb = _asMap(
+      _asMap(_asMap(vm['contentImage'])['collectionThumbnailViewModel'])['primaryThumbnail'],
+    )['thumbnailViewModel'];
+    final thumbVm = _asMap(primaryThumb ?? _asMap(vm['contentImage'])['thumbnailViewModel']);
+    final thumbnailUrl = _pickLargestThumbnailOrEmpty(_asList(_asMap(thumbVm['image'])['sources']));
+
+    String videoCountText = '';
+    for (final rawOverlay in _asList(thumbVm['overlays'])) {
+      final badges = _asList(
+        _asMap(_asMap(rawOverlay)['thumbnailOverlayBadgeViewModel'])['thumbnailBadges'],
+      );
+      for (final rawBadge in badges) {
+        final text = (_asMap(_asMap(rawBadge)['thumbnailBadgeViewModel'])['text'] ?? '')
+            .toString()
+            .trim();
+        if (text.isNotEmpty) {
+          videoCountText = text;
+          break;
+        }
+      }
+      if (videoCountText.isNotEmpty) break;
+    }
+
+    return PlaylistSummary(
+      id: id,
+      title: title,
+      subtitle: subtitle,
+      thumbnailUrl: thumbnailUrl,
+      videoCountText: videoCountText,
+    );
+  }
+
+  static String _joinMetadataRows(List<dynamic> rows, {required bool skipBoilerplate}) {
+    final parts = <String>[];
+    for (final rawRow in rows) {
+      for (final rawPart in _asList(_asMap(rawRow)['metadataParts'])) {
+        final text = (_asMap(_asMap(rawPart)['text'])['content'] ?? '').toString().trim();
+        if (text.isEmpty) continue;
+        if (skipBoilerplate) {
+          final lower = text.toLowerCase();
+          if (lower == 'playlist' || lower == 'view full playlist') continue;
+        }
+        parts.add(text);
+      }
+    }
+    return parts.join(' • ');
   }
 
   /// Parses related video items from YouTube `/youtubei/v1/next` JSON.
@@ -589,17 +1088,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     );
     if (results.isEmpty) return const [];
 
-    final items = <dynamic>[];
-    for (final entry in results) {
-      final map = _asMap(entry);
-      final sectionContents = _asList(_asMap(map['itemSectionRenderer'])['contents']);
-      if (sectionContents.isNotEmpty) {
-        items.addAll(sectionContents);
-      } else {
-        items.add(entry);
-      }
-    }
-
+    final items = _unwrapItemSections(results);
     final seen = <String>{};
     final out = <RecommendedVideo>[];
     for (final raw in items) {
@@ -740,10 +1229,28 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       _asList(_asMap(r['thumbnail'])['thumbnails']),
       videoId,
     );
-    final lengthText = _extractText(r['lengthText']);
-    final isLive = lengthText.toUpperCase() == 'LIVE';
-    final durationSeconds = isLive ? null : parseDurationText(lengthText);
-    final uploadDate = _extractText(r['publishedTimeText']).replaceAll('\u00a0', ' ');
+    final rawLengthText = _extractText(r['lengthText']);
+    final isLive = rawLengthText.toUpperCase() == 'LIVE';
+    var lengthText = rawLengthText;
+    int? durationSeconds = isLive ? null : parseDurationText(rawLengthText);
+    if (!isLive && durationSeconds == null) {
+      final fallbackSec = int.tryParse((r['lengthSeconds'] ?? '').toString().trim());
+      if (fallbackSec != null && fallbackSec > 0) {
+        durationSeconds = fallbackSec;
+        lengthText = formatDurationSeconds(fallbackSec);
+      }
+    }
+    var uploadDate = _extractText(r['publishedTimeText']).replaceAll('\u00a0', ' ');
+    if (uploadDate.isEmpty) {
+      final infoText = _extractText(r['videoInfo']).replaceAll('\u00a0', ' ');
+      for (final segment in infoText.split('•')) {
+        final trimmed = segment.trim();
+        if (trimmed.isNotEmpty && _relativeDateRegex.hasMatch(trimmed)) {
+          uploadDate = trimmed;
+          break;
+        }
+      }
+    }
 
     int? rawPercent;
     for (final overlay in _asList(r['thumbnailOverlays'])) {
@@ -778,6 +1285,18 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     );
   }
 
+  /// Formats integer seconds as `"M:SS"` or `"H:MM:SS"`.
+  static String formatDurationSeconds(int seconds) {
+    final safe = seconds < 0 ? 0 : seconds;
+    final h = safe ~/ 3600;
+    final m = (safe % 3600) ~/ 60;
+    final s = safe % 60;
+    if (h > 0) {
+      return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+    }
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
+
   /// Parses `"MM:SS"` or `"H:MM:SS"` into integer seconds, returning `null` if invalid.
   static int? parseDurationText(String text) {
     final trimmed = text.trim();
@@ -793,7 +1312,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     return total;
   }
 
-  static String _pickLargestThumbnail(List<dynamic> sources, String videoId) {
+  static String _pickLargestThumbnailOrEmpty(List<dynamic> sources) {
     String bestUrl = '';
     var bestWidth = -1;
     for (final item in sources) {
@@ -806,7 +1325,12 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
         bestUrl = rawUrl.startsWith('//') ? 'https:$rawUrl' : rawUrl;
       }
     }
-    if (bestUrl.isNotEmpty) return bestUrl;
+    return bestUrl;
+  }
+
+  static String _pickLargestThumbnail(List<dynamic> sources, String videoId) {
+    final best = _pickLargestThumbnailOrEmpty(sources);
+    if (best.isNotEmpty) return best;
     return 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg';
   }
 

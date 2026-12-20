@@ -202,6 +202,59 @@ class ChannelVideosData {
   }
 }
 
+class PlaylistSummary {
+  final String id;
+  final String title;
+  final String subtitle;
+  final String thumbnailUrl;
+  final String videoCountText;
+
+  const PlaylistSummary({
+    required this.id,
+    required this.title,
+    this.subtitle = '',
+    this.thumbnailUrl = '',
+    this.videoCountText = '',
+  });
+
+  factory PlaylistSummary.fromJson(Map<String, dynamic> json) {
+    return PlaylistSummary(
+      id: (json['id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      subtitle: (json['subtitle'] ?? '').toString(),
+      thumbnailUrl: (json['thumbnailUrl'] ?? '').toString(),
+      videoCountText: (json['videoCountText'] ?? '').toString(),
+    );
+  }
+}
+
+class PlaylistVideosData {
+  final String playlistId;
+  final String title;
+  final String subtitle;
+  final List<RecommendedVideo> videos;
+
+  const PlaylistVideosData({
+    required this.playlistId,
+    required this.title,
+    this.subtitle = '',
+    required this.videos,
+  });
+
+  factory PlaylistVideosData.fromJson(Map<String, dynamic> json) {
+    final rawVideos = (json['videos'] as List<dynamic>?) ?? const [];
+    return PlaylistVideosData(
+      playlistId: (json['playlistId'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      subtitle: (json['subtitle'] ?? '').toString(),
+      videos: rawVideos
+          .whereType<Map<String, dynamic>>()
+          .map(RecommendedVideo.fromJson)
+          .toList(),
+    );
+  }
+}
+
 const List<String> _uploadMonths = [
   'Jan',
   'Feb',

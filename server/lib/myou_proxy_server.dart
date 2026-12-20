@@ -22,6 +22,11 @@ class _CachedEntry<T> {
 }
 
 typedef RecommendationsFetcher = Future<List<RecommendedVideo>> Function({required int limit});
+typedef PlaylistsFetcher = Future<List<PlaylistSummary>> Function({required int limit});
+typedef PlaylistVideosFetcher = Future<PlaylistVideosData> Function(
+  String playlistId, {
+  required int limit,
+});
 
 class MyouProxyServer {
   static const String _desktopUserAgent =
@@ -44,6 +49,10 @@ class MyouProxyServer {
   RelatedVideosRunner? _relatedRunner;
   final bool _ownsRelatedRunner;
   RecommendationsFetcher? _recommendationsInnertubeFetcher;
+  RecommendationsFetcher? _subscriptionsFetcher;
+  RecommendationsFetcher? _historyFetcher;
+  PlaylistsFetcher? _playlistsFetcher;
+  PlaylistVideosFetcher? _playlistVideosFetcher;
   WatchProgressReporter? _watchProgressReporter;
   final bool _ownsWatchProgressReporter;
   final Duration transientRetryDelay;
@@ -55,9 +64,23 @@ class MyouProxyServer {
   final HttpClient _httpClient = HttpClient()..idleTimeout = const Duration(seconds: 30);
   static final RegExp _videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{3,32}$');
   static final RegExp _channelIdRegex = RegExp(r'^@?[A-Za-z0-9._-]{2,64}$');
+  static final RegExp _playlistIdRegex = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
 
+  int _browseCacheEpoch = 0;
   final Map<int, _CachedEntry<List<RecommendedVideo>>> _recommendationsCache = {};
   final Map<int, Future<List<RecommendedVideo>>> _inFlightRecommendations = {};
+  final Map<int, _CachedEntry<List<RecommendedVideo>>> _subscriptionsCache = {};
+  final Map<int, Future<List<RecommendedVideo>>> _inFlightSubscriptions = {};
+  final Map<int, int> _subscriptionsEpoch = {};
+  final Map<int, _CachedEntry<List<RecommendedVideo>>> _historyCache = {};
+  final Map<int, Future<List<RecommendedVideo>>> _inFlightHistory = {};
+  final Map<int, int> _historyEpoch = {};
+  final Map<int, _CachedEntry<List<PlaylistSummary>>> _playlistsCache = {};
+  final Map<int, Future<List<PlaylistSummary>>> _inFlightPlaylists = {};
+  final Map<int, int> _playlistsEpoch = {};
+  final Map<String, _CachedEntry<PlaylistVideosData>> _playlistVideosCache = {};
+  final Map<String, Future<PlaylistVideosData>> _inFlightPlaylistVideos = {};
+  final Map<String, int> _playlistVideosEpoch = {};
   final Map<String, _CachedEntry<ChannelVideosData>> _channelVideosCache = {};
   final Map<String, Future<ChannelVideosData>> _inFlightChannelVideos = {};
   final Map<String, _CachedEntry<List<RecommendedVideo>>> _searchCache = {};
@@ -89,6 +112,10 @@ class MyouProxyServer {
     SearchVideosRunner? searchRunner,
     RelatedVideosRunner? relatedRunner,
     RecommendationsFetcher? recommendationsInnertubeFetcher,
+    RecommendationsFetcher? subscriptionsFetcher,
+    RecommendationsFetcher? historyFetcher,
+    PlaylistsFetcher? playlistsFetcher,
+    PlaylistVideosFetcher? playlistVideosFetcher,
     WatchProgressReporter? watchProgressReporter,
     WatchSessionExtractor? watchSessionExtractorOverride,
     WatchPingTransport? watchPingTransportOverride,
@@ -112,6 +139,10 @@ class MyouProxyServer {
       relatedRunner: relatedRunner,
       ownsRelatedRunner: ownsRelated,
       recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
+      subscriptionsFetcher: subscriptionsFetcher,
+      historyFetcher: historyFetcher,
+      playlistsFetcher: playlistsFetcher,
+      playlistVideosFetcher: playlistVideosFetcher,
       watchProgressReporter: watchProgressReporter,
       ownsWatchProgressReporter: ownsReporter,
       transientRetryDelay: transientRetryDelay,
@@ -132,6 +163,14 @@ class MyouProxyServer {
       );
       server._relatedRunner = innertubeFetcher;
       server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
+      server._subscriptionsFetcher ??= ({required int limit}) =>
+          innertubeFetcher.fetchSubscriptions(limit: limit);
+      server._historyFetcher ??= ({required int limit}) =>
+          innertubeFetcher.fetchHistory(limit: limit);
+      server._playlistsFetcher ??= ({required int limit}) =>
+          innertubeFetcher.fetchPlaylists(limit: limit);
+      server._playlistVideosFetcher ??= (playlistId, {required int limit}) =>
+          innertubeFetcher.fetchPlaylistVideos(playlistId, limit: limit);
     }
     if (ownsReporter) {
       final extractor = watchSessionExtractorOverride ??
@@ -160,6 +199,10 @@ class MyouProxyServer {
     required RelatedVideosRunner? relatedRunner,
     required bool ownsRelatedRunner,
     required RecommendationsFetcher? recommendationsInnertubeFetcher,
+    required RecommendationsFetcher? subscriptionsFetcher,
+    required RecommendationsFetcher? historyFetcher,
+    required PlaylistsFetcher? playlistsFetcher,
+    required PlaylistVideosFetcher? playlistVideosFetcher,
     required WatchProgressReporter? watchProgressReporter,
     required bool ownsWatchProgressReporter,
     required this.transientRetryDelay,
@@ -170,6 +213,10 @@ class MyouProxyServer {
         _relatedRunner = relatedRunner,
         _ownsRelatedRunner = ownsRelatedRunner,
         _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
+        _subscriptionsFetcher = subscriptionsFetcher,
+        _historyFetcher = historyFetcher,
+        _playlistsFetcher = playlistsFetcher,
+        _playlistVideosFetcher = playlistVideosFetcher,
         _watchProgressReporter = watchProgressReporter,
         _ownsWatchProgressReporter = ownsWatchProgressReporter,
         _updateCatalog = updateCatalog;
@@ -205,8 +252,13 @@ class MyouProxyServer {
   }
 
   void _invalidateRecommendationsCache() {
+    _browseCacheEpoch++;
     _recommendationsCache.clear();
     _relatedCache.clear();
+    _historyCache.clear();
+    _inFlightHistory.clear();
+    _playlistVideosCache.clear();
+    _inFlightPlaylistVideos.clear();
   }
 
   Map<String, dynamic> _discoveryPayload() => {
@@ -255,6 +307,42 @@ class MyouProxyServer {
         await _sendJson(req, HttpStatus.ok, {'logs': List<String>.from(_logs)});
       } else if (path == '/api/recommendations') {
         await _handleRecommendations(req);
+      } else if (path == '/api/subscriptions') {
+        await _handleVideoBrowseFeed(
+          req,
+          label: 'SUBS',
+          fetcher: _subscriptionsFetcher,
+          cache: _subscriptionsCache,
+          inFlight: _inFlightSubscriptions,
+          epochs: _subscriptionsEpoch,
+          trackGlobalInvalidation: false,
+        );
+      } else if (path == '/api/history') {
+        await _handleVideoBrowseFeed(
+          req,
+          label: 'HISTORY',
+          fetcher: _historyFetcher,
+          cache: _historyCache,
+          inFlight: _inFlightHistory,
+          epochs: _historyEpoch,
+          trackGlobalInvalidation: true,
+        );
+      } else if (path == '/api/playlists') {
+        await _handlePlaylists(req);
+      } else if (path.startsWith('/api/playlists/')) {
+        final rest = path.substring('/api/playlists/'.length).split('/');
+        if (rest.length == 2 && rest[1] == 'videos') {
+          final String playlistId;
+          try {
+            playlistId = Uri.decodeComponent(rest[0]).trim();
+          } on ArgumentError {
+            await _sendJson(req, HttpStatus.badRequest, {'error': 'malformed playlistId'});
+            return;
+          }
+          await _handlePlaylistVideos(req, playlistId);
+        } else {
+          await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
+        }
       } else if (path == '/api/search') {
         await _handleSearch(req);
       } else if (path == '/api/updates/latest') {
@@ -357,6 +445,187 @@ class MyouProxyServer {
       'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
       'cached': false,
     });
+  }
+
+  Future<({_CachedEntry<V> entry, bool cached})?> _fetchWithEpochCache<K, V>({
+    required HttpRequest req,
+    required K cacheKey,
+    required bool forceRefresh,
+    required Map<K, _CachedEntry<V>> cache,
+    required Map<K, Future<V>> inFlight,
+    required Map<K, int> epochs,
+    required Future<V> Function() fetch,
+    required bool trackGlobalInvalidation,
+    bool Function(V value)? shouldCache,
+    int maxEntries = 32,
+  }) async {
+    if (forceRefresh) {
+      cache.remove(cacheKey);
+      inFlight.remove(cacheKey);
+      epochs[cacheKey] = (epochs[cacheKey] ?? 0) + 1;
+    } else {
+      final existing = cache[cacheKey];
+      if (existing != null && !existing.isExpired) {
+        return (entry: existing, cached: true);
+      }
+    }
+
+    var isCreator = false;
+    late final Future<V> future;
+    future = inFlight.putIfAbsent(cacheKey, () {
+      isCreator = true;
+      return fetch().whenComplete(() {
+        if (identical(inFlight[cacheKey], future)) {
+          inFlight.remove(cacheKey);
+        }
+      });
+    });
+    final expectedEpoch = epochs[cacheKey] ?? 0;
+    final expectedGlobalEpoch = _browseCacheEpoch;
+
+    final V value;
+    try {
+      value = await future;
+    } on StateError catch (e) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {'error': e.message});
+      return null;
+    } on HttpException catch (e) {
+      await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+      return null;
+    }
+
+    final entry = _CachedEntry(value, _recommendationsTtl);
+    final globalValid = !trackGlobalInvalidation || _browseCacheEpoch == expectedGlobalEpoch;
+    final cacheable = shouldCache == null || shouldCache(value);
+    if (cacheable && isCreator && (epochs[cacheKey] ?? 0) == expectedEpoch && globalValid) {
+      if (cache.length >= maxEntries) {
+        cache.removeWhere((_, v) => v.isExpired);
+        if (cache.length >= maxEntries) {
+          cache.remove(cache.keys.first);
+        }
+      }
+      cache[cacheKey] = entry;
+    }
+    return (entry: entry, cached: false);
+  }
+
+  Future<void> _handleVideoBrowseFeed(
+    HttpRequest req, {
+    required String label,
+    required RecommendationsFetcher? fetcher,
+    required Map<int, _CachedEntry<List<RecommendedVideo>>> cache,
+    required Map<int, Future<List<RecommendedVideo>>> inFlight,
+    required Map<int, int> epochs,
+    required bool trackGlobalInvalidation,
+  }) async {
+    if (fetcher == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': '$label feed requires authenticated Innertube cookies',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 100)
+        ? parsedLimit
+        : defaultRecommendationsLimit;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+
+    final result = await _fetchWithEpochCache<int, List<RecommendedVideo>>(
+      req: req,
+      cacheKey: limit,
+      forceRefresh: forceRefresh,
+      cache: cache,
+      inFlight: inFlight,
+      epochs: epochs,
+      fetch: () => fetcher(limit: limit),
+      trackGlobalInvalidation: trackGlobalInvalidation,
+      shouldCache: (videos) => videos.isNotEmpty,
+    );
+    if (result == null) return;
+    if (!result.cached) {
+      _log('[$label] Fetched ${result.entry.value.length} videos (limit=$limit, refresh=$forceRefresh)');
+    }
+
+    await _sendJson(req, HttpStatus.ok, {
+      'videos': result.entry.value.map((v) => v.toJson()).toList(),
+      'fetchedAt': result.entry.createdAt.toUtc().toIso8601String(),
+      'cached': result.cached,
+    });
+  }
+
+  Future<void> _handlePlaylists(HttpRequest req) async {
+    final fetcher = _playlistsFetcher;
+    if (fetcher == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': 'PLAYLISTS requires authenticated Innertube cookies',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 100) ? parsedLimit : 50;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+
+    final result = await _fetchWithEpochCache<int, List<PlaylistSummary>>(
+      req: req,
+      cacheKey: limit,
+      forceRefresh: forceRefresh,
+      cache: _playlistsCache,
+      inFlight: _inFlightPlaylists,
+      epochs: _playlistsEpoch,
+      fetch: () => fetcher(limit: limit),
+      trackGlobalInvalidation: false,
+      shouldCache: (playlists) => playlists.isNotEmpty,
+    );
+    if (result == null) return;
+    if (!result.cached) {
+      _log('[PLAYLISTS] Fetched ${result.entry.value.length} playlists (limit=$limit, refresh=$forceRefresh)');
+    }
+
+    await _sendJson(req, HttpStatus.ok, {
+      'playlists': result.entry.value.map((p) => p.toJson()).toList(),
+      'fetchedAt': result.entry.createdAt.toUtc().toIso8601String(),
+      'cached': result.cached,
+    });
+  }
+
+  Future<void> _handlePlaylistVideos(HttpRequest req, String playlistId) async {
+    if (!_playlistIdRegex.hasMatch(playlistId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid playlistId'});
+      return;
+    }
+
+    final fetcher = _playlistVideosFetcher;
+    if (fetcher == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': 'PLAYLIST videos require authenticated Innertube cookies',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 100) ? parsedLimit : 50;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+    final cacheKey = '$playlistId:$limit';
+
+    final result = await _fetchWithEpochCache<String, PlaylistVideosData>(
+      req: req,
+      cacheKey: cacheKey,
+      forceRefresh: forceRefresh,
+      cache: _playlistVideosCache,
+      inFlight: _inFlightPlaylistVideos,
+      epochs: _playlistVideosEpoch,
+      fetch: () => fetcher(playlistId, limit: limit),
+      trackGlobalInvalidation: true,
+      shouldCache: (data) => data.videos.isNotEmpty,
+    );
+    if (result == null) return;
+    if (!result.cached) {
+      _log('[PLAYLIST] $playlistId -> ${result.entry.value.videos.length} videos (limit=$limit, refresh=$forceRefresh)');
+    }
+
+    await _sendJson(req, HttpStatus.ok, result.entry.value.toJson());
   }
 
   Future<List<RecommendedVideo>> _fetchRecommendationsWithWatchProgress({
