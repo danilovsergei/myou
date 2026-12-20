@@ -5,14 +5,13 @@
             <size android:width="320dp" android:height="180dp" />
             <gradient
                 android:angle="135"
-                android:startColor="#1A1A22"
-                android:endColor="#0F0F12" />
+                android:startColor="#1E1015"
+                android:endColor="#140C0F" />
         </shape>
     </item>
-    <item android:gravity="center">
-        <shape android:shape="oval">
-            <size android:width="72dp" android:height="72dp" />
-            <solid android:color="#FF0033" />
-        </shape>
-    </item>
+    <item
+        android:width="172dp"
+        android:height="172dp"
+        android:gravity="center"
+        android:drawable="@drawable/ic_launcher_foreground" />
 </layer-list>

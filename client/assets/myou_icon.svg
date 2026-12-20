@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <clipPath id="i28_clip">
+      <rect x="76" y="106" width="360" height="300" rx="40" />
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" fill="#140C0F" />
+  <g clip-path="url(#i28_clip)">
+    <rect x="76" y="106" width="360" height="300" fill="#22181C" />
+    <rect x="76" y="106" width="360" height="72" fill="#D90429" />
+    <polygon points="132,106 176,106 144,178 100,178" fill="#FFD6DE" />
+    <polygon points="224,106 268,106 236,178 192,178" fill="#FFD6DE" />
+    <polygon points="316,106 360,106 328,178 284,178" fill="#FFD6DE" />
+    <path d="M214 224c0-13 15-21 26-14l90 58c10 6 10 22 0 28l-90 58c-11 7-26-1-26-14V224z" fill="#F8FAFC" />
+  </g>
+  <rect x="76" y="106" width="360" height="300" rx="40" fill="none" stroke="#FF2A4B" stroke-width="10" />
+</svg>
