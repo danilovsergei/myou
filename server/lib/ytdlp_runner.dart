@@ -14,7 +14,17 @@ abstract class YtDlpRunner {
   Future<Map<String, dynamic>> extractVideoManifest(String videoId);
 }
 
-class ProcessYtDlpRunner implements YtDlpRunner {
+/// Optional interface for runners that can fetch a channel's newest-to-oldest video list.
+abstract interface class ChannelVideosRunner {
+  Future<ChannelVideosData> fetchChannelVideos(String channelId, {int limit = 30});
+}
+
+/// Optional interface for runners that can search YouTube videos by query.
+abstract interface class SearchVideosRunner {
+  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30});
+}
+
+class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVideosRunner {
   final String browser;
   final String? ytdlpOverride;
   final String? denoOverride;
@@ -36,18 +46,34 @@ class ProcessYtDlpRunner implements YtDlpRunner {
     return null;
   }
 
-  String _ytdlpBinary() {
-    if (ytdlpOverride != null && ytdlpOverride!.isNotEmpty) {
-      return ytdlpOverride!;
+  /// Resolves yt-dlp preferring the project-local `server/bin/yt-dlp` binary
+  /// before falling back to user/system locations.
+  static String? resolveDefaultYtDlpPath({
+    String? override,
+    String? resolvedExecutablePath,
+    String? currentDirPath,
+    String? homeDir,
+  }) {
+    if (override != null && override.isNotEmpty) {
+      return override;
     }
-    final home = Platform.environment['HOME'] ?? '';
+    final execPath = resolvedExecutablePath ?? Platform.resolvedExecutable;
+    final execDir = File(execPath).parent.path;
+    final cwd = currentDirPath ?? Directory.current.path;
+    final home = homeDir ?? (Platform.environment['HOME'] ?? '');
     return resolveExistingBinary([
-          '$home/bin/yt-dlp',
-          '$home/.local/bin/yt-dlp',
-          '/usr/local/bin/yt-dlp',
-          '/usr/bin/yt-dlp',
-        ]) ??
-        'yt-dlp';
+      '$execDir/yt-dlp',
+      '$cwd/bin/yt-dlp',
+      '$cwd/server/bin/yt-dlp',
+      if (home.isNotEmpty) '$home/bin/yt-dlp',
+      if (home.isNotEmpty) '$home/.local/bin/yt-dlp',
+      '/usr/local/bin/yt-dlp',
+      '/usr/bin/yt-dlp',
+    ]);
+  }
+
+  String _ytdlpBinary() {
+    return resolveDefaultYtDlpPath(override: ytdlpOverride) ?? 'yt-dlp';
   }
 
   String? _denoBinary() {
@@ -78,6 +104,8 @@ class ProcessYtDlpRunner implements YtDlpRunner {
       '--skip-download',
       '--dump-json',
       '--no-warnings',
+      '--extractor-args',
+      'youtubetab:approximate_date',
       if (denoPath != null && denoPath.isNotEmpty) ...['--js-runtimes', 'deno:$denoPath'],
       'https://www.youtube.com',
     ];
@@ -99,6 +127,60 @@ class ProcessYtDlpRunner implements YtDlpRunner {
       '-j',
       '--no-warnings',
       'https://www.youtube.com/watch?v=$videoId',
+    ];
+  }
+
+  static List<String> buildChannelVideosArgs({
+    required String channelId,
+    required int limit,
+    String? denoPath,
+    String? browserForCookies,
+  }) {
+    final normalized = channelId.trim();
+    final targetUrl = normalized.startsWith('@')
+        ? 'https://www.youtube.com/$normalized/videos'
+        : 'https://www.youtube.com/channel/$normalized/videos';
+    return [
+      if (denoPath != null && denoPath.isNotEmpty) ...['--js-runtimes', 'deno:$denoPath'],
+      if (browserForCookies != null && browserForCookies.isNotEmpty) ...[
+        '--cookies-from-browser',
+        browserForCookies,
+      ],
+      '--flat-playlist',
+      '--lazy-playlist',
+      '--playlist-end',
+      '$limit',
+      '--skip-download',
+      '--dump-single-json',
+      '--no-warnings',
+      '--extractor-args',
+      'youtubetab:approximate_date',
+      targetUrl,
+    ];
+  }
+
+  static List<String> buildSearchArgs({
+    required String query,
+    required int limit,
+    String? denoPath,
+    String? browserForCookies,
+  }) {
+    final trimmed = query.trim();
+    final safeLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
+    return [
+      if (denoPath != null && denoPath.isNotEmpty) ...['--js-runtimes', 'deno:$denoPath'],
+      if (browserForCookies != null && browserForCookies.isNotEmpty) ...[
+        '--cookies-from-browser',
+        browserForCookies,
+      ],
+      '--flat-playlist',
+      '--lazy-playlist',
+      '--skip-download',
+      '--dump-json',
+      '--no-warnings',
+      '--extractor-args',
+      'youtubetab:approximate_date',
+      'ytsearch$safeLimit:$trimmed',
     ];
   }
 
@@ -140,31 +222,84 @@ class ProcessYtDlpRunner implements YtDlpRunner {
   }
 
   @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async {
+  Future<Map<String, dynamic>> extractVideoManifest(String videoId) {
     final denoPath = _denoBinary();
-
-    // 1. Prefer cookieless extraction for fuller formats.
-    final cookielessResult = await _runYtDlp(
-      buildManifestArgs(videoId, denoPath: denoPath),
+    return _runWithCookieFallback<Map<String, dynamic>>(
+      commandTag: ['manifest', videoId],
+      label: 'extraction for $videoId',
+      cookielessArgs: buildManifestArgs(videoId, denoPath: denoPath),
+      cookieArgs: buildManifestArgs(videoId, denoPath: denoPath, browserForCookies: browser),
+      parser: _parseManifestResult,
     );
-    final (cookielessManifest, cookielessError) = _parseManifestResult(cookielessResult);
-    if (cookielessManifest != null) {
-      return cookielessManifest;
+  }
+
+  @override
+  Future<ChannelVideosData> fetchChannelVideos(String channelId, {int limit = 30}) {
+    final denoPath = _denoBinary();
+    return _runWithCookieFallback<ChannelVideosData>(
+      commandTag: ['channel', channelId],
+      label: 'channel fetch for $channelId',
+      cookielessArgs: buildChannelVideosArgs(
+        channelId: channelId,
+        limit: limit,
+        denoPath: denoPath,
+      ),
+      cookieArgs: buildChannelVideosArgs(
+        channelId: channelId,
+        limit: limit,
+        denoPath: denoPath,
+        browserForCookies: browser,
+      ),
+      parser: (res) => _parseChannelResult(res, channelId),
+    );
+  }
+
+  @override
+  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30}) {
+    final denoPath = _denoBinary();
+    final trimmed = query.trim();
+    return _runWithCookieFallback<List<RecommendedVideo>>(
+      commandTag: ['search', trimmed],
+      label: 'search for "$trimmed"',
+      cookielessArgs: buildSearchArgs(
+        query: trimmed,
+        limit: limit,
+        denoPath: denoPath,
+      ),
+      cookieArgs: buildSearchArgs(
+        query: trimmed,
+        limit: limit,
+        denoPath: denoPath,
+        browserForCookies: browser,
+      ),
+      parser: _parseSearchResult,
+    );
+  }
+
+  Future<T> _runWithCookieFallback<T>({
+    required List<String> commandTag,
+    required String label,
+    required List<String> cookielessArgs,
+    required List<String> cookieArgs,
+    required (T?, String?) Function(ProcessResult) parser,
+  }) async {
+    final cookielessResult = await _runYtDlp(cookielessArgs);
+    final (cookielessValue, cookielessError) = parser(cookielessResult);
+    if (cookielessValue != null) {
+      return cookielessValue;
     }
 
-    // 2. Fall back to browser cookies when cookieless fails (e.g. bot check / sign-in).
-    print('[MYOU_SERVER] Cookieless extraction failed for $videoId ($cookielessError); retrying with $browser cookies...');
-    final cookieResult = await _runYtDlp(
-      buildManifestArgs(videoId, denoPath: denoPath, browserForCookies: browser),
-    );
-    final (cookieManifest, cookieError) = _parseManifestResult(cookieResult);
-    if (cookieManifest != null) {
-      return cookieManifest;
+    // Fall back to browser cookies when cookieless fails (e.g. bot check / sign-in).
+    print('[MYOU_SERVER] Cookieless $label failed ($cookielessError); retrying with $browser cookies...');
+    final cookieResult = await _runYtDlp(cookieArgs);
+    final (cookieValue, cookieError) = parser(cookieResult);
+    if (cookieValue != null) {
+      return cookieValue;
     }
 
     throw ProcessException(
       'yt-dlp',
-      ['manifest', videoId],
+      commandTag,
       'cookieless=($cookielessError); cookie_fallback=($cookieError)',
       cookieResult.exitCode != 0 ? cookieResult.exitCode : cookielessResult.exitCode,
     );
@@ -188,6 +323,30 @@ class ProcessYtDlpRunner implements YtDlpRunner {
     } catch (e) {
       return (null, 'invalid manifest JSON ($e)');
     }
+  }
+
+  static (ChannelVideosData?, String?) _parseChannelResult(
+    ProcessResult result,
+    String channelId,
+  ) {
+    if (result.exitCode != 0) {
+      final stderrText = (result.stderr as String? ?? '').trim();
+      return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
+    }
+    try {
+      final stdoutText = result.stdout as String? ?? '';
+      return (FormatSelector.parseChannelVideosJson(stdoutText, fallbackChannelId: channelId), null);
+    } catch (e) {
+      return (null, 'invalid channel JSON ($e)');
+    }
+  }
+
+  static (List<RecommendedVideo>?, String?) _parseSearchResult(ProcessResult result) {
+    if (result.exitCode != 0) {
+      final stderrText = (result.stderr as String? ?? '').trim();
+      return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
+    }
+    return (FormatSelector.parseRecommendationsNdjson(result.stdout as String? ?? ''), null);
   }
 
   static String _truncate(String value, {int max = 400}) {

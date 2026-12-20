@@ -4,6 +4,9 @@ import 'dart:io';
 
 import 'format_selector.dart';
 import 'models.dart';
+import 'related_videos_fetcher.dart';
+import 'update_catalog.dart';
+import 'watch_progress_reporter.dart';
 import 'ytdlp_runner.dart';
 
 class _CachedEntry<T> {
@@ -22,37 +25,145 @@ class MyouProxyServer {
   static const String _desktopUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   static const Duration _recommendationsTtl = Duration(minutes: 2);
+  static const Duration _relatedTtl = Duration(minutes: 5);
+  static const int _maxRelatedCacheEntries = 64;
+  static const int _maxWatchProgressBodyBytes = 8192;
   static const Duration _manifestTtl = Duration(hours: 5);
   static const Duration _liveManifestTtl = Duration(minutes: 15);
   static const Duration _freshStreamWindow = Duration(seconds: 15);
+  static const int _transientMaxRetries = 2;
 
   final int httpPort;
   final int udpPort;
   final int defaultRecommendationsLimit;
   final YtDlpRunner runner;
+  final ChannelVideosRunner? _channelRunner;
+  final SearchVideosRunner? _searchRunner;
+  RelatedVideosRunner? _relatedRunner;
+  final bool _ownsRelatedRunner;
+  WatchProgressReporter? _watchProgressReporter;
+  final bool _ownsWatchProgressReporter;
   final Duration transientRetryDelay;
   final Set<String> extraAllowedUpstreamHosts;
+  final UpdateCatalog _updateCatalog;
 
   HttpServer? _httpServer;
   RawDatagramSocket? _udpSocket;
   final HttpClient _httpClient = HttpClient()..idleTimeout = const Duration(seconds: 30);
   static final RegExp _videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{3,32}$');
+  static final RegExp _channelIdRegex = RegExp(r'^@?[A-Za-z0-9._-]{2,64}$');
 
   final Map<int, _CachedEntry<List<RecommendedVideo>>> _recommendationsCache = {};
   final Map<int, Future<List<RecommendedVideo>>> _inFlightRecommendations = {};
+  final Map<String, _CachedEntry<ChannelVideosData>> _channelVideosCache = {};
+  final Map<String, Future<ChannelVideosData>> _inFlightChannelVideos = {};
+  final Map<String, _CachedEntry<List<RecommendedVideo>>> _searchCache = {};
+  final Map<String, Future<List<RecommendedVideo>>> _inFlightSearch = {};
+  final Map<String, int> _searchEpoch = {};
+  final Map<String, _CachedEntry<List<RecommendedVideo>>> _relatedCache = {};
+  final Map<String, Future<List<RecommendedVideo>>> _inFlightRelated = {};
+  final Map<String, int> _relatedEpoch = {};
 
   final Map<String, _CachedEntry<Map<String, dynamic>>> _manifestCache = {};
   final Map<String, Future<Map<String, dynamic>>> _inFlightManifests = {};
   final Map<String, _CachedEntry<String>> _streamUrlCache = {};
+  final List<String> _logs = [];
 
-  MyouProxyServer({
-    this.httpPort = 8090,
-    this.udpPort = 8091,
-    this.defaultRecommendationsLimit = 30,
+  void _log(String msg) {
+    final now = DateTime.now().toIso8601String().substring(11, 23);
+    final entry = '[$now] $msg';
+    _logs.add(entry);
+    if (_logs.length > 200) _logs.removeAt(0);
+    print(entry);
+  }
+
+  factory MyouProxyServer({
+    int httpPort = 8090,
+    int udpPort = 8091,
+    int defaultRecommendationsLimit = 30,
     YtDlpRunner? runner,
-    this.transientRetryDelay = const Duration(milliseconds: 500),
-    this.extraAllowedUpstreamHosts = const {},
-  }) : runner = runner ?? ProcessYtDlpRunner();
+    ChannelVideosRunner? channelRunner,
+    SearchVideosRunner? searchRunner,
+    RelatedVideosRunner? relatedRunner,
+    WatchProgressReporter? watchProgressReporter,
+    WatchSessionExtractor? watchSessionExtractorOverride,
+    WatchPingTransport? watchPingTransportOverride,
+    Duration transientRetryDelay = const Duration(milliseconds: 1750),
+    Set<String> extraAllowedUpstreamHosts = const {},
+    List<String>? binDirsOverride,
+  }) {
+    final resolvedRunner = runner ?? ProcessYtDlpRunner();
+    final ownsRelated = relatedRunner == null && resolvedRunner is ProcessYtDlpRunner;
+    final ownsReporter = watchProgressReporter == null &&
+        (watchSessionExtractorOverride != null || resolvedRunner is ProcessYtDlpRunner);
+    final server = MyouProxyServer._internal(
+      httpPort: httpPort,
+      udpPort: udpPort,
+      defaultRecommendationsLimit: defaultRecommendationsLimit,
+      runner: resolvedRunner,
+      channelRunner: channelRunner ??
+          (resolvedRunner is ChannelVideosRunner ? resolvedRunner as ChannelVideosRunner : null),
+      searchRunner: searchRunner ??
+          (resolvedRunner is SearchVideosRunner ? resolvedRunner as SearchVideosRunner : null),
+      relatedRunner: relatedRunner,
+      ownsRelatedRunner: ownsRelated,
+      watchProgressReporter: watchProgressReporter,
+      ownsWatchProgressReporter: ownsReporter,
+      transientRetryDelay: transientRetryDelay,
+      extraAllowedUpstreamHosts: extraAllowedUpstreamHosts,
+      updateCatalog: UpdateCatalog(
+        binDirs: binDirsOverride ?? UpdateCatalog.defaultBinDirs,
+      ),
+    );
+    if (ownsRelated) {
+      final procRunner = resolvedRunner;
+      server._relatedRunner = InnertubeRelatedVideosFetcher(
+        cookieProvider: ProcessYouTubeCookieProvider(
+          browser: procRunner.browser,
+          ytdlpOverride: procRunner.ytdlpOverride,
+          logger: server._log,
+        ),
+        logger: server._log,
+      );
+    }
+    if (ownsReporter) {
+      final extractor = watchSessionExtractorOverride ??
+          ProcessWatchSessionExtractor(
+            browser: (resolvedRunner as ProcessYtDlpRunner).browser,
+            ytdlpOverride: resolvedRunner.ytdlpOverride,
+            logger: server._log,
+          );
+      server._watchProgressReporter = WatchProgressReporter(
+        extractor: extractor,
+        pingTransport: watchPingTransportOverride,
+        onReported: server._invalidateRecommendationsCache,
+        logger: server._log,
+      );
+    }
+    return server;
+  }
+
+  MyouProxyServer._internal({
+    required this.httpPort,
+    required this.udpPort,
+    required this.defaultRecommendationsLimit,
+    required this.runner,
+    required ChannelVideosRunner? channelRunner,
+    required SearchVideosRunner? searchRunner,
+    required RelatedVideosRunner? relatedRunner,
+    required bool ownsRelatedRunner,
+    required WatchProgressReporter? watchProgressReporter,
+    required bool ownsWatchProgressReporter,
+    required this.transientRetryDelay,
+    required this.extraAllowedUpstreamHosts,
+    required UpdateCatalog updateCatalog,
+  })  : _channelRunner = channelRunner,
+        _searchRunner = searchRunner,
+        _relatedRunner = relatedRunner,
+        _ownsRelatedRunner = ownsRelatedRunner,
+        _watchProgressReporter = watchProgressReporter,
+        _ownsWatchProgressReporter = ownsWatchProgressReporter,
+        _updateCatalog = updateCatalog;
 
   int get boundHttpPort => _httpServer?.port ?? httpPort;
   int get boundUdpPort => _udpSocket?.port ?? udpPort;
@@ -60,22 +171,32 @@ class MyouProxyServer {
   Future<void> start() async {
     _httpServer = await HttpServer.bind(InternetAddress.anyIPv4, httpPort, shared: true);
     _httpServer!.listen(_handleHttpRequest);
-    print('[MYOU_SERVER] HTTP proxy listening on http://0.0.0.0:$boundHttpPort');
+    _log('[MYOU_SERVER] HTTP proxy listening on http://0.0.0.0:$boundHttpPort');
 
     try {
       _udpSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, udpPort);
       _udpSocket!.broadcastEnabled = true;
       _udpSocket!.listen(_handleUdpPacket);
-      print('[MYOU_SERVER] UDP discovery active on port $boundUdpPort');
+      _log('[MYOU_SERVER] UDP discovery active on port $boundUdpPort');
     } catch (e) {
-      print('[MYOU_SERVER] Warning: failed to bind UDP discovery port $udpPort: $e');
+      _log('[MYOU_SERVER] Warning: failed to bind UDP discovery port $udpPort: $e');
     }
   }
 
   Future<void> stop() async {
     _udpSocket?.close();
+    if (_ownsWatchProgressReporter) {
+      _watchProgressReporter?.close();
+    }
+    if (_ownsRelatedRunner && _relatedRunner is InnertubeRelatedVideosFetcher) {
+      (_relatedRunner as InnertubeRelatedVideosFetcher).close();
+    }
     await _httpServer?.close(force: true);
     _httpClient.close(force: true);
+  }
+
+  void _invalidateRecommendationsCache() {
+    _recommendationsCache.clear();
   }
 
   Map<String, dynamic> _discoveryPayload() => {
@@ -83,6 +204,7 @@ class MyouProxyServer {
         'hostname': Platform.localHostname,
         'http_port': boundHttpPort,
         'platform': Platform.operatingSystem,
+        'has_updates': _updateCatalog.hasAnyApk(),
       };
 
   void _handleUdpPacket(RawSocketEvent event) {
@@ -98,7 +220,7 @@ class MyouProxyServer {
 
   Future<void> _handleHttpRequest(HttpRequest req) async {
     req.response.headers.set('Access-Control-Allow-Origin', '*');
-    req.response.headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    req.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
     req.response.headers.set('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
 
     if (req.method == 'OPTIONS') {
@@ -108,6 +230,10 @@ class MyouProxyServer {
     }
 
     final path = req.uri.path;
+    final remoteIp = req.connectionInfo?.remoteAddress.address ?? 'unknown';
+    if (path != '/api/logs') {
+      _log('[HTTP] ${req.method} ${req.uri.path}${req.uri.hasQuery ? "?${req.uri.query}" : ""} from $remoteIp');
+    }
     try {
       if (path == '/health') {
         await _sendJson(req, HttpStatus.ok, {
@@ -115,11 +241,46 @@ class MyouProxyServer {
           'version': '1.0.0',
           ..._discoveryPayload(),
         });
+      } else if (path == '/api/logs') {
+        await _sendJson(req, HttpStatus.ok, {'logs': List<String>.from(_logs)});
       } else if (path == '/api/recommendations') {
         await _handleRecommendations(req);
+      } else if (path == '/api/search') {
+        await _handleSearch(req);
+      } else if (path == '/api/updates/latest') {
+        await _handleUpdatesLatest(req);
+      } else if (path.startsWith('/download/')) {
+        final String filename;
+        try {
+          filename = Uri.decodeComponent(path.substring('/download/'.length));
+        } on ArgumentError {
+          await _sendJson(req, HttpStatus.badRequest, {'error': 'malformed download filename'});
+          return;
+        }
+        await _handleDownload(req, filename);
       } else if (path.startsWith('/api/resolve/')) {
         final videoId = path.substring('/api/resolve/'.length).trim();
         await _handleResolve(req, videoId);
+      } else if (path.startsWith('/api/related/')) {
+        final videoId = path.substring('/api/related/'.length).trim();
+        await _handleRelatedVideos(req, videoId);
+      } else if (path.startsWith('/api/watch-progress/')) {
+        final videoId = path.substring('/api/watch-progress/'.length).trim();
+        await _handleWatchProgress(req, videoId);
+      } else if (path.startsWith('/api/channel/')) {
+        final rest = path.substring('/api/channel/'.length).split('/');
+        if (rest.length == 2 && rest[1] == 'videos') {
+          final String channelId;
+          try {
+            channelId = Uri.decodeComponent(rest[0]).trim();
+          } on ArgumentError {
+            await _sendJson(req, HttpStatus.badRequest, {'error': 'malformed channelId'});
+            return;
+          }
+          await _handleChannelVideos(req, channelId);
+        } else {
+          await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
+        }
       } else if (path.startsWith('/stream/')) {
         final videoId = path.substring('/stream/'.length).trim();
         final itag = (req.uri.queryParameters['itag'] ?? req.uri.queryParameters['format'] ?? '').trim();
@@ -132,6 +293,7 @@ class MyouProxyServer {
         await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
       }
     } catch (e, stack) {
+      _log('[ERROR] ${req.method} $path: $e');
       print('[MYOU_SERVER] Error handling ${req.method} $path: $e\n$stack');
       try {
         await _sendJson(req, HttpStatus.internalServerError, {'error': e.toString()});
@@ -178,12 +340,139 @@ class MyouProxyServer {
     final videos = await future;
     final entry = _CachedEntry(videos, _recommendationsTtl);
     _recommendationsCache[limit] = entry;
+    _log('[RECS] Fetched ${videos.length} recommendations (limit=$limit, refresh=$forceRefresh)');
 
     await _sendJson(req, HttpStatus.ok, {
       'videos': videos.map((v) => v.toJson()).toList(),
       'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
       'cached': false,
     });
+  }
+
+  Future<void> _handleSearch(HttpRequest req) async {
+    final query = (req.uri.queryParameters['q'] ?? '').trim();
+    if (query.isEmpty) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'missing search query'});
+      return;
+    }
+    if (query.length > 200) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'search query too long'});
+      return;
+    }
+
+    final searchRunner = _searchRunner;
+    if (searchRunner == null) {
+      await _sendJson(req, HttpStatus.notImplemented, {
+        'error': 'search not supported by runner',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 100)
+        ? parsedLimit
+        : defaultRecommendationsLimit;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+    final cacheKey = '${query.toLowerCase()}:$limit';
+
+    if (forceRefresh) {
+      _searchCache.remove(cacheKey);
+      _inFlightSearch.remove(cacheKey);
+    } else {
+      final cached = _searchCache[cacheKey];
+      if (cached != null && !cached.isExpired) {
+        await _sendJson(req, HttpStatus.ok, {
+          'query': query,
+          'videos': cached.value.map((v) => v.toJson()).toList(),
+          'fetchedAt': cached.createdAt.toUtc().toIso8601String(),
+          'cached': true,
+        });
+        return;
+      }
+    }
+
+    var isCreator = false;
+    late final Future<List<RecommendedVideo>> future;
+    future = _inFlightSearch.putIfAbsent(cacheKey, () {
+      isCreator = true;
+      return searchRunner.searchVideos(query, limit: limit).whenComplete(() {
+        if (identical(_inFlightSearch[cacheKey], future)) {
+          _inFlightSearch.remove(cacheKey);
+        }
+      });
+    });
+    final expectedEpoch = isCreator
+        ? (_searchEpoch[cacheKey] = (_searchEpoch[cacheKey] ?? 0) + 1)
+        : (_searchEpoch[cacheKey] ?? 0);
+
+    final videos = await future;
+    final entry = _CachedEntry(videos, _recommendationsTtl);
+    // Avoid overwriting newer forceRefresh entries when an older in-flight search finishes late.
+    if (isCreator && (_searchEpoch[cacheKey] ?? 0) == expectedEpoch) {
+      if (_searchCache.length >= 32) {
+        _searchCache.removeWhere((_, v) => v.isExpired);
+        if (_searchCache.length >= 32) {
+          _searchCache.remove(_searchCache.keys.first);
+        }
+      }
+      _searchCache[cacheKey] = entry;
+      _log('[SEARCH] "$query" -> ${videos.length} videos (limit=$limit, refresh=$forceRefresh)');
+    }
+
+    await _sendJson(req, HttpStatus.ok, {
+      'query': query,
+      'videos': videos.map((v) => v.toJson()).toList(),
+      'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
+      'cached': false,
+    });
+  }
+
+  Future<void> _handleChannelVideos(HttpRequest req, String channelId) async {
+    if (!_channelIdRegex.hasMatch(channelId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid channelId'});
+      return;
+    }
+
+    final channelRunner = _channelRunner;
+    if (channelRunner == null) {
+      await _sendJson(req, HttpStatus.notImplemented, {
+        'error': 'channel videos not supported by runner',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 100)
+        ? parsedLimit
+        : defaultRecommendationsLimit;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+    final cacheKey = '$channelId:$limit';
+
+    if (forceRefresh) {
+      _channelVideosCache.remove(cacheKey);
+      _inFlightChannelVideos.remove(cacheKey);
+    } else {
+      final cached = _channelVideosCache[cacheKey];
+      if (cached != null && !cached.isExpired) {
+        await _sendJson(req, HttpStatus.ok, cached.value.toJson());
+        return;
+      }
+    }
+
+    final future = _inFlightChannelVideos.putIfAbsent(
+      cacheKey,
+      () => channelRunner.fetchChannelVideos(channelId, limit: limit).whenComplete(() {
+        _inFlightChannelVideos.remove(cacheKey);
+      }),
+    );
+
+    final data = await future;
+    if (_channelVideosCache.length > 32) {
+      _channelVideosCache.removeWhere((_, v) => v.isExpired);
+    }
+    _channelVideosCache[cacheKey] = _CachedEntry(data, _recommendationsTtl);
+    _log('[CHANNEL] $channelId -> ${data.videos.length} videos (limit=$limit, refresh=$forceRefresh)');
+    await _sendJson(req, HttpStatus.ok, data.toJson());
   }
 
   Future<void> _handleResolve(HttpRequest req, String videoId) async {
@@ -202,7 +491,134 @@ class MyouProxyServer {
       manifest: manifest,
       baseUrl: _baseUrlFor(req),
     );
+    final top = resolved.videoStreams.isNotEmpty
+        ? '${resolved.videoStreams.first.height}p/${resolved.videoStreams.first.formatId}(hasAudio=${resolved.videoStreams.first.hasAudio})'
+        : 'none';
+    _log('[RESOLVE] $videoId -> ${resolved.videoStreams.length} streams (top=$top, extAudio=${resolved.audioUrl.isNotEmpty}, isLive=${resolved.isLive})');
     await _sendJson(req, HttpStatus.ok, resolved.toJson());
+  }
+
+  Future<void> _handleRelatedVideos(HttpRequest req, String videoId) async {
+    if (!_videoIdRegex.hasMatch(videoId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId'});
+      return;
+    }
+
+    final relatedRunner = _relatedRunner;
+    if (relatedRunner == null) {
+      await _sendJson(req, HttpStatus.notImplemented, {
+        'error': 'related videos not supported by runner',
+      });
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= 50)
+        ? parsedLimit
+        : 20;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+    final cacheKey = '$videoId:$limit';
+
+    if (forceRefresh) {
+      _relatedCache.remove(cacheKey);
+      _inFlightRelated.remove(cacheKey);
+    } else {
+      final cached = _relatedCache[cacheKey];
+      if (cached != null && !cached.isExpired) {
+        await _sendJson(req, HttpStatus.ok, {
+          'videoId': videoId,
+          'videos': cached.value.map((v) => v.toJson()).toList(),
+          'fetchedAt': cached.createdAt.toUtc().toIso8601String(),
+          'cached': true,
+        });
+        return;
+      }
+    }
+
+    var isCreator = false;
+    late final Future<List<RecommendedVideo>> future;
+    future = _inFlightRelated.putIfAbsent(cacheKey, () {
+      isCreator = true;
+      return relatedRunner.fetchRelatedVideos(videoId, limit: limit).whenComplete(() {
+        if (identical(_inFlightRelated[cacheKey], future)) {
+          _inFlightRelated.remove(cacheKey);
+        }
+      });
+    });
+    final expectedEpoch = isCreator
+        ? (_relatedEpoch[cacheKey] = (_relatedEpoch[cacheKey] ?? 0) + 1)
+        : (_relatedEpoch[cacheKey] ?? 0);
+
+    final videos = await future;
+    final entry = _CachedEntry(videos, _relatedTtl);
+    if (isCreator && (_relatedEpoch[cacheKey] ?? 0) == expectedEpoch) {
+      if (_relatedCache.length >= _maxRelatedCacheEntries) {
+        _relatedCache.removeWhere((_, v) => v.isExpired);
+        if (_relatedCache.length >= _maxRelatedCacheEntries) {
+          final oldestKey = _relatedCache.keys.first;
+          _relatedCache.remove(oldestKey);
+          _relatedEpoch.remove(oldestKey);
+        }
+      }
+      _relatedCache[cacheKey] = entry;
+      _log('[RELATED] $videoId -> ${videos.length} videos (limit=$limit, refresh=$forceRefresh)');
+    }
+
+    await _sendJson(req, HttpStatus.ok, {
+      'videoId': videoId,
+      'videos': videos.map((v) => v.toJson()).toList(),
+      'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
+      'cached': false,
+    });
+  }
+
+  Future<void> _handleWatchProgress(HttpRequest req, String videoId) async {
+    if (req.method != 'POST') {
+      req.response.headers.set('Allow', 'POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'POST required'});
+      return;
+    }
+    if (!_videoIdRegex.hasMatch(videoId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId'});
+      return;
+    }
+
+    final bytes = <int>[];
+    await for (final chunk in req) {
+      bytes.addAll(chunk);
+      if (bytes.length > _maxWatchProgressBodyBytes) {
+        await _sendJson(req, HttpStatus.requestEntityTooLarge, {'error': 'request body too large'});
+        return;
+      }
+    }
+
+    final WatchProgressUpdate update;
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, dynamic>) {
+        await _sendJson(req, HttpStatus.badRequest, {'error': 'JSON object required'});
+        return;
+      }
+      update = WatchProgressUpdate.fromJson(videoId, decoded);
+    } on FormatException catch (e) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': e.message});
+      return;
+    }
+
+    await _sendJson(req, HttpStatus.accepted, {
+      'status': 'accepted',
+      'videoId': videoId,
+      'event': update.event,
+    });
+
+    final reporter = _watchProgressReporter;
+    if (reporter != null) {
+      unawaited(
+        reporter.handleUpdate(update).catchError((Object e) {
+          _log('[WATCH] Error handling $videoId: $e');
+        }),
+      );
+    }
   }
 
   void _evictVideoCache(String videoId) {
@@ -298,6 +714,36 @@ class MyouProxyServer {
     } catch (_) {}
   }
 
+  Future<HttpClientResponse> _retryFresh403({
+    required HttpClientResponse initialResp,
+    required String method,
+    required String url,
+    required String? rangeHeader,
+    required String videoId,
+    required String itag,
+    required String phase,
+  }) async {
+    var resp = initialResp;
+    for (int attempt = 0; attempt < _transientMaxRetries; attempt++) {
+      if (resp.statusCode != HttpStatus.forbidden) break;
+      await _drainQuietly(resp);
+      _log(
+        '[STREAM] Transient 403 backoff ($phase) for $videoId:$itag '
+        '(attempt ${attempt + 1}/$_transientMaxRetries, delay=${transientRetryDelay.inMilliseconds}ms)',
+      );
+      await Future.delayed(transientRetryDelay);
+      resp = await _openUpstream(method, url, rangeHeader: rangeHeader);
+      if (resp.statusCode != HttpStatus.forbidden) {
+        _log(
+          '[STREAM] Transient 403 recovered ($phase) for $videoId:$itag '
+          '-> HTTP ${resp.statusCode} (attempt ${attempt + 1}/$_transientMaxRetries)',
+        );
+        break;
+      }
+    }
+    return resp;
+  }
+
   Future<void> _handleStream(HttpRequest req, String videoId, String itag) async {
     if (!_videoIdRegex.hasMatch(videoId) || itag.isEmpty) {
       await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId or missing itag'});
@@ -313,21 +759,26 @@ class MyouProxyServer {
     final rangeHeader = req.headers.value('range');
     final upstreamMethod = req.method == 'HEAD' ? 'HEAD' : 'GET';
     var upstreamResp = await _openUpstream(upstreamMethod, entry.value, rangeHeader: rangeHeader);
+    _log('[STREAM] $videoId:$itag ($upstreamMethod range=${rangeHeader ?? "none"}) -> HTTP ${upstreamResp.statusCode}');
 
     // Transient 403 backoff on freshly extracted URLs.
     if (upstreamResp.statusCode == HttpStatus.forbidden &&
         DateTime.now().difference(entry.createdAt) < _freshStreamWindow) {
-      for (int attempt = 0; attempt < 2; attempt++) {
-        await _drainQuietly(upstreamResp);
-        await Future.delayed(transientRetryDelay);
-        upstreamResp = await _openUpstream(upstreamMethod, entry.value, rangeHeader: rangeHeader);
-        if (upstreamResp.statusCode != HttpStatus.forbidden) break;
-      }
+      upstreamResp = await _retryFresh403(
+        initialResp: upstreamResp,
+        method: upstreamMethod,
+        url: entry.value,
+        rangeHeader: rangeHeader,
+        videoId: videoId,
+        itag: itag,
+        phase: 'fresh',
+      );
     }
 
-    // Persistent 403/410 self-healing: evict cache (if not already refreshed by another request), re-extract, retry once.
+    // Persistent 403/410 self-healing: evict cache (if not already refreshed by another request), re-extract, retry with backoff.
     if (upstreamResp.statusCode == HttpStatus.forbidden ||
         upstreamResp.statusCode == HttpStatus.gone) {
+      _log('[STREAM] Upstream ${upstreamResp.statusCode} for $videoId:$itag -> refreshing manifest');
       await _drainQuietly(upstreamResp);
       final currentCached = _streamUrlCache['$videoId:$itag'];
       if (currentCached != null && currentCached.value == entry.value) {
@@ -341,6 +792,18 @@ class MyouProxyServer {
         return;
       }
       upstreamResp = await _openUpstream(upstreamMethod, entry.value, rangeHeader: rangeHeader);
+      _log('[STREAM] Retry after refresh for $videoId:$itag -> HTTP ${upstreamResp.statusCode}');
+      if (upstreamResp.statusCode == HttpStatus.forbidden) {
+        upstreamResp = await _retryFresh403(
+          initialResp: upstreamResp,
+          method: upstreamMethod,
+          url: entry.value,
+          rangeHeader: rangeHeader,
+          videoId: videoId,
+          itag: itag,
+          phase: 'post-refresh',
+        );
+      }
     }
 
     await _pipeUpstreamResponse(req, upstreamResp);
@@ -365,8 +828,10 @@ class MyouProxyServer {
     }
 
     var upstreamResp = await _openUpstream('GET', entry.value);
+    _log('[HLS] $videoId:$itag playlist -> HTTP ${upstreamResp.statusCode}');
     if (upstreamResp.statusCode == HttpStatus.forbidden ||
         upstreamResp.statusCode == HttpStatus.gone) {
+      _log('[HLS] Upstream ${upstreamResp.statusCode} for $videoId:$itag -> refreshing manifest');
       await _drainQuietly(upstreamResp);
       _evictVideoCache(videoId);
       entry = await _resolveFormatEntry(videoId, itag);
@@ -375,9 +840,11 @@ class MyouProxyServer {
         return;
       }
       upstreamResp = await _openUpstream('GET', entry.value);
+      _log('[HLS] Retry playlist $videoId:$itag -> HTTP ${upstreamResp.statusCode}');
     }
 
     if (upstreamResp.statusCode != HttpStatus.ok) {
+      _log('[HLS] Non-200 playlist response ${upstreamResp.statusCode} for $videoId:$itag');
       await _pipeUpstreamResponse(req, upstreamResp);
       return;
     }
@@ -453,12 +920,16 @@ class MyouProxyServer {
     }
 
     if (!_isAllowedUpstreamHost(targetUri.host)) {
+      _log('[HLS_PROXY] Blocked disallowed host ${targetUri.host}');
       await _sendJson(req, HttpStatus.forbidden, {'error': 'disallowed upstream host'});
       return;
     }
 
     final rangeHeader = req.headers.value('range');
     final upstreamResp = await _openUpstream('GET', targetUri.toString(), rangeHeader: rangeHeader);
+    if (upstreamResp.statusCode >= 400) {
+      _log('[HLS_PROXY] ${targetUri.host} -> HTTP ${upstreamResp.statusCode}');
+    }
     final contentType = (upstreamResp.headers.value('content-type') ?? '').toLowerCase();
     if (upstreamResp.statusCode == HttpStatus.ok &&
         (contentType.contains('mpegurl') || targetUri.path.endsWith('.m3u8'))) {
@@ -472,5 +943,48 @@ class MyouProxyServer {
     }
 
     await _pipeUpstreamResponse(req, upstreamResp);
+  }
+
+  Future<void> _handleUpdatesLatest(HttpRequest req) async {
+    final target = req.uri.queryParameters['target'] ?? '';
+    final abi = req.uri.queryParameters['abi'] ?? '';
+    final candidate = _updateCatalog.selectLatest(
+      baseUrl: _baseUrlFor(req),
+      target: target,
+      abi: abi,
+    );
+    if (candidate == null) {
+      await _sendJson(req, HttpStatus.notFound, {
+        'error': 'No APK builds found on this server.',
+      });
+      return;
+    }
+    await _sendJson(req, HttpStatus.ok, candidate.toUpdateJson());
+  }
+
+  Future<void> _handleDownload(HttpRequest req, String filename) async {
+    final file = _updateCatalog.resolveDownloadFile(filename);
+    if (file == null) {
+      await _sendJson(req, HttpStatus.notFound, {
+        'error': 'APK not found: $filename',
+      });
+      return;
+    }
+
+    final size = file.lengthSync();
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.contentType =
+        ContentType('application', 'vnd.android.package-archive');
+    req.response.headers.set('Content-Disposition', 'attachment; filename="${file.uri.pathSegments.last}"');
+    req.response.headers.contentLength = size;
+
+    if (req.method != 'HEAD') {
+      try {
+        await req.response.addStream(file.openRead());
+      } catch (_) {}
+    }
+    try {
+      await req.response.close();
+    } catch (_) {}
   }
 }

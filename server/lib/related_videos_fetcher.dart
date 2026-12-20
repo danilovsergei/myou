@@ -1,0 +1,616 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'models.dart';
+import 'watch_progress_reporter.dart';
+import 'ytdlp_runner.dart';
+
+/// Interface for runners that fetch related / "Up Next" videos for a specific video ID.
+abstract interface class RelatedVideosRunner {
+  Future<List<RecommendedVideo>> fetchRelatedVideos(String videoId, {int limit = 20});
+}
+
+/// Cached YouTube cookie credentials held in server RAM only.
+class YouTubeCookieSnapshot {
+  final String cookieHeader;
+  final String sapisid;
+  final String userAgent;
+  final DateTime fetchedAt;
+
+  YouTubeCookieSnapshot({
+    required this.cookieHeader,
+    required this.sapisid,
+    this.userAgent = '',
+    DateTime? fetchedAt,
+  }) : fetchedAt = fetchedAt ?? DateTime.now();
+}
+
+/// Supplies browser cookies for authenticated Innertube requests.
+abstract interface class YouTubeCookieProvider {
+  Future<YouTubeCookieSnapshot?> getCookies();
+}
+
+/// Transport hook for POSTing JSON payloads to YouTube Innertube endpoints.
+typedef InnertubePostTransport = Future<({int statusCode, String body})> Function(
+  Uri uri,
+  Map<String, String> headers,
+  String body,
+);
+
+/// Pure-Dart RFC 3174 SHA-1 returning lowercase 40-char hex (used for `SAPISIDHASH`).
+String sha1Hex(String input) {
+  final src = utf8.encode(input);
+  final bitLength = src.length * 8;
+
+  final paddedLength = ((src.length + 9 + 63) ~/ 64) * 64;
+  final padded = Uint8List(paddedLength);
+  padded.setRange(0, src.length, src);
+  padded[src.length] = 0x80;
+
+  final bd = ByteData.sublistView(padded);
+  bd.setUint64(paddedLength - 8, bitLength, Endian.big);
+
+  var h0 = 0x67452301;
+  var h1 = 0xefcdab89;
+  var h2 = 0x98badcfe;
+  var h3 = 0x10325476;
+  var h4 = 0xc3d2e1f0;
+  final w = Uint32List(80);
+
+  int rotl(int x, int n) => ((x << n) | (x >>> (32 - n))) & 0xffffffff;
+
+  for (var offset = 0; offset < paddedLength; offset += 64) {
+    for (var i = 0; i < 16; i++) {
+      w[i] = bd.getUint32(offset + i * 4, Endian.big);
+    }
+    for (var i = 16; i < 80; i++) {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    var a = h0;
+    var b = h1;
+    var c = h2;
+    var d = h3;
+    var e = h4;
+
+    for (var i = 0; i < 80; i++) {
+      final int f;
+      final int k;
+      if (i < 20) {
+        f = (b & c) | ((~b & 0xffffffff) & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      final temp = (rotl(a, 5) + f + e + k + w[i]) & 0xffffffff;
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) & 0xffffffff;
+    h1 = (h1 + b) & 0xffffffff;
+    h2 = (h2 + c) & 0xffffffff;
+    h3 = (h3 + d) & 0xffffffff;
+    h4 = (h4 + e) & 0xffffffff;
+  }
+
+  String hex32(int v) => v.toRadixString(16).padLeft(8, '0');
+  return '${hex32(h0)}${hex32(h1)}${hex32(h2)}${hex32(h3)}${hex32(h4)}';
+}
+
+/// Builds the YouTube `Authorization: SAPISIDHASH <ts>_<sha1>` header value.
+String buildSapisidHash(
+  String sapisid, {
+  int? timestampSec,
+  String origin = 'https://www.youtube.com',
+}) {
+  final ts = timestampSec ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+  final digest = sha1Hex('$ts $sapisid $origin');
+  return 'SAPISIDHASH ${ts}_$digest';
+}
+
+/// Extracts and caches YouTube cookies from the configured browser via `yt_dlp`.
+class ProcessYouTubeCookieProvider implements YouTubeCookieProvider {
+  static const String cookieScript = r'''
+import json
+import sys
+import urllib.request
+import zipfile
+
+browser = sys.argv[1]
+ytdlp_path = sys.argv[2] if len(sys.argv) > 2 else ''
+if ytdlp_path and zipfile.is_zipfile(ytdlp_path):
+    sys.path.insert(0, ytdlp_path)
+
+from yt_dlp import YoutubeDL
+
+class _SilentLogger:
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): pass
+
+opts = {
+    'cookiesfrombrowser': (browser,),
+    'quiet': True,
+    'no_warnings': True,
+    'logger': _SilentLogger(),
+}
+
+with YoutubeDL(opts) as ydl:
+    req = urllib.request.Request('https://www.youtube.com/youtubei/v1/next?prettyPrint=false')
+    ydl.cookiejar.add_cookie_header(req)
+    cookie_header = req.get_header('Cookie') or ''
+    user_agent = (ydl.params.get('http_headers') or {}).get('User-Agent') or ''
+
+sapisid = ''
+for part in cookie_header.split(';'):
+    k, _, v = part.strip().partition('=')
+    if k == 'SAPISID':
+        sapisid = v
+        break
+    if k == '__Secure-3PAPISID' and not sapisid:
+        sapisid = v
+
+print(json.dumps({
+    'cookieHeader': cookie_header,
+    'sapisid': sapisid,
+    'userAgent': user_agent,
+}))
+''';
+
+  final String browser;
+  final String? ytdlpOverride;
+  final String? pythonOverride;
+  final ProcessRunnerFn? processRunnerOverride;
+  final Duration ttl;
+  final Duration failureCooldown;
+  final Duration timeout;
+  final void Function(String)? logger;
+
+  YouTubeCookieSnapshot? _cached;
+  DateTime? _lastFailureAt;
+  Future<YouTubeCookieSnapshot?>? _inFlight;
+
+  ProcessYouTubeCookieProvider({
+    this.browser = 'chrome',
+    this.ytdlpOverride,
+    this.pythonOverride,
+    this.processRunnerOverride,
+    this.ttl = const Duration(minutes: 15),
+    this.failureCooldown = const Duration(minutes: 2),
+    this.timeout = const Duration(seconds: 20),
+    this.logger,
+  });
+
+  @override
+  Future<YouTubeCookieSnapshot?> getCookies() async {
+    final now = DateTime.now();
+    final cached = _cached;
+    if (cached != null && now.difference(cached.fetchedAt) < ttl) {
+      return cached;
+    }
+    final lastFailure = _lastFailureAt;
+    if (lastFailure != null && now.difference(lastFailure) < failureCooldown) {
+      return null;
+    }
+    final existing = _inFlight;
+    if (existing != null) return existing;
+
+    final future = _fetchSnapshot().whenComplete(() {
+      _inFlight = null;
+    });
+    _inFlight = future;
+    final result = await future;
+    if (result != null) {
+      _cached = result;
+      _lastFailureAt = null;
+    } else {
+      _lastFailureAt = DateTime.now();
+    }
+    return result;
+  }
+
+  Future<ProcessResult> _runPython(String exe, List<String> args) async {
+    if (processRunnerOverride != null) {
+      return processRunnerOverride!(exe, args);
+    }
+    final process = await Process.start(exe, args);
+    final stdoutFuture = process.stdout.transform(utf8.decoder).join();
+    final stderrFuture = process.stderr.transform(utf8.decoder).join();
+    try {
+      final exitCode = await process.exitCode.timeout(timeout);
+      return ProcessResult(
+        process.pid,
+        exitCode,
+        await stdoutFuture,
+        await stderrFuture,
+      );
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      await Future.wait([
+        stdoutFuture.catchError((_) => ''),
+        stderrFuture.catchError((_) => ''),
+      ]);
+      return ProcessResult(process.pid, -1, '', 'timed out after ${timeout.inSeconds}s');
+    }
+  }
+
+  Future<YouTubeCookieSnapshot?> _fetchSnapshot() async {
+    final ytdlpPath = ProcessYtDlpRunner.resolveDefaultYtDlpPath(override: ytdlpOverride);
+    final exe = ProcessWatchSessionExtractor.resolvePythonExecutable(
+      pythonOverride: pythonOverride,
+      ytdlpPath: ytdlpPath,
+    );
+    final ProcessResult result;
+    try {
+      result = await _runPython(exe, ['-c', cookieScript, browser, ytdlpPath ?? '']);
+    } catch (e) {
+      logger?.call('[RELATED] Cookie extract launch failed (${e.runtimeType})');
+      return null;
+    }
+    if (result.exitCode != 0) {
+      logger?.call('[RELATED] Cookie extract failed (exitCode=${result.exitCode})');
+      return null;
+    }
+    try {
+      final decoded = jsonDecode((result.stdout as String? ?? '').trim());
+      if (decoded is! Map<String, dynamic>) {
+        logger?.call('[RELATED] Cookie extract returned non-object JSON');
+        return null;
+      }
+      final cookieHeader = (decoded['cookieHeader'] ?? '').toString();
+      if (cookieHeader.isEmpty) return null;
+      return YouTubeCookieSnapshot(
+        cookieHeader: cookieHeader,
+        sapisid: (decoded['sapisid'] ?? '').toString(),
+        userAgent: (decoded['userAgent'] ?? '').toString(),
+      );
+    } catch (e) {
+      // Never log raw stdout since it may contain cookie values.
+      logger?.call('[RELATED] Invalid cookie JSON (${e.runtimeType})');
+      return null;
+    }
+  }
+}
+
+/// Fetches per-video related / "Up Next" recommendations via YouTube Innertube
+/// `/youtubei/v1/next`, authenticating with Chrome cookies when available and
+/// falling back cleanly to a cookieless request.
+class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
+  static const String _origin = 'https://www.youtube.com';
+  static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
+  static const String _clientVersion = '2.20261201.00.00';
+  static const String _defaultUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  static final RegExp _relativeDateRegex = RegExp(r'\bago\b', caseSensitive: false);
+
+  final YouTubeCookieProvider? cookieProvider;
+  final InnertubePostTransport? _transportOverride;
+  final HttpClient? _ownedHttpClient;
+  final void Function(String)? logger;
+  final Duration timeout;
+
+  InnertubeRelatedVideosFetcher({
+    this.cookieProvider,
+    InnertubePostTransport? transportOverride,
+    HttpClient? httpClient,
+    this.logger,
+    this.timeout = const Duration(seconds: 10),
+  })  : _transportOverride = transportOverride,
+        _ownedHttpClient = transportOverride == null
+            ? (httpClient ?? (HttpClient()..connectionTimeout = const Duration(seconds: 10)))
+            : null;
+
+  @override
+  Future<List<RecommendedVideo>> fetchRelatedVideos(String videoId, {int limit = 20}) async {
+    final safeLimit = limit < 1 ? 1 : (limit > 50 ? 50 : limit);
+    final provider = cookieProvider;
+    if (provider != null) {
+      final snapshot = await provider.getCookies();
+      if (snapshot != null && snapshot.cookieHeader.isNotEmpty) {
+        try {
+          final authed = await _attemptFetch(
+            videoId,
+            limit: safeLimit,
+            cookies: snapshot,
+          );
+          if (authed.isNotEmpty) {
+            return authed;
+          }
+          logger?.call('[RELATED] Authenticated /next returned empty for $videoId; falling back to cookieless');
+        } catch (e) {
+          logger?.call('[RELATED] Authenticated /next failed for $videoId ($e); falling back to cookieless');
+        }
+      }
+    }
+
+    return _attemptFetch(videoId, limit: safeLimit);
+  }
+
+  Future<List<RecommendedVideo>> _attemptFetch(
+    String videoId, {
+    required int limit,
+    YouTubeCookieSnapshot? cookies,
+  }) async {
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'Origin': _origin,
+      'Referer': '$_origin/watch?v=$videoId',
+      'User-Agent': (cookies != null && cookies.userAgent.isNotEmpty)
+          ? cookies.userAgent
+          : _defaultUserAgent,
+      if (cookies != null && cookies.cookieHeader.isNotEmpty) 'Cookie': cookies.cookieHeader,
+      if (cookies != null && cookies.sapisid.isNotEmpty)
+        'Authorization': buildSapisidHash(cookies.sapisid, origin: _origin),
+    };
+    final body = jsonEncode({
+      'videoId': videoId,
+      'context': {
+        'client': {
+          'clientName': 'WEB',
+          'clientVersion': _clientVersion,
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
+    });
+
+    final resp = await _postJson(Uri.parse(_nextUrl), headers, body);
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /next HTTP ${resp.statusCode} for $videoId (auth=${cookies != null})';
+      logger?.call('[RELATED] $msg');
+      throw HttpException(msg);
+    }
+    final decoded = jsonDecode(resp.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw FormatException('Innertube /next returned non-object JSON for $videoId');
+    }
+    return parseNextResponse(decoded, excludeVideoId: videoId, limit: limit);
+  }
+
+  Future<({int statusCode, String body})> _postJson(
+    Uri uri,
+    Map<String, String> headers,
+    String body,
+  ) async {
+    final transport = _transportOverride;
+    if (transport != null) {
+      return transport(uri, headers, body);
+    }
+    final client = _ownedHttpClient!;
+    final req = await client.postUrl(uri).timeout(timeout);
+    req.followRedirects = false;
+    headers.forEach(req.headers.set);
+    req.write(body);
+    final resp = await req.close().timeout(timeout);
+    final text = await utf8.decodeStream(resp).timeout(timeout);
+    return (statusCode: resp.statusCode, body: text);
+  }
+
+  /// Parses related video items from YouTube `/youtubei/v1/next` JSON.
+  static List<RecommendedVideo> parseNextResponse(
+    Map<String, dynamic> data, {
+    required String excludeVideoId,
+    int limit = 20,
+  }) {
+    final results = _asList(
+      _asMap(
+        _asMap(
+          _asMap(_asMap(data['contents'])['twoColumnWatchNextResults'])['secondaryResults'],
+        )['secondaryResults'],
+      )['results'],
+    );
+    if (results.isEmpty) return const [];
+
+    final items = <dynamic>[];
+    for (final entry in results) {
+      final map = _asMap(entry);
+      final sectionContents = _asList(_asMap(map['itemSectionRenderer'])['contents']);
+      if (sectionContents.isNotEmpty) {
+        items.addAll(sectionContents);
+      } else {
+        items.add(entry);
+      }
+    }
+
+    final seen = <String>{};
+    final out = <RecommendedVideo>[];
+    for (final raw in items) {
+      if (out.length >= limit) break;
+      final map = _asMap(raw);
+      RecommendedVideo? parsed;
+      if (map.containsKey('lockupViewModel')) {
+        parsed = _parseLockupViewModel(_asMap(map['lockupViewModel']));
+      } else if (map.containsKey('compactVideoRenderer')) {
+        parsed = _parseCompactVideoRenderer(_asMap(map['compactVideoRenderer']));
+      }
+      if (parsed == null) continue;
+      if (parsed.id.isEmpty || parsed.id == excludeVideoId || !seen.add(parsed.id)) {
+        continue;
+      }
+      out.add(parsed);
+    }
+    return out;
+  }
+
+  static RecommendedVideo? _parseLockupViewModel(Map<String, dynamic> vm) {
+    final contentType = (vm['contentType'] ?? '').toString();
+    if (contentType.isNotEmpty && contentType != 'LOCKUP_CONTENT_TYPE_VIDEO') {
+      return null;
+    }
+    final videoId = (vm['contentId'] ?? '').toString().trim();
+    if (videoId.isEmpty) return null;
+
+    final metaVm = _asMap(_asMap(vm['metadata'])['lockupMetadataViewModel']);
+    final title = (_asMap(metaVm['title'])['content'] ?? '').toString().trim();
+    if (title.isEmpty) return null;
+
+    final rows = _asList(_asMap(_asMap(metaVm['metadata'])['contentMetadataViewModel'])['metadataRows']);
+    final channel = _firstTextFromRow(rows, 0);
+    final uploadDate = _extractRelativeDate(rows);
+    final onTap = _asMap(
+      _asMap(
+        _asMap(_asMap(metaVm['image'])['decoratedAvatarViewModel'])['rendererContext'],
+      )['commandContext'],
+    )['onTap'];
+    final browseEndpoint = _asMap(_asMap(_asMap(onTap)['innertubeCommand'])['browseEndpoint']);
+    final channelId = (browseEndpoint['browseId'] ?? '').toString();
+
+    final thumbVm = _asMap(_asMap(vm['contentImage'])['thumbnailViewModel']);
+    final thumbnailUrl = _pickLargestThumbnail(
+      _asList(_asMap(thumbVm['image'])['sources']),
+      videoId,
+    );
+
+    String badgeText = '';
+    var isLive = false;
+    for (final overlay in _asList(thumbVm['overlays'])) {
+      final badges = _asList(_asMap(_asMap(overlay)['thumbnailBottomOverlayViewModel'])['badges']);
+      for (final b in badges) {
+        final bvm = _asMap(_asMap(b)['thumbnailBadgeViewModel']);
+        final text = (bvm['text'] ?? '').toString().trim();
+        final style = (bvm['badgeStyle'] ?? '').toString();
+        if (text.isNotEmpty) {
+          badgeText = text;
+          if (style.contains('LIVE') || text.toUpperCase() == 'LIVE') {
+            isLive = true;
+          }
+          break;
+        }
+      }
+      if (badgeText.isNotEmpty) break;
+    }
+
+    final durationSeconds = isLive ? null : parseDurationText(badgeText);
+    return RecommendedVideo(
+      id: videoId,
+      title: title,
+      channel: channel,
+      channelId: channelId,
+      thumbnailUrl: thumbnailUrl,
+      durationSeconds: durationSeconds,
+      durationText: isLive ? 'LIVE' : badgeText,
+      isLive: isLive,
+      uploadDate: uploadDate,
+    );
+  }
+
+  static RecommendedVideo? _parseCompactVideoRenderer(Map<String, dynamic> r) {
+    final videoId = (r['videoId'] ?? '').toString().trim();
+    if (videoId.isEmpty) return null;
+
+    final title = _extractText(r['title']);
+    if (title.isEmpty) return null;
+
+    final bylineRuns = _asList(_asMap(r['shortBylineText'])['runs']);
+    final firstRun = bylineRuns.isNotEmpty ? _asMap(bylineRuns.first) : const <String, dynamic>{};
+    final channel = (firstRun['text'] ?? _extractText(r['shortBylineText'])).toString().trim();
+    final channelId = (_asMap(_asMap(firstRun['navigationEndpoint'])['browseEndpoint'])['browseId'] ?? '')
+        .toString();
+
+    final thumbnailUrl = _pickLargestThumbnail(
+      _asList(_asMap(r['thumbnail'])['thumbnails']),
+      videoId,
+    );
+    final lengthText = _extractText(r['lengthText']);
+    final isLive = lengthText.toUpperCase() == 'LIVE';
+    final durationSeconds = isLive ? null : parseDurationText(lengthText);
+    final uploadDate = _extractText(r['publishedTimeText']).replaceAll('\u00a0', ' ');
+
+    return RecommendedVideo(
+      id: videoId,
+      title: title,
+      channel: channel,
+      channelId: channelId,
+      thumbnailUrl: thumbnailUrl,
+      durationSeconds: durationSeconds,
+      durationText: isLive ? 'LIVE' : lengthText,
+      isLive: isLive,
+      uploadDate: uploadDate,
+    );
+  }
+
+  /// Parses `"MM:SS"` or `"H:MM:SS"` into integer seconds, returning `null` if invalid.
+  static int? parseDurationText(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return null;
+    final parts = trimmed.split(':');
+    if (parts.length < 2 || parts.length > 3) return null;
+    var total = 0;
+    for (final p in parts) {
+      final value = int.tryParse(p);
+      if (value == null || value < 0) return null;
+      total = total * 60 + value;
+    }
+    return total;
+  }
+
+  static String _pickLargestThumbnail(List<dynamic> sources, String videoId) {
+    String bestUrl = '';
+    var bestWidth = -1;
+    for (final item in sources) {
+      final m = _asMap(item);
+      final rawUrl = (m['url'] ?? '').toString().trim();
+      if (rawUrl.isEmpty) continue;
+      final width = (m['width'] as num?)?.toInt() ?? 0;
+      if (width >= bestWidth) {
+        bestWidth = width;
+        bestUrl = rawUrl.startsWith('//') ? 'https:$rawUrl' : rawUrl;
+      }
+    }
+    if (bestUrl.isNotEmpty) return bestUrl;
+    return 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg';
+  }
+
+  static String _firstTextFromRow(List<dynamic> rows, int index) {
+    if (index < 0 || index >= rows.length) return '';
+    final parts = _asList(_asMap(rows[index])['metadataParts']);
+    if (parts.isEmpty) return '';
+    return (_asMap(_asMap(parts.first)['text'])['content'] ?? '').toString().trim();
+  }
+
+  static String _extractRelativeDate(List<dynamic> rows) {
+    for (var i = 1; i < rows.length; i++) {
+      final parts = _asList(_asMap(rows[i])['metadataParts']);
+      for (final p in parts) {
+        final raw = (_asMap(_asMap(p)['text'])['content'] ?? '').toString();
+        final normalized = raw.replaceAll('\u00a0', ' ').trim();
+        if (normalized.isNotEmpty && _relativeDateRegex.hasMatch(normalized)) {
+          return normalized;
+        }
+      }
+    }
+    return '';
+  }
+
+  static String _extractText(dynamic node) {
+    final map = _asMap(node);
+    final simple = (map['simpleText'] ?? '').toString().trim();
+    if (simple.isNotEmpty) return simple;
+    final runs = _asList(map['runs']);
+    if (runs.isEmpty) return '';
+    return runs.map((r) => (_asMap(r)['text'] ?? '').toString()).join().trim();
+  }
+
+  static Map<String, dynamic> _asMap(dynamic value) =>
+      value is Map<String, dynamic> ? value : const {};
+
+  static List<dynamic> _asList(dynamic value) => value is List<dynamic> ? value : const [];
+
+  void close() {
+    _ownedHttpClient?.close(force: true);
+  }
+}

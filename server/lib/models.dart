@@ -3,29 +3,38 @@ class RecommendedVideo {
   final String id;
   final String title;
   final String channel;
+  final String channelId;
   final String thumbnailUrl;
   final int? durationSeconds;
   final String durationText;
   final bool isLive;
+  final int? uploadTimestamp;
+  final String uploadDate;
 
   const RecommendedVideo({
     required this.id,
     required this.title,
     required this.channel,
+    this.channelId = '',
     required this.thumbnailUrl,
     required this.durationSeconds,
     required this.durationText,
     this.isLive = false,
+    this.uploadTimestamp,
+    this.uploadDate = '',
   });
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
         'channel': channel,
+        'channelId': channelId,
         'thumbnailUrl': thumbnailUrl,
         'durationSeconds': durationSeconds,
         'durationText': durationText,
         'isLive': isLive,
+        'uploadTimestamp': uploadTimestamp,
+        'uploadDate': uploadDate,
       };
 }
 
@@ -54,6 +63,11 @@ class ResolvedManifestStreams {
   final String youtubeId;
   final bool isLive;
   final int? durationSeconds;
+  final String title;
+  final String channel;
+  final String channelId;
+  final String description;
+  final String uploadDate;
   final List<ProxiedVideoStream> videoStreams;
   final String audioUrl;
 
@@ -61,6 +75,11 @@ class ResolvedManifestStreams {
     required this.youtubeId,
     required this.isLive,
     required this.durationSeconds,
+    this.title = '',
+    this.channel = '',
+    this.channelId = '',
+    this.description = '',
+    this.uploadDate = '',
     required this.videoStreams,
     required this.audioUrl,
   });
@@ -69,7 +88,33 @@ class ResolvedManifestStreams {
         'youtubeId': youtubeId,
         'isLive': isLive,
         'durationSeconds': durationSeconds,
+        'title': title,
+        'channel': channel,
+        'channelId': channelId,
+        'description': description,
+        'uploadDate': uploadDate,
         'videoStreams': videoStreams.map((s) => s.toJson()).toList(),
         'audioUrl': audioUrl,
+      };
+}
+
+class ChannelVideosData {
+  final String channelId;
+  final String channelName;
+  final String avatarUrl;
+  final List<RecommendedVideo> videos;
+
+  const ChannelVideosData({
+    required this.channelId,
+    required this.channelName,
+    required this.avatarUrl,
+    required this.videos,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'channelId': channelId,
+        'channelName': channelName,
+        'avatarUrl': avatarUrl,
+        'videos': videos.map((v) => v.toJson()).toList(),
       };
 }

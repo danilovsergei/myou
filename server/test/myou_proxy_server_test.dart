@@ -413,6 +413,300 @@ void main() {
       expect(s404, HttpStatus.notFound);
     });
   });
+
+  group('MyouProxyServer APK updates', () {
+    late Directory tempBin;
+    late MyouProxyServer proxy;
+    late HttpClient http;
+
+    setUp(() async {
+      tempBin = await Directory.systemTemp.createTemp('myou_server_updates_');
+      proxy = MyouProxyServer(
+        httpPort: 0,
+        udpPort: 0,
+        runner: _FakeYtDlpRunner(),
+        binDirsOverride: [tempBin.path],
+      );
+      await proxy.start();
+      http = HttpClient();
+    });
+
+    tearDown(() async {
+      http.close(force: true);
+      await proxy.stop();
+      await tempBin.delete(recursive: true);
+    });
+
+    Future<(int, Map<String, String>, List<int>)> req(
+      String path, {
+      String method = 'GET',
+    }) async {
+      final r = await http.openUrl(method, Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}$path'));
+      final resp = await r.close();
+      final bytes = await resp.fold<List<int>>([], (a, b) => a..addAll(b));
+      final headers = <String, String>{};
+      resp.headers.forEach((k, v) => headers[k.toLowerCase()] = v.join(','));
+      return (resp.statusCode, headers, bytes);
+    }
+
+    test('GET /api/updates/latest returns 404 when no APKs exist and 200 when stamped APK is present', () async {
+      final (s404, _, _) = await req('/api/updates/latest?target=phone&abi=arm64-v8a');
+      expect(s404, HttpStatus.notFound);
+
+      final apkBytes = utf8.encode('FAKE_APK_PAYLOAD');
+      await File('${tempBin.path}/myou-arm64.apk').writeAsBytes(apkBytes);
+      await File('${tempBin.path}/.myou-arm64.apk.version.json').writeAsString(
+        jsonEncode({
+          'version_name': '1.0.0',
+          'build_number': '1797575000',
+          'git_commit': '27f0ca8',
+          'apk': 'myou-arm64.apk',
+        }),
+      );
+
+      final (s200, _, body) = await req('/api/updates/latest?target=phone&abi=arm64-v8a');
+      expect(s200, HttpStatus.ok);
+      final json = jsonDecode(utf8.decode(body)) as Map<String, dynamic>;
+      expect(json['version_name'], '1.0.0');
+      expect(json['build_number'], '1797575000');
+      expect(json['git_commit'], '27f0ca8');
+      expect(json['apk_name'], 'myou-arm64.apk');
+      expect(json['size_bytes'], apkBytes.length);
+      expect(
+        json['download_url'],
+        'http://127.0.0.1:${proxy.boundHttpPort}/download/myou-arm64.apk',
+      );
+
+      final (dlStatus, dlHeaders, dlBody) = await req('/download/myou-arm64.apk');
+      expect(dlStatus, HttpStatus.ok);
+      expect(dlHeaders['content-type'], contains('application/vnd.android.package-archive'));
+      expect(dlHeaders['content-length'], apkBytes.length.toString());
+      expect(dlBody, apkBytes);
+
+      final (headStatus, headHeaders, headBody) = await req('/download/myou-arm64.apk', method: 'HEAD');
+      expect(headStatus, HttpStatus.ok);
+      expect(headHeaders['content-length'], apkBytes.length.toString());
+      expect(headBody, isEmpty);
+
+      final (badStatus, _, _) = await req('/download/not_an_apk.txt');
+      expect(badStatus, HttpStatus.notFound);
+
+      final (malformedStatus, _, _) = await req('/download/%ZZ');
+      expect(malformedStatus, anyOf(HttpStatus.badRequest, HttpStatus.notFound));
+
+      final (traversalStatus, _, _) = await req('/download/..%2F..%2Fetc%2Fpasswd.apk');
+      expect(traversalStatus, HttpStatus.notFound);
+    });
+  });
+
+  group('MyouProxyServer logs', () {
+    late _FakeYtDlpRunner runner;
+    late MyouProxyServer proxy;
+    late HttpClient http;
+
+    setUp(() async {
+      runner = _FakeYtDlpRunner()
+        ..recommendations = const [
+          RecommendedVideo(
+            id: 'logvid1',
+            title: 'Logged Video',
+            channel: 'Ch',
+            thumbnailUrl: '',
+            durationSeconds: 60,
+            durationText: '1:00',
+          ),
+        ]
+        ..manifestBuilder = (videoId, _) => {
+              'id': videoId,
+              'is_live': false,
+              'duration': 60,
+              'formats': [
+                {
+                  'format_id': '136',
+                  'height': 720,
+                  'vcodec': 'avc1.64001F',
+                  'acodec': 'none',
+                  'protocol': 'https',
+                  'url': 'https://rr1.googlevideo.com/v',
+                },
+              ],
+            };
+      proxy = MyouProxyServer(httpPort: 0, udpPort: 0, runner: runner);
+      await proxy.start();
+      http = HttpClient();
+    });
+
+    tearDown(() async {
+      http.close(force: true);
+      await proxy.stop();
+    });
+
+    test('GET /api/logs returns recorded server activity entries', () async {
+      Future<void> hit(String path) async {
+        final r = await http.getUrl(Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}$path'));
+        final resp = await r.close();
+        await resp.drain<void>();
+      }
+
+      await hit('/api/recommendations?limit=5');
+      await hit('/api/resolve/logvid1');
+
+      final logReq = await http.getUrl(Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}/api/logs'));
+      final logResp = await logReq.close();
+      expect(logResp.statusCode, HttpStatus.ok);
+      final body = await utf8.decodeStream(logResp);
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final logs = (json['logs'] as List<dynamic>).cast<String>();
+
+      expect(logs, isNotEmpty);
+      expect(logs.any((l) => l.contains('/api/recommendations')), isTrue);
+      expect(logs.any((l) => l.contains('/api/resolve/logvid1')), isTrue);
+      expect(logs.any((l) => l.contains('logvid1')), isTrue);
+      expect(logs.any((l) => l.contains('/api/logs')), isFalse);
+    });
+  });
+
+  group('MyouProxyServer fresh 403 backoff', () {
+    test('defaults transientRetryDelay to at least 1500ms to clear YouTube warm-up gate', () {
+      expect(
+        MyouProxyServer().transientRetryDelay,
+        greaterThanOrEqualTo(const Duration(milliseconds: 1500)),
+      );
+    });
+
+    test('retries transient 403 after manifest refresh and logs recovery', () async {
+      var gen2Requests = 0;
+      final coldUpstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => coldUpstream.close(force: true));
+
+      coldUpstream.listen((req) async {
+        if (req.uri.path == '/cold.mp4') {
+          final gen = req.uri.queryParameters['gen'];
+          if (gen == '1') {
+            req.response.statusCode = HttpStatus.forbidden;
+            await req.response.close();
+            return;
+          }
+          if (gen == '2') {
+            gen2Requests++;
+            if (gen2Requests == 1) {
+              req.response.statusCode = HttpStatus.forbidden;
+              await req.response.close();
+              return;
+            }
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set('content-type', 'video/mp4');
+            req.response.write('RECOVERED_AFTER_REFRESH');
+            await req.response.close();
+            return;
+          }
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final runner = _FakeYtDlpRunner()
+        ..manifestBuilder = (videoId, callIndex) => {
+              'id': videoId,
+              'is_live': false,
+              'duration': 60,
+              'formats': [
+                {
+                  'format_id': '136',
+                  'height': 720,
+                  'vcodec': 'avc1.64001F',
+                  'acodec': 'none',
+                  'protocol': 'https',
+                  'url': 'http://127.0.0.1:${coldUpstream.port}/cold.mp4?gen=$callIndex',
+                },
+              ],
+            };
+
+      final coldProxy = MyouProxyServer(
+        httpPort: 0,
+        udpPort: 0,
+        runner: runner,
+        transientRetryDelay: const Duration(milliseconds: 10),
+        extraAllowedUpstreamHosts: {'127.0.0.1'},
+      );
+      await coldProxy.start();
+      addTearDown(() => coldProxy.stop());
+
+      final http = HttpClient();
+      addTearDown(() => http.close(force: true));
+
+      final streamReq = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${coldProxy.boundHttpPort}/stream/vidcold?itag=136'),
+      );
+      final streamResp = await streamReq.close();
+      final body = await utf8.decodeStream(streamResp);
+
+      expect(streamResp.statusCode, HttpStatus.ok);
+      expect(body, 'RECOVERED_AFTER_REFRESH');
+      expect(runner.manifestCalls, 2);
+
+      final logReq = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${coldProxy.boundHttpPort}/api/logs'),
+      );
+      final logResp = await logReq.close();
+      final logJson = jsonDecode(await utf8.decodeStream(logResp)) as Map<String, dynamic>;
+      final logs = (logJson['logs'] as List<dynamic>).cast<String>();
+      expect(logs.any((l) => l.contains('Transient 403 recovered')), isTrue);
+    });
+
+    test('returns 403 when both initial and post-refresh backoff attempts are exhausted', () async {
+      final always403 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => always403.close(force: true));
+
+      var requests = 0;
+      always403.listen((req) async {
+        requests++;
+        req.response.statusCode = HttpStatus.forbidden;
+        await req.response.close();
+      });
+
+      final runner = _FakeYtDlpRunner()
+        ..manifestBuilder = (videoId, callIndex) => {
+              'id': videoId,
+              'is_live': false,
+              'duration': 60,
+              'formats': [
+                {
+                  'format_id': '136',
+                  'height': 720,
+                  'vcodec': 'avc1.64001F',
+                  'acodec': 'none',
+                  'protocol': 'https',
+                  'url': 'http://127.0.0.1:${always403.port}/blocked.mp4?gen=$callIndex',
+                },
+              ],
+            };
+
+      final blockingProxy = MyouProxyServer(
+        httpPort: 0,
+        udpPort: 0,
+        runner: runner,
+        transientRetryDelay: const Duration(milliseconds: 10),
+        extraAllowedUpstreamHosts: {'127.0.0.1'},
+      );
+      await blockingProxy.start();
+      addTearDown(() => blockingProxy.stop());
+
+      final http = HttpClient();
+      addTearDown(() => http.close(force: true));
+
+      final streamReq = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${blockingProxy.boundHttpPort}/stream/viddead?itag=136'),
+      );
+      final streamResp = await streamReq.close();
+      await streamResp.drain<void>();
+
+      expect(streamResp.statusCode, HttpStatus.forbidden);
+      expect(runner.manifestCalls, 2);
+      // 1 initial + 2 fresh retries + 1 post-refresh + 2 post-refresh retries = 6
+      expect(requests, 6);
+    });
+  });
 }
 
 extension on Uri {

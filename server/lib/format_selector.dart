@@ -30,6 +30,11 @@ class FormatSelector {
     final formats = rawFormats.whereType<Map<String, dynamic>>().toList();
     final isLive = manifest['is_live'] == true || manifest['live_status'] == 'is_live';
     final durationSeconds = (manifest['duration'] as num?)?.toInt();
+    final title = (manifest['title'] ?? '').toString().trim();
+    final rawChannel = (manifest['channel'] ?? manifest['uploader'] ?? '').toString().trim();
+    final channelId = (manifest['channel_id'] ?? manifest['uploader_id'] ?? '').toString().trim();
+    final description = (manifest['description'] ?? '').toString().trimRight();
+    final uploadDate = (manifest['upload_date'] ?? '').toString().trim();
 
     final videoFormats = formats.where((f) {
       final fId = (f['format_id'] ?? '').toString();
@@ -112,6 +117,11 @@ class FormatSelector {
       youtubeId: videoId,
       isLive: isLive,
       durationSeconds: durationSeconds,
+      title: title,
+      channel: rawChannel,
+      channelId: channelId,
+      description: description,
+      uploadDate: uploadDate,
       videoStreams: videoStreams,
       audioUrl: audioUrl,
     );
@@ -182,34 +192,128 @@ class FormatSelector {
         continue;
       }
       if (decoded is! Map<String, dynamic>) continue;
-
-      final id = (decoded['id'] ?? '').toString().trim();
-      final title = (decoded['title'] ?? '').toString().trim();
-      if (id.isEmpty || title.isEmpty || !seenIds.add(id)) continue;
-
-      final channel = ((decoded['channel'] ?? decoded['uploader'] ?? 'YouTube') as Object)
-          .toString()
-          .trim();
-      final durationSec = (decoded['duration'] as num?)?.toInt();
-      final isLive = decoded['live_status'] == 'is_live' || decoded['is_live'] == true;
-      final durationText = isLive
-          ? 'LIVE'
-          : (durationSec != null && durationSec > 0 ? formatDuration(durationSec) : '');
-
-      videos.add(
-        RecommendedVideo(
-          id: id,
-          title: title,
-          channel: channel.isEmpty ? 'YouTube' : channel,
-          thumbnailUrl: _pickBestThumbnail(id, decoded['thumbnails']),
-          durationSeconds: durationSec,
-          durationText: durationText,
-          isLive: isLive,
-        ),
-      );
+      final parsed = _parseVideoEntry(decoded, seenIds: seenIds);
+      if (parsed != null) videos.add(parsed);
     }
 
     return videos;
+  }
+
+  static ChannelVideosData parseChannelVideosJson(
+    String rawJson, {
+    required String fallbackChannelId,
+  }) {
+    final decoded = jsonDecode(rawJson.trim());
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Expected JSON object for channel videos');
+    }
+
+    final channelId =
+        ((decoded['channel_id'] ?? decoded['id'] ?? fallbackChannelId) as Object)
+            .toString()
+            .trim();
+    final rawName =
+        ((decoded['channel'] ?? decoded['uploader'] ?? decoded['title'] ?? '') as Object)
+            .toString()
+            .trim();
+    final channelName = rawName.endsWith(' - Videos')
+        ? rawName.substring(0, rawName.length - ' - Videos'.length).trim()
+        : rawName;
+    final avatarUrl = _pickChannelAvatar(decoded['thumbnails']);
+
+    final rawEntries = (decoded['entries'] as List<dynamic>?) ?? const [];
+    final videos = <RecommendedVideo>[];
+    final seenIds = <String>{};
+    for (final entry in rawEntries.whereType<Map<String, dynamic>>()) {
+      final parsed = _parseVideoEntry(
+        entry,
+        seenIds: seenIds,
+        fallbackChannel: channelName.isEmpty ? 'YouTube' : channelName,
+        fallbackChannelId: channelId.isEmpty ? fallbackChannelId : channelId,
+      );
+      if (parsed != null) videos.add(parsed);
+    }
+
+    return ChannelVideosData(
+      channelId: channelId.isEmpty ? fallbackChannelId : channelId,
+      channelName: channelName.isEmpty ? fallbackChannelId : channelName,
+      avatarUrl: avatarUrl,
+      videos: videos,
+    );
+  }
+
+  static String _firstNonEmpty(List<dynamic> candidates, {String fallback = ''}) {
+    for (final item in candidates) {
+      if (item == null) continue;
+      final str = item.toString().trim();
+      if (str.isNotEmpty) return str;
+    }
+    return fallback;
+  }
+
+  static RecommendedVideo? _parseVideoEntry(
+    Map<String, dynamic> decoded, {
+    required Set<String> seenIds,
+    String fallbackChannel = 'YouTube',
+    String fallbackChannelId = '',
+  }) {
+    final id = (decoded['id'] ?? '').toString().trim();
+    final title = (decoded['title'] ?? '').toString().trim();
+    if (id.isEmpty || title.isEmpty || !seenIds.add(id)) return null;
+
+    final channel = _firstNonEmpty(
+      [decoded['channel'], decoded['uploader']],
+      fallback: fallbackChannel,
+    );
+    final channelId = _firstNonEmpty(
+      [decoded['channel_id'], decoded['uploader_id']],
+      fallback: fallbackChannelId,
+    );
+    final durationSec = (decoded['duration'] as num?)?.toInt();
+    final liveStatus = (decoded['live_status'] ?? '').toString();
+    final isLive = liveStatus == 'is_live' || decoded['is_live'] == true;
+    final isUpcoming = liveStatus == 'is_upcoming';
+    final durationText = isLive
+        ? 'LIVE'
+        : (durationSec != null && durationSec > 0 ? formatDuration(durationSec) : '');
+    final uploadTimestamp = (decoded['timestamp'] as num?)?.toInt() ??
+        (isUpcoming ? null : (decoded['release_timestamp'] as num?)?.toInt());
+    final uploadDate = (decoded['upload_date'] ?? '').toString().trim();
+
+    return RecommendedVideo(
+      id: id,
+      title: title,
+      channel: channel,
+      channelId: channelId,
+      thumbnailUrl: _pickBestThumbnail(id, decoded['thumbnails']),
+      durationSeconds: durationSec,
+      durationText: durationText,
+      isLive: isLive,
+      uploadTimestamp: uploadTimestamp,
+      uploadDate: uploadDate,
+    );
+  }
+
+  static String _pickChannelAvatar(dynamic rawThumbnails) {
+    if (rawThumbnails is! List) return '';
+    String bestSquareUrl = '';
+    int bestWidth = -1;
+    String firstNonBannerUrl = '';
+    for (final item in rawThumbnails.whereType<Map>()) {
+      final url = (item['url'] ?? '').toString().trim();
+      if (url.isEmpty) continue;
+      final id = (item['id'] ?? '').toString().toLowerCase();
+      if (id == 'avatar_uncropped') return url;
+      if (id.contains('banner')) continue;
+      if (firstNonBannerUrl.isEmpty) firstNonBannerUrl = url;
+      final width = (item['width'] as num?)?.toInt() ?? 0;
+      final height = (item['height'] as num?)?.toInt() ?? 0;
+      if (width > 0 && width == height && width >= bestWidth) {
+        bestWidth = width;
+        bestSquareUrl = url;
+      }
+    }
+    return bestSquareUrl.isNotEmpty ? bestSquareUrl : firstNonBannerUrl;
   }
 
   static String _pickBestThumbnail(String videoId, dynamic rawThumbnails) {
