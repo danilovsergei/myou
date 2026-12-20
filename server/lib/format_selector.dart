@@ -101,15 +101,20 @@ class FormatSelector {
 
     final topFormat = sortedHeights.isNotEmpty ? bestByHeight[sortedHeights.first] : null;
     final topIsHls = topFormat != null && isHlsFormat(topFormat);
+    final manifestLanguage = (manifest['language'] ?? '').toString().trim();
 
     String audioUrl = '';
+    List<ProxiedAudioTrack> audioTracks = const [];
     if (anyVideoLacksAudio) {
-      final bestAudio = _selectBestAudio(formats, preferHls: topIsHls);
-      if (bestAudio != null) {
-        final audioId = (bestAudio['format_id'] ?? '').toString();
-        audioUrl = isHlsFormat(bestAudio)
-            ? '$baseUrl/hls/$videoId/$audioId.m3u8'
-            : '$baseUrl/stream/$videoId?itag=$audioId';
+      audioTracks = _selectAudioTracks(
+        formats,
+        videoId: videoId,
+        baseUrl: baseUrl,
+        preferHls: topIsHls,
+        manifestLanguage: manifestLanguage,
+      );
+      if (audioTracks.isNotEmpty) {
+        audioUrl = audioTracks.first.url;
       }
     }
 
@@ -124,12 +129,92 @@ class FormatSelector {
       uploadDate: uploadDate,
       videoStreams: videoStreams,
       audioUrl: audioUrl,
+      audioTracks: audioTracks,
     );
   }
 
-  static Map<String, dynamic>? _selectBestAudio(
+  static const Set<String> _nonLanguageNoteTokens = {
+    'low',
+    'medium',
+    'high',
+    'ultralow',
+    'drc',
+    'default',
+    'tiny',
+    'audio',
+    'dash',
+    'hls',
+  };
+
+  static final RegExp _descriptiveWordRe = RegExp(
+    r'\(\s*descriptive\s*\)|\bdescriptive\b',
+    caseSensitive: false,
+  );
+  static final RegExp _originalWordRe = RegExp(
+    r'\(\s*original\s*\)|\boriginal\b',
+    caseSensitive: false,
+  );
+  static final RegExp _defaultTagRe = RegExp(r'\(default\)', caseSensitive: false);
+  static final RegExp _langSplitRe = RegExp(r'[-_]');
+  static final RegExp _multiSpaceRe = RegExp(r'\s+');
+
+  static String _baseItag(String formatId) => formatId.split('-').first;
+
+  static bool _isDescriptiveAudio(Map<String, dynamic> f) {
+    final note = (f['format_note'] ?? '').toString();
+    final track = (f['audio_track'] ?? '').toString();
+    return _descriptiveWordRe.hasMatch(note) || _descriptiveWordRe.hasMatch(track);
+  }
+
+  static bool _isExplicitOriginalAudio(Map<String, dynamic> f) {
+    final note = (f['format_note'] ?? '').toString();
+    final langPref = (f['language_preference'] as num?)?.toInt();
+    return _originalWordRe.hasMatch(note) || (langPref != null && langPref >= 10);
+  }
+
+  static bool _isDefaultAudioNote(Map<String, dynamic> f) {
+    final note = (f['format_note'] ?? '').toString();
+    return _defaultTagRe.hasMatch(note);
+  }
+
+  static bool _languageMatches(String trackLang, String videoLang) {
+    final t = trackLang.trim().toLowerCase();
+    final v = videoLang.trim().toLowerCase();
+    if (t.isEmpty || v.isEmpty) return false;
+    if (t == v) return true;
+    return t.split(_langSplitRe).first == v.split(_langSplitRe).first;
+  }
+
+  static String _cleanAudioLabel(Map<String, dynamic> f, {required bool isDescriptive}) {
+    final rawNote = (f['format_note'] ?? '').toString();
+    final firstSeg = rawNote.split(',').first.trim();
+    final cleaned = firstSeg
+        .replaceAll(_defaultTagRe, '')
+        .replaceAll(_originalWordRe, '')
+        .replaceAll(_descriptiveWordRe, '')
+        .replaceAll(_multiSpaceRe, ' ')
+        .trim();
+
+    String baseLabel;
+    if (cleaned.isNotEmpty && !_nonLanguageNoteTokens.contains(cleaned.toLowerCase())) {
+      baseLabel = cleaned;
+    } else {
+      final lang = (f['language'] ?? '').toString().trim();
+      baseLabel = lang.isNotEmpty ? lang : 'Default';
+    }
+
+    if (isDescriptive && !_descriptiveWordRe.hasMatch(baseLabel)) {
+      return '$baseLabel (Descriptive)';
+    }
+    return baseLabel;
+  }
+
+  static List<ProxiedAudioTrack> _selectAudioTracks(
     List<Map<String, dynamic>> formats, {
+    required String videoId,
+    required String baseUrl,
     required bool preferHls,
+    required String manifestLanguage,
   }) {
     bool isPlayableAudio(Map<String, dynamic> f) {
       final vcodec = (f['vcodec'] ?? 'none').toString();
@@ -137,45 +222,127 @@ class FormatSelector {
       final fId = (f['format_id'] ?? '').toString();
       final url = (f['url'] ?? '').toString();
       if (vcodec != 'none' || url.isEmpty || fId.startsWith('sb')) return false;
-      final isLiveItag = _liveAudioItags.contains(fId);
+      final isLiveItag = _liveAudioItags.contains(_baseItag(fId));
       if (acodec == 'none' && !isLiveItag) return false;
       if (acodec == null && !isLiveItag && !isHlsFormat(f)) return false;
       return true;
     }
 
-    var candidates = formats.where((f) {
-      if (!isPlayableAudio(f)) return false;
-      final fId = (f['format_id'] ?? '').toString();
-      return !fId.contains('-drc');
-    }).toList();
+    final playable = formats.where(isPlayableAudio).toList();
+    if (playable.isEmpty) return const [];
 
-    if (candidates.isEmpty) {
-      candidates = formats.where(isPlayableAudio).toList();
-    }
-    if (candidates.isEmpty) return null;
-
-    if (preferHls) {
-      for (final itag in _liveAudioItags) {
-        final match = candidates.where((f) => (f['format_id'] ?? '').toString() == itag);
-        if (match.isNotEmpty) return match.first;
-      }
+    final grouped = <String, List<Map<String, dynamic>>>{};
+    for (final f in playable) {
+      final lang = (f['language'] ?? '').toString().trim().toLowerCase();
+      final isDesc = _isDescriptiveAudio(f);
+      final key = '$lang${isDesc ? ':descriptive' : ''}';
+      grouped.putIfAbsent(key, () => []).add(f);
     }
 
-    candidates.sort((a, b) {
+    int compareWithinGroup(Map<String, dynamic> a, Map<String, dynamic> b) {
       final idA = (a['format_id'] ?? '').toString();
       final idB = (b['format_id'] ?? '').toString();
-      final idxA = _vodAudioItags.indexOf(idA);
-      final idxB = _vodAudioItags.indexOf(idB);
+      final baseA = _baseItag(idA);
+      final baseB = _baseItag(idB);
+
+      if (preferHls) {
+        final liveIdxA = _liveAudioItags.indexOf(baseA);
+        final liveIdxB = _liveAudioItags.indexOf(baseB);
+        final liveRankA = liveIdxA == -1 ? _liveAudioItags.length : liveIdxA;
+        final liveRankB = liveIdxB == -1 ? _liveAudioItags.length : liveIdxB;
+        if (liveRankA != liveRankB) return liveRankA.compareTo(liveRankB);
+      }
+
+      final idxA = _vodAudioItags.indexOf(baseA);
+      final idxB = _vodAudioItags.indexOf(baseB);
       final rankA = idxA == -1 ? _vodAudioItags.length : idxA;
       final rankB = idxB == -1 ? _vodAudioItags.length : idxB;
       if (rankA != rankB) return rankA.compareTo(rankB);
 
+      final descA = _isDescriptiveAudio(a) ? 1 : 0;
+      final descB = _isDescriptiveAudio(b) ? 1 : 0;
+      if (descA != descB) return descA.compareTo(descB);
+
+      final origA = _isExplicitOriginalAudio(a) ? 0 : 1;
+      final origB = _isExplicitOriginalAudio(b) ? 0 : 1;
+      if (origA != origB) return origA.compareTo(origB);
+
+      final prefA = (a['language_preference'] as num?)?.toInt() ?? 0;
+      final prefB = (b['language_preference'] as num?)?.toInt() ?? 0;
+      if (prefA != prefB) return prefB.compareTo(prefA);
+
+      final defA = _isDefaultAudioNote(a) ? 0 : 1;
+      final defB = _isDefaultAudioNote(b) ? 0 : 1;
+      if (defA != defB) return defA.compareTo(defB);
+
       final abrA = (a['abr'] as num?)?.toDouble() ?? 0.0;
       final abrB = (b['abr'] as num?)?.toDouble() ?? 0.0;
       return abrB.compareTo(abrA);
+    }
+
+    final winners = <({Map<String, dynamic> format, bool isDescriptive})>[];
+    for (final group in grouped.values) {
+      var candidates = group.where((f) {
+        final fId = (f['format_id'] ?? '').toString();
+        return !fId.contains('-drc');
+      }).toList();
+      if (candidates.isEmpty) {
+        candidates = List<Map<String, dynamic>>.from(group);
+      }
+      candidates.sort(compareWithinGroup);
+      final winner = candidates.first;
+      winners.add((format: winner, isDescriptive: _isDescriptiveAudio(winner)));
+    }
+
+    final hasExplicitOriginal = winners.any(
+      (w) => !w.isDescriptive && _isExplicitOriginalAudio(w.format),
+    );
+
+    final tracks = <({ProxiedAudioTrack track, bool isDescriptive, int langPref, bool isDefault})>[];
+    for (final w in winners) {
+      final f = w.format;
+      final audioId = (f['format_id'] ?? '').toString();
+      final language = (f['language'] ?? '').toString().trim();
+      final label = _cleanAudioLabel(f, isDescriptive: w.isDescriptive);
+      final isOriginal = !w.isDescriptive &&
+          (hasExplicitOriginal
+              ? _isExplicitOriginalAudio(f)
+              : (manifestLanguage.isNotEmpty && _languageMatches(language, manifestLanguage)));
+      final url = isHlsFormat(f)
+          ? '$baseUrl/hls/$videoId/${Uri.encodeComponent(audioId)}.m3u8'
+          : '$baseUrl/stream/$videoId?itag=${Uri.encodeQueryComponent(audioId)}';
+      final langPref = (f['language_preference'] as num?)?.toInt() ?? 0;
+      tracks.add((
+        track: ProxiedAudioTrack(
+          formatId: audioId,
+          language: language,
+          label: label,
+          url: url,
+          isOriginal: isOriginal,
+        ),
+        isDescriptive: w.isDescriptive,
+        langPref: langPref,
+        isDefault: _isDefaultAudioNote(f),
+      ));
+    }
+
+    tracks.sort((a, b) {
+      if (a.track.isOriginal != b.track.isOriginal) {
+        return a.track.isOriginal ? -1 : 1;
+      }
+      if (a.isDescriptive != b.isDescriptive) {
+        return a.isDescriptive ? 1 : -1;
+      }
+      if (a.langPref != b.langPref) {
+        return b.langPref.compareTo(a.langPref);
+      }
+      if (a.isDefault != b.isDefault) {
+        return a.isDefault ? -1 : 1;
+      }
+      return a.track.label.toLowerCase().compareTo(b.track.label.toLowerCase());
     });
 
-    return candidates.first;
+    return tracks.map((t) => t.track).toList();
   }
 
   static List<RecommendedVideo> parseRecommendationsNdjson(String ndjson) {

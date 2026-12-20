@@ -62,6 +62,44 @@ class VideoStreamOption {
   }
 }
 
+class AudioTrackOption {
+  final String formatId;
+  final String language;
+  final String label;
+  final String url;
+  final bool isOriginal;
+
+  const AudioTrackOption({
+    required this.formatId,
+    required this.language,
+    required this.label,
+    required this.url,
+    this.isOriginal = false,
+  });
+
+  String get displayLabel {
+    final base = label.isNotEmpty ? label : (language.isNotEmpty ? language : 'Default');
+    return isOriginal ? '$base (Original)' : base;
+  }
+
+  String get shortCode {
+    final trimmed = language.trim();
+    if (trimmed.isEmpty) return '';
+    final primary = trimmed.split(RegExp(r'[-_]')).first.toUpperCase();
+    return primary.length > 3 ? primary.substring(0, 3) : primary;
+  }
+
+  factory AudioTrackOption.fromJson(Map<String, dynamic> json) {
+    return AudioTrackOption(
+      formatId: (json['formatId'] ?? '').toString(),
+      language: (json['language'] ?? '').toString(),
+      label: (json['label'] ?? '').toString(),
+      url: (json['url'] ?? '').toString(),
+      isOriginal: json['isOriginal'] == true,
+    );
+  }
+}
+
 class ResolvedStreamData {
   final String youtubeId;
   final bool isLive;
@@ -73,6 +111,7 @@ class ResolvedStreamData {
   final String uploadDate;
   final List<VideoStreamOption> videoStreams;
   final String audioUrl;
+  final List<AudioTrackOption> audioTracks;
 
   const ResolvedStreamData({
     required this.youtubeId,
@@ -85,10 +124,12 @@ class ResolvedStreamData {
     this.uploadDate = '',
     required this.videoStreams,
     required this.audioUrl,
+    this.audioTracks = const [],
   });
 
   factory ResolvedStreamData.fromJson(Map<String, dynamic> json) {
     final rawStreams = (json['videoStreams'] as List<dynamic>?) ?? const [];
+    final rawAudioTracks = (json['audioTracks'] as List<dynamic>?) ?? const [];
     return ResolvedStreamData(
       youtubeId: (json['youtubeId'] ?? '').toString(),
       isLive: json['isLive'] == true,
@@ -103,6 +144,10 @@ class ResolvedStreamData {
           .map(VideoStreamOption.fromJson)
           .toList(),
       audioUrl: (json['audioUrl'] ?? '').toString(),
+      audioTracks: rawAudioTracks
+          .whereType<Map<String, dynamic>>()
+          .map(AudioTrackOption.fromJson)
+          .toList(),
     );
   }
 }

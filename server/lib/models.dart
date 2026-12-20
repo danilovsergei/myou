@@ -59,6 +59,30 @@ class ProxiedVideoStream {
       };
 }
 
+class ProxiedAudioTrack {
+  final String formatId;
+  final String language;
+  final String label;
+  final String url;
+  final bool isOriginal;
+
+  const ProxiedAudioTrack({
+    required this.formatId,
+    required this.language,
+    required this.label,
+    required this.url,
+    this.isOriginal = false,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'formatId': formatId,
+        'language': language,
+        'label': label,
+        'url': url,
+        'isOriginal': isOriginal,
+      };
+}
+
 class ResolvedManifestStreams {
   final String youtubeId;
   final bool isLive;
@@ -70,6 +94,7 @@ class ResolvedManifestStreams {
   final String uploadDate;
   final List<ProxiedVideoStream> videoStreams;
   final String audioUrl;
+  final List<ProxiedAudioTrack> audioTracks;
 
   const ResolvedManifestStreams({
     required this.youtubeId,
@@ -82,6 +107,7 @@ class ResolvedManifestStreams {
     this.uploadDate = '',
     required this.videoStreams,
     required this.audioUrl,
+    this.audioTracks = const [],
   });
 
   Map<String, dynamic> toJson() => {
@@ -95,6 +121,7 @@ class ResolvedManifestStreams {
         'uploadDate': uploadDate,
         'videoStreams': videoStreams.map((s) => s.toJson()).toList(),
         'audioUrl': audioUrl,
+        'audioTracks': audioTracks.map((a) => a.toJson()).toList(),
       };
 }
 

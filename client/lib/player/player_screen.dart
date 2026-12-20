@@ -80,6 +80,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final GlobalKey _videoViewKey = GlobalKey();
 
   List<VideoStreamOption> _streams = const [];
+  List<AudioTrackOption> _audioTracks = const [];
+  AudioTrackOption? _selectedAudioTrack;
   List<RecommendedVideo> _relatedVideos = const [];
   bool _relatedLoading = false;
   String? _relatedError;
@@ -116,6 +118,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final FocusNode _rootFocusNode = FocusNode(debugLabel: 'player_root');
   final FocusNode _backButtonFocusNode = FocusNode(debugLabel: 'player_back_button');
   final FocusNode _logsButtonFocusNode = FocusNode(debugLabel: 'player_logs_button');
+  final FocusNode _audioTrackButtonFocusNode = FocusNode(debugLabel: 'player_audio_track_button');
   final FocusNode _playButtonFocusNode = FocusNode(debugLabel: 'player_play_pause');
   final FocusNode _progressFocusNode = FocusNode(debugLabel: 'player_progress_bar');
   final FocusNode _firstRelatedCardFocusNode = FocusNode(debugLabel: 'first_related_card');
@@ -507,7 +510,33 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
       if (resolved != null) {
         _streams = resolved.videoStreams;
-        _audioUrl = resolved.audioUrl;
+        _audioTracks = resolved.audioTracks;
+        if (_audioTracks.isNotEmpty) {
+          final prev = _selectedAudioTrack;
+          AudioTrackOption? matched;
+          if (prev != null) {
+            final prevDescriptive = prev.label.contains('(Descriptive)');
+            matched = _audioTracks
+                    .where((t) => t.formatId == prev.formatId)
+                    .firstOrNull ??
+                (prev.language.isNotEmpty
+                    ? _audioTracks
+                        .where(
+                          (t) =>
+                              t.language == prev.language &&
+                              t.label.contains('(Descriptive)') == prevDescriptive,
+                        )
+                        .firstOrNull
+                    : null);
+          }
+          _selectedAudioTrack = matched ??
+              _audioTracks.where((t) => t.isOriginal).firstOrNull ??
+              _audioTracks.first;
+          _audioUrl = _selectedAudioTrack!.url;
+        } else {
+          _selectedAudioTrack = null;
+          _audioUrl = resolved.audioUrl;
+        }
         if (resolved.durationSeconds != null && resolved.durationSeconds! > 0) {
           _duration = Duration(seconds: resolved.durationSeconds!);
           _watchTracker.updateDuration(_duration);
@@ -668,6 +697,99 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     await _loadAndPlay(overrideStream: option, startAt: currentPos);
   }
 
+  Future<void> _selectAudioTrack(AudioTrackOption track) async {
+    if (_loading || _isExiting || _selectedAudioTrack?.formatId == track.formatId) return;
+    final prevTrack = _selectedAudioTrack;
+    final prevUrl = _audioUrl;
+    LogService.instance.log(
+      '[MYOU_PLAYER] Switching audio track to ${track.displayLabel} (itag=${track.formatId})',
+    );
+    setState(() {
+      _selectedAudioTrack = track;
+      _audioUrl = track.url;
+    });
+    try {
+      await _backend.setExternalAudio(track.url);
+    } catch (e) {
+      LogService.instance.log('[MYOU_PLAYER] Failed to switch audio track: $e');
+      if (mounted) {
+        setState(() {
+          _selectedAudioTrack = prevTrack;
+          _audioUrl = prevUrl;
+        });
+      }
+    }
+    if (mounted) {
+      _scheduleControlsAutoHide();
+    }
+  }
+
+  Future<void> _openTvAudioTrackDialog() async {
+    if (_audioTracks.length < 2) return;
+    _controlsHideTimer?.cancel();
+    final selected = await showDialog<AudioTrackOption>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E24),
+        title: const Text(
+          'Audio Track',
+          style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
+        ),
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: 280,
+            maxWidth: 420,
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: _audioTracks.map((track) {
+                final isActive = track.formatId == _selectedAudioTrack?.formatId;
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: TvFocusable(
+                    autoFocus: isActive,
+                    borderRadius: BorderRadius.circular(8),
+                    normalBackgroundColor: const Color(0xFF2A2A32),
+                    focusedBackgroundColor: const Color(0xFF0D7FF2),
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    onTap: () => Navigator.of(dialogContext).pop(track),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            track.displayLabel,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 15,
+                            ),
+                          ),
+                        ),
+                        if (isActive)
+                          const Icon(Icons.check, color: Colors.white, size: 18),
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (selected != null) {
+      await _selectAudioTrack(selected);
+    }
+    if (mounted) {
+      _audioTrackButtonFocusNode.requestFocus();
+      _scheduleControlsAutoHide();
+    }
+  }
+
   void _openDiagnostics() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -763,6 +885,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _rootFocusNode.dispose();
     _backButtonFocusNode.dispose();
     _logsButtonFocusNode.dispose();
+    _audioTrackButtonFocusNode.dispose();
     _playButtonFocusNode.dispose();
     _progressFocusNode.dispose();
     _firstRelatedCardFocusNode.dispose();
@@ -1130,7 +1253,34 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  Widget _buildAudioTrackPillContent(AudioTrackOption track) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.audiotrack, color: Colors.white, size: 14),
+        if (track.shortCode.isNotEmpty) ...[
+          const SizedBox(width: 4),
+          Text(
+            track.shortCode,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildTopBar({required bool showLoadingCover, required bool compact}) {
+    final showAudioTrackPicker = _audioTracks.length > 1 &&
+        _selectedAudioTrack != null &&
+        (_selectedStream == null || !_selectedStream!.hasAudio);
+    final pillPadding = EdgeInsets.symmetric(
+      horizontal: compact ? 8 : 10,
+      vertical: compact ? 5 : 6,
+    );
     return Positioned(
       top: 0,
       left: 0,
@@ -1149,7 +1299,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         padding: EdgeInsets.fromLTRB(
           compact ? 4 : 12,
           compact ? 4 : MediaQuery.paddingOf(context).top + 8,
-          compact ? 8 : 12,
+          compact ? 6 : 12,
           compact ? 8 : 16,
         ),
         child: Row(
@@ -1170,10 +1320,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               IconButton(
                 key: const Key('player_back_button'),
                 onPressed: _handleExit,
+                visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
+                padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
                 icon: const Icon(Icons.arrow_back, color: Colors.white),
                 tooltip: 'Back to videos',
               ),
-            const SizedBox(width: 8),
+            SizedBox(width: compact ? 4 : 8),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1203,6 +1356,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 key: const Key('player_logs_button'),
                 focusNode: _logsButtonFocusNode,
                 onLeft: () => _backButtonFocusNode.requestFocus(),
+                onRight: showAudioTrackPicker
+                    ? () => _audioTrackButtonFocusNode.requestFocus()
+                    : null,
                 onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
                 borderRadius: BorderRadius.circular(24),
                 focusedBorderColor: Colors.white,
@@ -1214,10 +1370,63 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               IconButton(
                 key: const Key('player_logs_button'),
                 onPressed: _openDiagnostics,
+                visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
+                padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
                 icon: const Icon(Icons.bug_report_outlined, color: Colors.white),
                 tooltip: 'Diagnostics & Logs',
               ),
-            if (_streams.length > 1 && _selectedStream != null)
+            if (showAudioTrackPicker) ...[
+              SizedBox(width: compact ? 4 : 6),
+              if (widget.isTv)
+                TvFocusable(
+                  key: const Key('player_audio_track_button'),
+                  focusNode: _audioTrackButtonFocusNode,
+                  onLeft: () => _logsButtonFocusNode.requestFocus(),
+                  onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                  borderRadius: BorderRadius.circular(16),
+                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
+                  normalBorderColor: Colors.white24,
+                  focusedBorderColor: Colors.white,
+                  padding: pillPadding,
+                  onTap: _openTvAudioTrackDialog,
+                  child: _buildAudioTrackPillContent(_selectedAudioTrack!),
+                )
+              else
+                PopupMenuButton<AudioTrackOption>(
+                  key: const Key('player_audio_track_button'),
+                  tooltip: 'Audio track',
+                  color: const Color(0xFF1E1E24),
+                  onSelected: _selectAudioTrack,
+                  itemBuilder: (_) => _audioTracks
+                      .map(
+                        (track) => PopupMenuItem<AudioTrackOption>(
+                          value: track,
+                          child: Text(
+                            track.displayLabel,
+                            style: TextStyle(
+                              color: track.formatId == _selectedAudioTrack?.formatId
+                                  ? const Color(0xFFFF0033)
+                                  : Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  child: Container(
+                    padding: pillPadding,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: _buildAudioTrackPillContent(_selectedAudioTrack!),
+                  ),
+                ),
+            ],
+            if (_streams.length > 1 && _selectedStream != null) ...[
+              SizedBox(width: compact ? 4 : 6),
               PopupMenuButton<VideoStreamOption>(
                 key: const Key('player_quality_button'),
                 color: const Color(0xFF1E1E24),
@@ -1239,7 +1448,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                     )
                     .toList(),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: pillPadding,
                   decoration: BoxDecoration(
                     color: Colors.black.withValues(alpha: 0.6),
                     borderRadius: BorderRadius.circular(16),
@@ -1255,6 +1464,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   ),
                 ),
               ),
+            ],
           ],
         ),
       ),

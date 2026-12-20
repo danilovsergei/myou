@@ -494,7 +494,14 @@ class MyouProxyServer {
     final top = resolved.videoStreams.isNotEmpty
         ? '${resolved.videoStreams.first.height}p/${resolved.videoStreams.first.formatId}(hasAudio=${resolved.videoStreams.first.hasAudio})'
         : 'none';
-    _log('[RESOLVE] $videoId -> ${resolved.videoStreams.length} streams (top=$top, extAudio=${resolved.audioUrl.isNotEmpty}, isLive=${resolved.isLive})');
+    final defaultAudio = resolved.audioTracks.isNotEmpty
+        ? '${resolved.audioTracks.first.formatId}(${resolved.audioTracks.first.language.isNotEmpty ? resolved.audioTracks.first.language : "default"},orig=${resolved.audioTracks.first.isOriginal})'
+        : 'none';
+    _log(
+      '[RESOLVE] $videoId -> ${resolved.videoStreams.length} streams '
+      '(top=$top, extAudio=${resolved.audioUrl.isNotEmpty}, '
+      'audioTracks=${resolved.audioTracks.length}, defaultAudio=$defaultAudio, isLive=${resolved.isLive})',
+    );
     await _sendJson(req, HttpStatus.ok, resolved.toJson());
   }
 

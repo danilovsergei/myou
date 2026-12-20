@@ -51,6 +51,7 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
   bool _firstFrameNotified = false;
   bool _configuringOpen = false;
   bool _voDetached = false;
+  String? _activeExternalAudioUrl;
 
   @visibleForTesting
   static bool isFirstFrameLog(String prefix, String text) {
@@ -179,6 +180,7 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
   Future<void> open(String url, {Duration? start}) async {
     LogService.instance.log('[MYOU_PLAYER] mpv open: $url (start=${start?.inSeconds ?? 0}s)');
     // Suppress stale first-frame logs from any previous stream while configuring options.
+    _activeExternalAudioUrl = null;
     _configuringOpen = true;
     _firstFrameNotified = true;
     if (!_firstFrameCtrl.isClosed) {
@@ -198,9 +200,29 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
 
   @override
   Future<void> setExternalAudio(String audioUrl) async {
-    if (audioUrl.isEmpty) return;
-    LogService.instance.log('[MYOU_PLAYER] mpv setExternalAudio: $audioUrl');
+    if (audioUrl.isEmpty || audioUrl == _activeExternalAudioUrl) return;
+    final isLiveSwitch = _activeExternalAudioUrl != null;
+    final oldExternalIds = isLiveSwitch
+        ? _player.state.tracks.audio
+            .where((t) => t.id != 'auto' && t.id != 'no' && t.title == 'external')
+            .map((t) => t.id)
+            .toList()
+        : const <String>[];
+    LogService.instance.log('[MYOU_PLAYER] mpv setExternalAudio: $audioUrl (replace=$isLiveSwitch)');
     await _player.setAudioTrack(AudioTrack.uri(audioUrl));
+    _activeExternalAudioUrl = audioUrl;
+    if (oldExternalIds.isNotEmpty) {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        for (final id in oldExternalIds) {
+          try {
+            await platform.command(['audio-remove', id]);
+          } catch (e) {
+            LogService.instance.log('[MPV] audio-remove($id) error: $e');
+          }
+        }
+      }
+    }
   }
 
   @override
@@ -229,6 +251,7 @@ class MediaKitPlayerBackend implements PlayerBackend, FirstFrameAwarePlayerBacke
 
   @override
   Future<void> stop() {
+    _activeExternalAudioUrl = null;
     LogService.instance.log('[MYOU_PLAYER] mpv stop()');
     return _player.stop();
   }
