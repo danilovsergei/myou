@@ -54,7 +54,22 @@ done
 # Enforce InitializerIsolate on Android to prevent Dart FFI trampoline crash on 32-bit ARM
 python3 - << 'PYEOF'
 import glob
-for p in glob.glob("/home/geonix/.pub-cache/hosted/pub.dev/media_kit-*/lib/src/player/native/core/execmem_restriction.dart"):
+import os
+
+pub_cache = os.environ.get("PUB_CACHE") or os.path.expanduser("~/.pub-cache")
+pattern = os.path.join(
+    pub_cache,
+    "hosted",
+    "pub.dev",
+    "media_kit-*",
+    "lib",
+    "src",
+    "player",
+    "native",
+    "core",
+    "execmem_restriction.dart",
+)
+for p in glob.glob(pattern):
     with open(p) as f:
         src = f.read()
     if "Platform.isAndroid) return true;" not in src:
@@ -66,13 +81,14 @@ for p in glob.glob("/home/geonix/.pub-cache/hosted/pub.dev/media_kit-*/lib/src/p
             f.write(src)
 PYEOF
 
+BUILD_NAME="${BUILD_NAME:-1.0.0}"
 BUILD_TIMESTAMP="$(date +%s)"
 GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo '')"
 
 BUILD_ARGS=(
     "apk"
     "--$BUILD_TYPE"
-    "--build-name=1.0.0"
+    "--build-name=$BUILD_NAME"
     "--build-number=$BUILD_TIMESTAMP"
     "--dart-define=BUILD_TIMESTAMP=$BUILD_TIMESTAMP"
     "--dart-define=GIT_COMMIT=$GIT_COMMIT"
@@ -95,7 +111,7 @@ fi
 DEST_APK="$ROOT_DIR/bin/$OUTPUT_NAME"
 cp "$SOURCE_APK" "$DEST_APK"
 cat > "$ROOT_DIR/bin/.${OUTPUT_NAME}.version.json" << EOF
-{"version_name": "1.0.0", "build_number": "$BUILD_TIMESTAMP", "git_commit": "$GIT_COMMIT", "timestamp": $BUILD_TIMESTAMP, "apk": "$OUTPUT_NAME"}
+{"version_name": "$BUILD_NAME", "build_number": "$BUILD_TIMESTAMP", "git_commit": "$GIT_COMMIT", "timestamp": $BUILD_TIMESTAMP, "apk": "$OUTPUT_NAME"}
 EOF
 ls -lh "$DEST_APK"
 
