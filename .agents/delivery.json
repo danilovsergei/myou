@@ -27,13 +27,19 @@
       "name": "myou-proxy-server",
       "source_match": "^server/(lib|bin)/.*\\.dart$",
       "artifact_path": "server/bin/myou-proxy-server",
-      "hint": "Run /home/geonix/Build/flutter/bin/dart compile exe server/bin/main.dart -o server/bin/myou-proxy-server (or restart ./server/start_server.sh)."
+      "hint": "Run /home/geonix/Build/flutter/bin/dart compile exe server/bin/main.dart -o server/bin/myou-proxy-server.tmp && mv -f server/bin/myou-proxy-server.tmp server/bin/myou-proxy-server && systemctl --user restart myou-proxy"
     },
     {
-      "name": "android-release-apk",
-      "source_match": "^client/(lib|packages/.*/lib)/.*\\.dart$",
-      "artifact_path": "client/build/app/outputs/flutter-apk/app-release.apk",
-      "hint": "Run (cd client && /home/geonix/Build/flutter/bin/flutter build apk --release)"
+      "name": "ota-phone-apk",
+      "source_match": "^client/(lib/.*\\.dart|packages/.*/lib/.*\\.dart|android/app/src/.*)$",
+      "artifact_path": "bin/myou-arm64.apk",
+      "hint": "Run ./client/build_android.sh --arm64"
+    },
+    {
+      "name": "ota-tv-apk",
+      "source_match": "^client/(lib/.*\\.dart|packages/.*/lib/.*\\.dart|android/app/src/.*)$",
+      "artifact_path": "bin/myou-tv.apk",
+      "hint": "Run ./client/build_android.sh --tv"
     }
   ],
   "suites": [
