@@ -3,6 +3,7 @@ import '../models/video_models.dart';
 import '../services/app_settings_service.dart';
 import '../services/app_update_service.dart';
 import '../services/proxy_client.dart';
+import '../services/video_share_service.dart';
 import 'diagnostics_screen.dart';
 import 'myou_app_icon.dart';
 import 'search_screen.dart';
@@ -424,7 +425,15 @@ class _FeedScreenState extends State<FeedScreen> {
             onTap: () => widget.onSelectVideo(video),
             child: Padding(
               padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(video: video, compact: true),
+              child: VideoThumbnailCard(
+                video: video,
+                compact: true,
+                onShare: () => VideoShareService.shareVideoWithFeedback(
+                  context,
+                  videoId: video.id,
+                  title: video.title,
+                ),
+              ),
             ),
           );
         },

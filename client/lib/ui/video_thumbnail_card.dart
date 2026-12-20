@@ -8,12 +8,14 @@ class VideoThumbnailCard extends StatelessWidget {
   final RecommendedVideo video;
   final bool compact;
   final bool showChannelRow;
+  final VoidCallback? onShare;
 
   const VideoThumbnailCard({
     super.key,
     required this.video,
     required this.compact,
     this.showChannelRow = true,
+    this.onShare,
   });
 
   @override
@@ -24,6 +26,7 @@ class VideoThumbnailCard extends StatelessWidget {
             uploadTimestamp: video.uploadTimestamp,
             uploadDate: video.uploadDate,
           );
+    final trailingPadding = (compact && onShare != null) ? 0.0 : (compact ? 12.0 : 10.0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -70,44 +73,53 @@ class VideoThumbnailCard extends StatelessWidget {
           ),
         ),
         Padding(
-          padding: EdgeInsets.fromLTRB(compact ? 12 : 10, 10, compact ? 12 : 10, compact ? 0 : 8),
-          child: showChannelRow
-              ? Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    CircleAvatar(
-                      radius: 17,
-                      backgroundColor: const Color(0xFF2B2B33),
-                      child: Text(
-                        video.channel.isNotEmpty ? video.channel[0].toUpperCase() : 'Y',
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildTitle(),
-                          const SizedBox(height: 4),
-                          _buildChannelSubtitle(uploadedAgo),
-                        ],
-                      ),
-                    ),
-                  ],
-                )
-              : Column(
+          padding: EdgeInsets.fromLTRB(compact ? 12 : 10, 10, trailingPadding, compact ? 0 : 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (showChannelRow) ...[
+                CircleAvatar(
+                  radius: 17,
+                  backgroundColor: const Color(0xFF2B2B33),
+                  child: Text(
+                    video.channel.isNotEmpty ? video.channel[0].toUpperCase() : 'Y',
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                const SizedBox(width: 12),
+              ],
+              Expanded(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _buildTitle(),
-                    if (uploadedAgo.isNotEmpty) ...[
+                    if (showChannelRow) ...[
+                      const SizedBox(height: 4),
+                      _buildChannelSubtitle(uploadedAgo),
+                    ] else if (uploadedAgo.isNotEmpty) ...[
                       const SizedBox(height: 4),
                       _buildSubtitleText(uploadedAgo),
                     ],
                   ],
                 ),
+              ),
+              if (onShare != null) _buildShareButton(),
+            ],
+          ),
         ),
       ],
+    );
+  }
+
+  Widget _buildShareButton() {
+    return IconButton(
+      key: Key('video_share_button_${video.id}'),
+      tooltip: 'Share video',
+      onPressed: onShare,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      visualDensity: VisualDensity.standard,
+      icon: Icon(Icons.share_outlined, color: Colors.grey[400], size: 20),
     );
   }
 

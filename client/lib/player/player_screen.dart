@@ -11,6 +11,7 @@ import '../services/app_settings_service.dart';
 import '../services/log_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
+import '../services/video_share_service.dart';
 import '../ui/channel_screen.dart';
 import '../ui/diagnostics_screen.dart';
 import '../ui/related_videos_widgets.dart';
@@ -93,6 +94,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   late String _title;
   late String _channel;
   late String _channelId;
+  late bool _isLive;
   String _description = '';
   String _uploadDate = '';
   bool _loading = true;
@@ -105,6 +107,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _showControls = true;
   bool _isPlaying = false;
   bool _isExiting = false;
+  bool _isOpeningShare = false;
   bool _pendingResumePlay = false;
   int _loadGeneration = 0;
   int _autoRetryCount = 0;
@@ -145,6 +148,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _title = widget.video.title;
     _channel = widget.video.channel;
     _channelId = widget.video.channelId;
+    _isLive = widget.video.isLive;
 
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
@@ -546,6 +550,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           _duration = Duration(seconds: resolved.durationSeconds!);
           _watchTracker.updateDuration(_duration);
         }
+        _isLive = resolved.isLive;
         _watchTracker.updateIsLive(resolved.isLive);
         if (resolved.title.isNotEmpty) _title = resolved.title;
         if (resolved.channel.isNotEmpty) _channel = resolved.channel;
@@ -835,6 +840,79 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     await _stopAndCleanupPlayback();
     if (mounted && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _handlePortraitShare() async {
+    if (_isExiting || _isOpeningShare) return;
+    _isOpeningShare = true;
+    try {
+      final currentPos = _position;
+      final canShareTimestamp = !_isLive && currentPos.inSeconds > 0;
+      if (!canShareTimestamp) {
+        await VideoShareService.shareVideoWithFeedback(
+          context,
+          videoId: widget.video.id,
+          title: _title,
+        );
+        return;
+      }
+
+      final plainUrl = VideoShareService.buildYouTubeUrl(widget.video.id);
+      final timestampUrl = VideoShareService.buildYouTubeUrl(
+        widget.video.id,
+        timestamp: currentPos,
+      );
+      final choice = await showModalBottomSheet<Duration>(
+        context: context,
+        backgroundColor: const Color(0xFF18181F),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        ),
+        builder: (sheetContext) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                key: const Key('share_option_plain'),
+                leading: const Icon(Icons.link, color: Colors.white),
+                title: const Text('Share link', style: TextStyle(color: Colors.white)),
+                subtitle: Text(
+                  plainUrl,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop(Duration.zero),
+              ),
+              ListTile(
+                key: const Key('share_option_timestamp'),
+                leading: const Icon(Icons.schedule, color: Colors.white),
+                title: Text(
+                  'Share starting at ${_formatDuration(currentPos)}',
+                  style: const TextStyle(color: Colors.white),
+                ),
+                subtitle: Text(
+                  timestampUrl,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop(currentPos),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (choice == null || !mounted || _isExiting) return;
+      await VideoShareService.shareVideoWithFeedback(
+        context,
+        videoId: widget.video.id,
+        title: _title,
+        timestamp: choice > Duration.zero ? choice : null,
+      );
+    } finally {
+      _isOpeningShare = false;
     }
   }
 
@@ -1131,60 +1209,81 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             ),
           ),
           const SizedBox(height: 14),
-          Material(
-            color: const Color(0xFF18181F),
-            borderRadius: BorderRadius.circular(10),
-            child: InkWell(
-              key: const Key('portrait_channel_button'),
-              borderRadius: BorderRadius.circular(10),
-              onTap: canOpenChannel ? _openAuthorChannel : null,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      radius: 18,
-                      backgroundColor: const Color(0xFFFF0033),
-                      child: Text(
-                        channelInitial,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+          Row(
+            children: [
+              Expanded(
+                child: Material(
+                  color: const Color(0xFF18181F),
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    key: const Key('portrait_channel_button'),
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: canOpenChannel ? _openAuthorChannel : null,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      child: Row(
                         children: [
-                          Text(
-                            _channel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
+                          CircleAvatar(
+                            radius: 18,
+                            backgroundColor: const Color(0xFFFF0033),
+                            child: Text(
+                              channelInitial,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
-                          if (canOpenChannel)
-                            Text(
-                              'View channel videos',
-                              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _channel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                if (canOpenChannel)
+                                  Text(
+                                    'View channel videos',
+                                    style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                                  ),
+                              ],
                             ),
+                          ),
+                          if (canOpenChannel) ...[
+                            const Icon(Icons.video_library_outlined, color: Colors.white70, size: 20),
+                            const SizedBox(width: 4),
+                            const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
+                          ],
                         ],
                       ),
                     ),
-                    if (canOpenChannel) ...[
-                      const Icon(Icons.video_library_outlined, color: Colors.white70, size: 20),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
-                    ],
-                  ],
+                  ),
                 ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Material(
+                color: const Color(0xFF18181F),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: const BorderSide(color: Colors.white12),
+                ),
+                child: IconButton(
+                  key: const Key('portrait_share_button'),
+                  onPressed: _handlePortraitShare,
+                  tooltip: 'Share',
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  icon: const Icon(Icons.share_outlined, color: Colors.white, size: 20),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 14),
           Container(

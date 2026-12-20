@@ -285,6 +285,11 @@ class MainActivity : FlutterActivity() {
                         val maxCount = (call.argument<Number>("maxCount")?.toInt() ?: 5).coerceIn(1, 20)
                         handleHistoricalExitReasons(maxCount, result)
                     }
+                    "shareText" -> handleShareText(
+                        call.argument<String>("text"),
+                        call.argument<String>("subject"),
+                        result
+                    )
                     else -> result.notImplemented()
                 }
             }
@@ -477,6 +482,32 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             Log.e("MainActivity", "Failed to launch package installer: ${e.message}", e)
             result.error("INSTALL_FAILED", e.message, null)
+        }
+    }
+
+    private fun handleShareText(text: String?, subject: String?, result: MethodChannel.Result) {
+        if (text.isNullOrBlank()) {
+            result.error("INVALID_TEXT", "text is required", null)
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            result.error("ACTIVITY_FINISHING", "activity is not active", null)
+            return
+        }
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                if (!subject.isNullOrBlank()) {
+                    putExtra(Intent.EXTRA_SUBJECT, subject)
+                    putExtra(Intent.EXTRA_TITLE, subject)
+                }
+            }
+            startActivity(Intent.createChooser(sendIntent, null))
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to open share sheet: ${e.message}", e)
+            result.error("SHARE_FAILED", e.message, null)
         }
     }
 

@@ -6,6 +6,7 @@ import '../player/player_screen.dart';
 import '../services/app_settings_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
+import '../services/video_share_service.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 
@@ -302,7 +303,16 @@ class _ChannelScreenState extends State<ChannelScreen> {
             onTap: () => _openVideo(video),
             child: Padding(
               padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(video: video, compact: true, showChannelRow: false),
+              child: VideoThumbnailCard(
+                video: video,
+                compact: true,
+                showChannelRow: false,
+                onShare: () => VideoShareService.shareVideoWithFeedback(
+                  context,
+                  videoId: video.id,
+                  title: video.title,
+                ),
+              ),
             ),
           );
         },

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/video_models.dart';
 import '../services/proxy_client.dart';
+import '../services/video_share_service.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 
@@ -265,7 +266,16 @@ class _SearchScreenState extends State<SearchScreen> {
             onTap: () => widget.onSelectVideo(video),
             child: Padding(
               padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(video: video, compact: true, showChannelRow: true),
+              child: VideoThumbnailCard(
+                video: video,
+                compact: true,
+                showChannelRow: true,
+                onShare: () => VideoShareService.shareVideoWithFeedback(
+                  context,
+                  videoId: video.id,
+                  title: video.title,
+                ),
+              ),
             ),
           );
         },
