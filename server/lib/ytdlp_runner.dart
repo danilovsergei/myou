@@ -147,9 +147,16 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
     String? browserForCookies,
   }) {
     final normalized = channelId.trim();
-    final targetUrl = normalized.startsWith('@')
-        ? 'https://www.youtube.com/$normalized/videos'
-        : 'https://www.youtube.com/channel/$normalized/videos';
+    final String targetUrl;
+    if (normalized.startsWith('@')) {
+      targetUrl = 'https://www.youtube.com/$normalized/videos';
+    } else if (normalized.startsWith('c:')) {
+      targetUrl = 'https://www.youtube.com/c/${normalized.substring(2)}/videos';
+    } else if (normalized.startsWith('user:')) {
+      targetUrl = 'https://www.youtube.com/user/${normalized.substring(5)}/videos';
+    } else {
+      targetUrl = 'https://www.youtube.com/channel/$normalized/videos';
+    }
     return [
       if (denoPath != null && denoPath.isNotEmpty) ...['--js-runtimes', 'deno:$denoPath'],
       if (browserForCookies != null && browserForCookies.isNotEmpty) ...[

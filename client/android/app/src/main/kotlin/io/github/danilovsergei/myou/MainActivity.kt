@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.UiModeManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -290,6 +291,7 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("subject"),
                         result
                     )
+                    "openUrl" -> handleOpenUrl(call.argument<String>("url"), result)
                     else -> result.notImplemented()
                 }
             }
@@ -508,6 +510,73 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             Log.e("MainActivity", "Failed to open share sheet: ${e.message}", e)
             result.error("SHARE_FAILED", e.message, null)
+        }
+    }
+
+    private fun handleOpenUrl(url: String?, result: MethodChannel.Result) {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            result.error("INVALID_URL", "url is required", null)
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            result.error("ACTIVITY_FINISHING", "activity is not active", null)
+            return
+        }
+        val uri = try {
+            Uri.parse(trimmed).normalizeScheme()
+        } catch (e: Exception) {
+            result.error("UNSUPPORTED_URL", "Only http/https URLs with a host are supported", null)
+            return
+        }
+        val scheme = uri.scheme
+        val host = uri.host
+        if (scheme !in setOf("http", "https") || host.isNullOrBlank() || host.all { it == '.' }) {
+            result.error("UNSUPPORTED_URL", "Only http/https URLs with a host are supported", null)
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            val resolved = packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            val resolvedPkg = resolved?.activityInfo?.packageName
+            val candidates = if (resolvedPkg == packageName || resolvedPkg == "android") {
+                packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            } else {
+                emptyList()
+            }
+            val myouMatches = candidates.any { it.activityInfo.packageName == packageName }
+            if (resolvedPkg == packageName || (resolvedPkg == "android" && myouMatches)) {
+                val browserProbe = Intent(Intent.ACTION_VIEW, Uri.parse("$scheme://")).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                }
+                val defaultBrowser =
+                    packageManager.resolveActivity(browserProbe, PackageManager.MATCH_DEFAULT_ONLY)
+                val targetActivity = if (defaultBrowser != null &&
+                    defaultBrowser.activityInfo.packageName != packageName &&
+                    defaultBrowser.activityInfo.packageName != "android"
+                ) {
+                    defaultBrowser.activityInfo
+                } else {
+                    candidates
+                        .firstOrNull { it.activityInfo.packageName != packageName }
+                        ?.activityInfo
+                }
+                if (targetActivity == null) {
+                    result.error("NO_BROWSER", "No external browser available", null)
+                    return
+                }
+                intent.setClassName(targetActivity.packageName, targetActivity.name)
+            }
+            startActivity(intent)
+            result.success(true)
+        } catch (e: ActivityNotFoundException) {
+            Log.e("MainActivity", "No external browser available for $trimmed", e)
+            result.error("NO_BROWSER", "No external browser available", null)
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to open URL $trimmed: ${e.message}", e)
+            result.error("OPEN_URL_FAILED", e.message, null)
         }
     }
 

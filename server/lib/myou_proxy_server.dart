@@ -73,7 +73,7 @@ class MyouProxyServer {
   RawDatagramSocket? _udpSocket;
   final HttpClient _httpClient = HttpClient()..idleTimeout = const Duration(seconds: 30);
   static final RegExp _videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{3,32}$');
-  static final RegExp _channelIdRegex = RegExp(r'^@?[A-Za-z0-9._-]{2,64}$');
+  static final RegExp _channelIdRegex = RegExp(r'^(?:@|c:|user:)?(?!\.+$)[A-Za-z0-9._-]{2,64}$');
   static final RegExp _playlistIdRegex = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
 
   int _browseCacheEpoch = 0;

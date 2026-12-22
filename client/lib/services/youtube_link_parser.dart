@@ -23,10 +23,34 @@ class ParsedYouTubeLink {
   }
 }
 
+class ParsedYouTubeChannelLink {
+  final String channelId;
+  final String displayName;
+  final String originalUrl;
+
+  const ParsedYouTubeChannelLink({
+    required this.channelId,
+    required this.displayName,
+    required this.originalUrl,
+  });
+}
+
+class ParsedYouTubePlaylistLink {
+  final String playlistId;
+  final String originalUrl;
+
+  const ParsedYouTubePlaylistLink({
+    required this.playlistId,
+    required this.originalUrl,
+  });
+}
+
 class YouTubeLinkParser {
   static final RegExp _urlCandidatePattern = RegExp(r'https?://[^\s]+', caseSensitive: false);
   static final RegExp _trailingPunctuationPattern = RegExp(r'''[.,;:!?)\]>}"']+$''');
   static final RegExp _videoIdPattern = RegExp(r'^[A-Za-z0-9_-]{11}$');
+  static final RegExp _channelIdSegmentPattern = RegExp(r'^(?!\.+$)[A-Za-z0-9._-]{2,64}$');
+  static final RegExp _playlistIdPattern = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
   static final RegExp _pureDigitsPattern = RegExp(r'^\d+$');
   static final RegExp _digitsSecondsPattern = RegExp(r'^(\d+)s$', caseSensitive: false);
   static final RegExp _hmsPattern = RegExp(
@@ -46,38 +70,115 @@ class YouTubeLinkParser {
     'youtu.be',
   };
 
-  static const Set<String> _pathPrefixes = {'shorts', 'live', 'embed', 'v'};
+  static const Set<String> _pathPrefixes = {'shorts', 'live', 'embed', 'v', 'e'};
 
-  static ParsedYouTubeLink? parse(String rawText) {
+  static const Set<String> _channelTabSegments = {
+    'videos',
+    'featured',
+    'shorts',
+    'streams',
+    'live',
+    'playlists',
+    'community',
+    'posts',
+    'channels',
+    'about',
+    'releases',
+    'podcasts',
+    'store',
+    'courses',
+  };
+
+  static Iterable<({Uri uri, String host, String cleanedUrl})> _iterYouTubeUris(
+    String rawText,
+  ) sync* {
     final trimmed = rawText.trim();
-    if (trimmed.isEmpty) return null;
+    if (trimmed.isEmpty) return;
 
     for (final match in _urlCandidatePattern.allMatches(trimmed)) {
       final cleaned = match.group(0)!.replaceAll(_trailingPunctuationPattern, '');
-      final parsed = _parseUrl(cleaned);
-      if (parsed != null) return parsed;
+      final uri = Uri.tryParse(cleaned);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+        continue;
+      }
+      final host = uri.host.toLowerCase();
+      if (!_allowedHosts.contains(host)) continue;
+      yield (uri: uri, host: host, cleanedUrl: cleaned);
+    }
+  }
+
+  static ParsedYouTubeLink? parse(String rawText) {
+    for (final entry in _iterYouTubeUris(rawText)) {
+      final videoId = _extractVideoId(entry.uri, entry.host);
+      if (videoId == null || !_videoIdPattern.hasMatch(videoId)) continue;
+      return ParsedYouTubeLink(
+        videoId: videoId,
+        originalUrl: entry.cleanedUrl,
+        startAt: _extractStartAt(entry.uri),
+      );
     }
     return null;
   }
 
-  static ParsedYouTubeLink? _parseUrl(String rawUrl) {
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return null;
+  static ParsedYouTubeChannelLink? parseChannel(String rawText) {
+    for (final entry in _iterYouTubeUris(rawText)) {
+      if (entry.host == 'youtu.be') continue;
+      final segments = entry.uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      if (segments.isEmpty) continue;
+
+      final first = segments[0];
+      final firstLower = first.toLowerCase();
+
+      bool hasValidTab(int tabIndex) {
+        if (segments.length == tabIndex) return true;
+        if (segments.length == tabIndex + 1) {
+          return _channelTabSegments.contains(segments[tabIndex].toLowerCase());
+        }
+        return false;
+      }
+
+      if (first.startsWith('@')) {
+        final handle = first.substring(1);
+        if (_channelIdSegmentPattern.hasMatch(handle) && hasValidTab(1)) {
+          return ParsedYouTubeChannelLink(
+            channelId: '@$handle',
+            displayName: '@$handle',
+            originalUrl: entry.cleanedUrl,
+          );
+        }
+        continue;
+      }
+
+      if ((firstLower == 'channel' || firstLower == 'c' || firstLower == 'user') &&
+          segments.length >= 2) {
+        final identifier = segments[1];
+        if (!_channelIdSegmentPattern.hasMatch(identifier) || !hasValidTab(2)) {
+          continue;
+        }
+        final channelId = firstLower == 'channel' ? identifier : '$firstLower:$identifier';
+        final displayName = firstLower == 'channel' ? '' : identifier;
+        return ParsedYouTubeChannelLink(
+          channelId: channelId,
+          displayName: displayName,
+          originalUrl: entry.cleanedUrl,
+        );
+      }
     }
+    return null;
+  }
 
-    final host = uri.host.toLowerCase();
-    if (!_allowedHosts.contains(host)) return null;
-
-    final videoId = _extractVideoId(uri, host);
-    if (videoId == null || !_videoIdPattern.hasMatch(videoId)) return null;
-
-    final startAt = _extractStartAt(uri);
-    return ParsedYouTubeLink(
-      videoId: videoId,
-      originalUrl: rawUrl,
-      startAt: startAt,
-    );
+  static ParsedYouTubePlaylistLink? parsePlaylist(String rawText) {
+    for (final entry in _iterYouTubeUris(rawText)) {
+      if (entry.host == 'youtu.be') continue;
+      if (entry.uri.path != '/playlist' && entry.uri.path != '/playlist/') continue;
+      final listId = entry.uri.queryParameters['list']?.trim() ?? '';
+      if (!_playlistIdPattern.hasMatch(listId)) continue;
+      return ParsedYouTubePlaylistLink(
+        playlistId: listId,
+        originalUrl: entry.cleanedUrl,
+      );
+    }
+    return null;
   }
 
   static String? _extractVideoId(Uri uri, String host) {

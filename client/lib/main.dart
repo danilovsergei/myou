@@ -13,7 +13,9 @@ import 'services/log_service.dart';
 import 'services/media_service_bridge.dart';
 import 'services/proxy_client.dart';
 import 'services/youtube_link_parser.dart';
+import 'ui/channel_screen.dart';
 import 'ui/feed_screen.dart';
+import 'ui/playlist_videos_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -77,7 +79,7 @@ class _MyouAppState extends State<MyouApp> {
   late final bool _ownsIncomingLinkService;
   StreamSubscription<String>? _linkSub;
   bool _handledWarmLink = false;
-  int _playerOpenSeq = 0;
+  int _routeOpenSeq = 0;
 
   @override
   void initState() {
@@ -97,24 +99,84 @@ class _MyouAppState extends State<MyouApp> {
 
   void _handleIncomingLink(String raw) {
     final parsed = YouTubeLinkParser.parse(raw);
-    if (parsed == null) {
-      LogService.instance.log('[APP] Ignored incoming link with no YouTube video ID');
-      final messenger = _scaffoldMessengerKey.currentState;
-      messenger?.clearSnackBars();
-      messenger?.showSnackBar(
-        const SnackBar(content: Text('No YouTube video link found')),
+    if (parsed != null) {
+      LogService.instance.log(
+        '[APP] Opening incoming YouTube video id=${parsed.videoId}'
+        '${parsed.startAt != null ? " start=${parsed.startAt!.inSeconds}s" : ""}',
+      );
+      _openVideo(
+        parsed.toPlaceholderVideo(),
+        initialPosition: parsed.startAt,
+        replaceStack: true,
       );
       return;
     }
-    LogService.instance.log(
-      '[APP] Opening incoming YouTube video id=${parsed.videoId}'
-      '${parsed.startAt != null ? " start=${parsed.startAt!.inSeconds}s" : ""}',
+
+    final parsedChannel = YouTubeLinkParser.parseChannel(raw);
+    if (parsedChannel != null) {
+      LogService.instance.log(
+        '[APP] Opening incoming YouTube channel id=${parsedChannel.channelId}',
+      );
+      _pushRootScreen(
+        (_) => ChannelScreen(
+          key: ValueKey('channel_${parsedChannel.channelId}_${++_routeOpenSeq}'),
+          channelId: parsedChannel.channelId,
+          initialChannelName: parsedChannel.displayName,
+          proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
+          isTv: widget.isTv,
+          playerBackendFactory: widget.playerBackendFactory,
+          mediaServiceBridgeOverride: widget.mediaServiceBridgeOverride,
+        ),
+        replaceStack: true,
+      );
+      return;
+    }
+
+    final parsedPlaylist = YouTubeLinkParser.parsePlaylist(raw);
+    if (parsedPlaylist != null) {
+      LogService.instance.log(
+        '[APP] Opening incoming YouTube playlist id=${parsedPlaylist.playlistId}',
+      );
+      _pushRootScreen(
+        (_) => PlaylistVideosScreen(
+          key: ValueKey('playlist_${parsedPlaylist.playlistId}_${++_routeOpenSeq}'),
+          playlist: PlaylistSummary(id: parsedPlaylist.playlistId, title: 'Playlist'),
+          proxyClient: widget.proxyClient,
+          isTv: widget.isTv,
+          onSelectVideo: (v) => _openVideo(v),
+        ),
+        replaceStack: true,
+      );
+      return;
+    }
+
+    LogService.instance.log('[APP] Ignored incoming link with no YouTube video ID');
+    final messenger = _scaffoldMessengerKey.currentState;
+    messenger?.clearSnackBars();
+    messenger?.showSnackBar(
+      const SnackBar(content: Text('No YouTube video link found')),
     );
-    _openVideo(
-      parsed.toPlaceholderVideo(),
-      initialPosition: parsed.startAt,
-      replaceStack: true,
-    );
+  }
+
+  void _pushRootScreen(
+    Widget Function(BuildContext) builder, {
+    required bool replaceStack,
+  }) {
+    final nav = _navigatorKey.currentState;
+    if (nav == null) return;
+    if (replaceStack) {
+      nav.pushAndRemoveUntil(
+        PageRouteBuilder<void>(
+          pageBuilder: (ctx, _, _) => builder(ctx),
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+        ),
+        (r) => r.isFirst,
+      );
+    } else {
+      nav.push(MaterialPageRoute<void>(builder: builder));
+    }
   }
 
   void _openVideo(
@@ -122,30 +184,19 @@ class _MyouAppState extends State<MyouApp> {
     Duration? initialPosition,
     bool replaceStack = false,
   }) {
-    final nav = _navigatorKey.currentState;
-    if (nav == null) return;
-    Widget buildPlayer(BuildContext _) => PlayerScreen(
-          key: ValueKey('player_${video.id}_${++_playerOpenSeq}'),
-          video: video,
-          proxyClient: widget.proxyClient,
-          settingsService: widget.settingsService,
-          isTv: widget.isTv,
-          initialPosition: initialPosition,
-          playerBackend: widget.playerBackendFactory?.call(),
-          mediaServiceBridge: widget.mediaServiceBridgeOverride,
-        );
-    if (replaceStack) {
-      nav.pushAndRemoveUntil(
-        PageRouteBuilder<void>(
-          pageBuilder: (ctx, _, _) => buildPlayer(ctx),
-          transitionDuration: Duration.zero,
-          reverseTransitionDuration: Duration.zero,
-        ),
-        (r) => r.isFirst,
-      );
-    } else {
-      nav.push(MaterialPageRoute<void>(builder: buildPlayer));
-    }
+    _pushRootScreen(
+      (_) => PlayerScreen(
+        key: ValueKey('player_${video.id}_${++_routeOpenSeq}'),
+        video: video,
+        proxyClient: widget.proxyClient,
+        settingsService: widget.settingsService,
+        isTv: widget.isTv,
+        initialPosition: initialPosition,
+        playerBackend: widget.playerBackendFactory?.call(),
+        mediaServiceBridge: widget.mediaServiceBridgeOverride,
+      ),
+      replaceStack: replaceStack,
+    );
   }
 
   @override

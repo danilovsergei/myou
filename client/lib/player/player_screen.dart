@@ -8,12 +8,16 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/video_models.dart';
 import '../services/app_settings_service.dart';
+import '../services/external_link_service.dart';
 import '../services/log_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
+import '../services/youtube_link_parser.dart';
 import '../ui/channel_screen.dart';
 import '../ui/diagnostics_screen.dart';
+import '../ui/linkified_text.dart';
+import '../ui/playlist_videos_screen.dart';
 import '../ui/related_videos_widgets.dart';
 import '../ui/tv_focusable.dart';
 import '../ui/video_chapters_widgets.dart';
@@ -36,6 +40,8 @@ class PlayerScreen extends StatefulWidget {
   final Duration? initialPosition;
   @visibleForTesting
   final bool? isAndroidOverride;
+  @visibleForTesting
+  static PlayerBackend Function()? debugBackendFactory;
   final Duration backgroundVideoDisableDelay;
   final Duration resumeCoverTimeout;
 
@@ -120,6 +126,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _hasLoadedPlayback = false;
   bool _isExiting = false;
   bool _isOpeningShare = false;
+  bool _isOpeningLink = false;
   bool _pendingResumePlay = false;
   int _loadGeneration = 0;
   int _autoRetryCount = 0;
@@ -162,7 +169,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
 
     _ownsBackend = widget.playerBackend == null;
-    _backend = widget.playerBackend ?? MediaKitPlayerBackend();
+    _backend = widget.playerBackend ??
+        PlayerScreen.debugBackendFactory?.call() ??
+        MediaKitPlayerBackend();
     _tracksFirstFrame = _backend is FirstFrameAwarePlayerBackend;
     _awaitingFirstFrame = _tracksFirstFrame;
     _title = widget.video.title;
@@ -268,16 +277,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _scheduleControlsAutoHide();
   }
 
-  Future<void> _openRelatedVideo(RecommendedVideo next) async {
+  Future<void> _openVideo(RecommendedVideo next, {Duration? initialPosition}) async {
     if (_isExiting) return;
-    LogService.instance.log('[MYOU_PLAYER] Switching to related video ${next.id} (${next.title})');
     await _stopAndCleanupPlayback();
     if (!mounted) return;
-    final callback = widget.onSelectRelatedVideo;
-    if (callback != null) {
-      callback(next);
-      return;
-    }
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
         builder: (_) => PlayerScreen(
@@ -285,9 +288,73 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           proxyClient: widget.proxyClient,
           settingsService: widget.settingsService,
           isTv: widget.isTv,
+          initialPosition: initialPosition,
         ),
       ),
     );
+  }
+
+  Future<void> _openRelatedVideo(RecommendedVideo next) async {
+    if (_isExiting) return;
+    LogService.instance.log('[MYOU_PLAYER] Switching to related video ${next.id} (${next.title})');
+    final callback = widget.onSelectRelatedVideo;
+    if (callback != null) {
+      await _stopAndCleanupPlayback();
+      if (!mounted) return;
+      callback(next);
+      return;
+    }
+    await _openVideo(next);
+  }
+
+  Future<void> _handleDescriptionLinkTap(String url) async {
+    if (_isExiting || _isOpeningLink) return;
+    final parsedYt = YouTubeLinkParser.parse(url);
+    if (parsedYt != null && parsedYt.videoId == widget.video.id) {
+      if (parsedYt.startAt != null) {
+        await _seekToPosition(parsedYt.startAt!);
+      }
+      return;
+    }
+
+    _isOpeningLink = true;
+    try {
+      if (parsedYt != null) {
+        LogService.instance.log(
+          '[MYOU_PLAYER] Opening YouTube link from description: ${parsedYt.videoId}',
+        );
+        await _openVideo(
+          parsedYt.toPlaceholderVideo(),
+          initialPosition: parsedYt.startAt,
+        );
+        return;
+      }
+
+      final parsedChannel = YouTubeLinkParser.parseChannel(url);
+      if (parsedChannel != null) {
+        LogService.instance.log(
+          '[MYOU_PLAYER] Opening YouTube channel from description: ${parsedChannel.channelId}',
+        );
+        await _openChannel(
+          channelId: parsedChannel.channelId,
+          initialChannelName: parsedChannel.displayName,
+        );
+        return;
+      }
+
+      final parsedPlaylist = YouTubeLinkParser.parsePlaylist(url);
+      if (parsedPlaylist != null) {
+        LogService.instance.log(
+          '[MYOU_PLAYER] Opening YouTube playlist from description: ${parsedPlaylist.playlistId}',
+        );
+        await _openPlaylist(parsedPlaylist.playlistId);
+        return;
+      }
+
+      await ExternalLinkService.openUrlWithFeedback(context, url);
+    } finally {
+      _isOpeningLink = false;
+    }
   }
 
   void _clearVideoReenableCover() {
@@ -947,13 +1014,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _seekToChapter(VideoChapter chapter) async {
+  Future<void> _seekToPosition(Duration desired) async {
     if (_loading || _error != null || _isExiting) return;
     _cancelPendingSeek(rebuild: false);
-    final safeStartSec = chapter.startSeconds < 0 ? 0 : chapter.startSeconds;
+    final safeMs = desired.inMilliseconds < 0 ? 0 : desired.inMilliseconds;
     final target = _duration.inMilliseconds > 0
-        ? Duration(milliseconds: (safeStartSec * 1000).clamp(0, _duration.inMilliseconds))
-        : Duration(seconds: safeStartSec);
+        ? Duration(milliseconds: safeMs.clamp(0, _duration.inMilliseconds))
+        : Duration(milliseconds: safeMs);
     final fromPos = _position;
     _watchTracker.onSeekStart();
     setState(() {
@@ -965,6 +1032,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (!mounted || _isExiting) return;
     _watchTracker.onSeekCommit(fromPos, target);
     _scheduleControlsAutoHide();
+  }
+
+  Future<void> _seekToChapter(VideoChapter chapter) async {
+    final safeStartSec = chapter.startSeconds < 0 ? 0 : chapter.startSeconds;
+    await _seekToPosition(Duration(seconds: safeStartSec));
   }
 
   Future<void> _openChaptersSheet() async {
@@ -1201,22 +1273,57 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _openAuthorChannel() async {
-    if (_channelId.isEmpty || _isExiting) return;
-    LogService.instance.log('[MYOU_PLAYER] Opening channel $_channelId ($_channel)');
+  Future<void> _openChannel({
+    required String channelId,
+    String initialChannelName = '',
+  }) async {
+    if (channelId.isEmpty || _isExiting) return;
     await _stopAndCleanupPlayback();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
         builder: (_) => ChannelScreen(
-          channelId: _channelId,
-          initialChannelName: _channel,
+          channelId: channelId,
+          initialChannelName: initialChannelName,
           proxyClient: widget.proxyClient,
           settingsService: widget.settingsService,
           isTv: widget.isTv,
         ),
       ),
     );
+  }
+
+  Future<void> _openPlaylist(String playlistId) async {
+    if (playlistId.isEmpty || _isExiting) return;
+    await _stopAndCleanupPlayback();
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (playlistContext) => PlaylistVideosScreen(
+          playlist: PlaylistSummary(id: playlistId, title: 'Playlist'),
+          proxyClient: widget.proxyClient,
+          isTv: widget.isTv,
+          onSelectVideo: (next) {
+            Navigator.of(playlistContext).push(
+              MaterialPageRoute<void>(
+                builder: (_) => PlayerScreen(
+                  video: next,
+                  proxyClient: widget.proxyClient,
+                  settingsService: widget.settingsService,
+                  isTv: widget.isTv,
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openAuthorChannel() async {
+    if (_channelId.isEmpty || _isExiting) return;
+    LogService.instance.log('[MYOU_PLAYER] Opening channel $_channelId ($_channel)');
+    await _openChannel(channelId: _channelId, initialChannelName: _channel);
   }
 
   @override
@@ -1706,17 +1813,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   ),
                   const SizedBox(height: 8),
                 ],
-                SelectableText(
-                  _description.isNotEmpty
-                      ? _description
-                      : (_loading ? 'Loading description...' : 'No description available.'),
-                  key: const Key('portrait_video_description'),
-                  style: TextStyle(
-                    color: _description.isNotEmpty ? Colors.grey[300] : Colors.grey[500],
-                    fontSize: 13,
-                    height: 1.45,
+                if (_description.isNotEmpty)
+                  LinkifiedSelectableText(
+                    key: const Key('portrait_video_description'),
+                    text: _description,
+                    onTapLink: _handleDescriptionLinkTap,
+                    style: TextStyle(color: Colors.grey[300], fontSize: 13, height: 1.45),
+                  )
+                else
+                  SelectableText(
+                    _loading ? 'Loading description...' : 'No description available.',
+                    key: const Key('portrait_video_description'),
+                    style: TextStyle(color: Colors.grey[500], fontSize: 13, height: 1.45),
                   ),
-                ),
               ],
             ),
           ),
