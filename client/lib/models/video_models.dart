@@ -151,6 +151,43 @@ class AudioTrackOption {
   }
 }
 
+class VideoChapter {
+  final String title;
+  final int startSeconds;
+  final int? endSeconds;
+
+  const VideoChapter({
+    required this.title,
+    required this.startSeconds,
+    this.endSeconds,
+  });
+
+  factory VideoChapter.fromJson(Map<String, dynamic> json) {
+    final rawStart = (json['startSeconds'] as num?)?.toInt() ?? -1;
+    final rawEnd = (json['endSeconds'] as num?)?.toInt();
+    return VideoChapter(
+      title: (json['title'] ?? '').toString().trim(),
+      startSeconds: rawStart,
+      endSeconds: (rawEnd != null && rawEnd > rawStart) ? rawEnd : null,
+    );
+  }
+
+  /// Returns the index of the active chapter at [position], or `-1` if none applies yet.
+  static int activeIndexAt(List<VideoChapter> chapters, Duration position) {
+    if (chapters.isEmpty) return -1;
+    final sec = position.inSeconds;
+    int active = -1;
+    for (int i = 0; i < chapters.length; i++) {
+      if (chapters[i].startSeconds <= sec) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+}
+
 class ResolvedStreamData {
   final String youtubeId;
   final bool isLive;
@@ -163,6 +200,7 @@ class ResolvedStreamData {
   final List<VideoStreamOption> videoStreams;
   final String audioUrl;
   final List<AudioTrackOption> audioTracks;
+  final List<VideoChapter> chapters;
 
   const ResolvedStreamData({
     required this.youtubeId,
@@ -176,11 +214,26 @@ class ResolvedStreamData {
     required this.videoStreams,
     required this.audioUrl,
     this.audioTracks = const [],
+    this.chapters = const [],
   });
 
   factory ResolvedStreamData.fromJson(Map<String, dynamic> json) {
     final rawStreams = (json['videoStreams'] as List<dynamic>?) ?? const [];
     final rawAudioTracks = (json['audioTracks'] as List<dynamic>?) ?? const [];
+    final rawChapters = (json['chapters'] as List<dynamic>?) ?? const [];
+    final parsedChapters = rawChapters
+        .whereType<Map<String, dynamic>>()
+        .map(VideoChapter.fromJson)
+        .where((c) => c.title.isNotEmpty && c.startSeconds >= 0)
+        .toList()
+      ..sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
+    final dedupedChapters = <VideoChapter>[];
+    final seenStarts = <int>{};
+    for (final chapter in parsedChapters) {
+      if (seenStarts.add(chapter.startSeconds)) {
+        dedupedChapters.add(chapter);
+      }
+    }
     return ResolvedStreamData(
       youtubeId: (json['youtubeId'] ?? '').toString(),
       isLive: json['isLive'] == true,
@@ -199,6 +252,7 @@ class ResolvedStreamData {
           .whereType<Map<String, dynamic>>()
           .map(AudioTrackOption.fromJson)
           .toList(),
+      chapters: dedupedChapters,
     );
   }
 }

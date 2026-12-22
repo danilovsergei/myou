@@ -89,6 +89,24 @@ class ProxiedAudioTrack {
       };
 }
 
+class VideoChapter {
+  final String title;
+  final int startSeconds;
+  final int? endSeconds;
+
+  const VideoChapter({
+    required this.title,
+    required this.startSeconds,
+    this.endSeconds,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'startSeconds': startSeconds,
+        'endSeconds': endSeconds,
+      };
+}
+
 class ResolvedManifestStreams {
   final String youtubeId;
   final bool isLive;
@@ -101,6 +119,7 @@ class ResolvedManifestStreams {
   final List<ProxiedVideoStream> videoStreams;
   final String audioUrl;
   final List<ProxiedAudioTrack> audioTracks;
+  final List<VideoChapter> chapters;
 
   const ResolvedManifestStreams({
     required this.youtubeId,
@@ -114,6 +133,7 @@ class ResolvedManifestStreams {
     required this.videoStreams,
     required this.audioUrl,
     this.audioTracks = const [],
+    this.chapters = const [],
   });
 
   Map<String, dynamic> toJson() => {
@@ -128,6 +148,7 @@ class ResolvedManifestStreams {
         'videoStreams': videoStreams.map((s) => s.toJson()).toList(),
         'audioUrl': audioUrl,
         'audioTracks': audioTracks.map((a) => a.toJson()).toList(),
+        'chapters': chapters.map((c) => c.toJson()).toList(),
       };
 }
 

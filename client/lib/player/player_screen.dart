@@ -16,6 +16,7 @@ import '../ui/channel_screen.dart';
 import '../ui/diagnostics_screen.dart';
 import '../ui/related_videos_widgets.dart';
 import '../ui/tv_focusable.dart';
+import '../ui/video_chapters_widgets.dart';
 import 'android_playback_pipeline.dart';
 import 'player_backend.dart';
 import 'player_lifecycle_coordinator.dart';
@@ -94,6 +95,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   List<VideoStreamOption> _streams = const [];
   List<AudioTrackOption> _audioTracks = const [];
   AudioTrackOption? _selectedAudioTrack;
+  List<VideoChapter> _chapters = const [];
   List<RecommendedVideo> _relatedVideos = const [];
   bool _relatedLoading = false;
   String? _relatedError;
@@ -133,6 +135,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final FocusNode _rootFocusNode = FocusNode(debugLabel: 'player_root');
   final FocusNode _backButtonFocusNode = FocusNode(debugLabel: 'player_back_button');
   final FocusNode _logsButtonFocusNode = FocusNode(debugLabel: 'player_logs_button');
+  final FocusNode _chaptersButtonFocusNode = FocusNode(debugLabel: 'player_chapters_button');
   final FocusNode _audioTrackButtonFocusNode = FocusNode(debugLabel: 'player_audio_track_button');
   final FocusNode _playButtonFocusNode = FocusNode(debugLabel: 'player_play_pause');
   final FocusNode _progressFocusNode = FocusNode(debugLabel: 'player_progress_bar');
@@ -692,8 +695,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (resolved.channelId.isNotEmpty) _channelId = resolved.channelId;
         _description = resolved.description;
         _uploadDate = resolved.uploadDate;
+        _chapters = resolved.isLive ? const [] : resolved.chapters;
         LogService.instance.log(
-          '[MYOU_PLAYER] resolved ${resolved.videoStreams.length} streams, audioUrl=${_audioUrl.isNotEmpty ? _audioUrl : "none"}, isLive=${resolved.isLive}',
+          '[MYOU_PLAYER] resolved ${resolved.videoStreams.length} streams, audioUrl=${_audioUrl.isNotEmpty ? _audioUrl : "none"}, isLive=${resolved.isLive}, chapters=${_chapters.length}',
         );
       }
 
@@ -943,6 +947,132 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  Future<void> _seekToChapter(VideoChapter chapter) async {
+    if (_loading || _error != null || _isExiting) return;
+    _cancelPendingSeek(rebuild: false);
+    final safeStartSec = chapter.startSeconds < 0 ? 0 : chapter.startSeconds;
+    final target = _duration.inMilliseconds > 0
+        ? Duration(milliseconds: (safeStartSec * 1000).clamp(0, _duration.inMilliseconds))
+        : Duration(seconds: safeStartSec);
+    final fromPos = _position;
+    _watchTracker.onSeekStart();
+    setState(() {
+      _position = target;
+      _dragSeekPosition = null;
+      _tvPendingSeek = null;
+    });
+    await _backend.seek(target);
+    if (!mounted || _isExiting) return;
+    _watchTracker.onSeekCommit(fromPos, target);
+    _scheduleControlsAutoHide();
+  }
+
+  Future<void> _openChaptersSheet() async {
+    if (_chapters.isEmpty || _loading || _error != null || _isExiting) return;
+    _controlsHideTimer?.cancel();
+    final activeIndex = VideoChapter.activeIndexAt(_chapters, _position);
+    final selected = await showModalBottomSheet<VideoChapter>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF18181F),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => ChaptersBottomSheet(
+        chapters: _chapters,
+        activeIndex: activeIndex,
+        onSelectChapter: (chapter) => Navigator.of(sheetContext).pop(chapter),
+      ),
+    );
+    if (selected != null && mounted && !_isExiting) {
+      await _seekToChapter(selected);
+    } else if (mounted && !_isExiting) {
+      _scheduleControlsAutoHide();
+    }
+  }
+
+  Future<void> _openTvChaptersDialog() async {
+    if (_chapters.isEmpty || _loading || _error != null || _isExiting) return;
+    _controlsHideTimer?.cancel();
+    final activeIndex = VideoChapter.activeIndexAt(_chapters, _position);
+    final selected = await showDialog<VideoChapter>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('tv_chapters_dialog'),
+        backgroundColor: const Color(0xFF1E1E24),
+        title: Text(
+          'Chapters (${_chapters.length})',
+          style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
+        ),
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: 320,
+            maxWidth: 520,
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (int i = 0; i < _chapters.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: TvFocusable(
+                      key: Key('tv_chapter_item_$i'),
+                      autoFocus: i == activeIndex || (activeIndex == -1 && i == 0),
+                      borderRadius: BorderRadius.circular(8),
+                      normalBackgroundColor:
+                          i == activeIndex ? const Color(0x33FF0033) : const Color(0xFF2A2A32),
+                      focusedBackgroundColor: const Color(0xFF0D7FF2),
+                      focusedBorderColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                      onTap: () => Navigator.of(dialogContext).pop(_chapters[i]),
+                      child: Row(
+                        children: [
+                          Text(
+                            formatChapterTimestamp(_chapters[i].startSeconds),
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              _chapters[i].title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 15,
+                              ),
+                            ),
+                          ),
+                          if (i == activeIndex)
+                            const Icon(Icons.check, color: Colors.white, size: 18),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (selected != null && mounted && !_isExiting) {
+      await _seekToChapter(selected);
+    }
+    if (mounted && !_isExiting) {
+      _chaptersButtonFocusNode.requestFocus();
+      _scheduleControlsAutoHide();
+    }
+  }
+
   void _openDiagnostics() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -1125,6 +1255,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _rootFocusNode.dispose();
     _backButtonFocusNode.dispose();
     _logsButtonFocusNode.dispose();
+    _chaptersButtonFocusNode.dispose();
     _audioTrackButtonFocusNode.dispose();
     _playButtonFocusNode.dispose();
     _progressFocusNode.dispose();
@@ -1146,16 +1277,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     super.dispose();
   }
 
-  static String _formatDuration(Duration d) {
-    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
-    final hours = total ~/ 3600;
-    final minutes = (total % 3600) ~/ 60;
-    final seconds = total % 60;
-    if (hours > 0) {
-      return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-    }
-    return '$minutes:${seconds.toString().padLeft(2, '0')}';
-  }
+  static String _formatDuration(Duration d) => formatChapterTimestamp(d.inSeconds);
 
   KeyEventResult _handleRootKeyEvent(FocusNode _, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -1453,6 +1575,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final formattedDate = formatUploadDate(_uploadDate);
     final channelInitial = _channel.isNotEmpty ? _channel[0].toUpperCase() : 'C';
     final canOpenChannel = _channelId.isNotEmpty;
+    final activeChapterIndex = VideoChapter.activeIndexAt(
+      _chapters,
+      _dragSeekPosition ?? _tvPendingSeek ?? _position,
+    );
 
     return SingleChildScrollView(
       key: const Key('portrait_video_details'),
@@ -1548,6 +1674,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             ],
           ),
           const SizedBox(height: 14),
+          if (_chapters.isNotEmpty) ...[
+            PortraitChaptersSection(
+              chapters: _chapters,
+              activeIndex: activeChapterIndex,
+              onSelectChapter: _seekToChapter,
+            ),
+            const SizedBox(height: 14),
+          ],
           Container(
             key: const Key('portrait_description_card'),
             width: double.infinity,
@@ -1644,6 +1778,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Widget _buildTopBar({required bool showLoadingCover, required bool compact}) {
+    final showChaptersButton = widget.isTv && _chapters.isNotEmpty;
     final showAudioTrackPicker = _audioTracks.length > 1 &&
         _selectedAudioTrack != null &&
         (_selectedStream == null || !_selectedStream!.hasAudio);
@@ -1726,9 +1861,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 key: const Key('player_logs_button'),
                 focusNode: _logsButtonFocusNode,
                 onLeft: () => _backButtonFocusNode.requestFocus(),
-                onRight: showAudioTrackPicker
-                    ? () => _audioTrackButtonFocusNode.requestFocus()
-                    : null,
+                onRight: showChaptersButton
+                    ? () => _chaptersButtonFocusNode.requestFocus()
+                    : (showAudioTrackPicker ? () => _audioTrackButtonFocusNode.requestFocus() : null),
                 onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
                 borderRadius: BorderRadius.circular(24),
                 focusedBorderColor: Colors.white,
@@ -1746,13 +1881,48 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 icon: const Icon(Icons.bug_report_outlined, color: Colors.white),
                 tooltip: 'Diagnostics & Logs',
               ),
+            if (showChaptersButton) ...[
+              SizedBox(width: compact ? 4 : 6),
+              TvFocusable(
+                key: const Key('player_chapters_button'),
+                focusNode: _chaptersButtonFocusNode,
+                onLeft: () => _logsButtonFocusNode.requestFocus(),
+                onRight: showAudioTrackPicker
+                    ? () => _audioTrackButtonFocusNode.requestFocus()
+                    : null,
+                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                borderRadius: BorderRadius.circular(16),
+                normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
+                normalBorderColor: Colors.white24,
+                focusedBorderColor: Colors.white,
+                padding: pillPadding,
+                onTap: _openTvChaptersDialog,
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.list_rounded, color: Colors.white, size: 15),
+                    SizedBox(width: 4),
+                    Text(
+                      'Chapters',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (showAudioTrackPicker) ...[
               SizedBox(width: compact ? 4 : 6),
               if (widget.isTv)
                 TvFocusable(
                   key: const Key('player_audio_track_button'),
                   focusNode: _audioTrackButtonFocusNode,
-                  onLeft: () => _logsButtonFocusNode.requestFocus(),
+                  onLeft: showChaptersButton
+                      ? () => _chaptersButtonFocusNode.requestFocus()
+                      : () => _logsButtonFocusNode.requestFocus(),
                   onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
                   borderRadius: BorderRadius.circular(16),
                   normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
@@ -1892,6 +2062,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }) {
     final progress = (effectivePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
     final canSeek = !_loading && _error == null;
+    final activeChapterIndex = VideoChapter.activeIndexAt(_chapters, effectivePos);
+    final activeChapter = activeChapterIndex >= 0 ? _chapters[activeChapterIndex] : null;
+    final chapterMarkerFractions = computeChapterMarkerFractions(
+      _chapters,
+      Duration(milliseconds: totalMs),
+    );
+    final showUpNextButton = !compact && _relatedVideos.isNotEmpty && !_showRelatedCarousel;
 
     return Positioned(
       left: 0,
@@ -1930,12 +2107,25 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 focusedBorderColor: const Color(0xFF0D7FF2),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    LinearProgressIndicator(
-                      value: progress,
-                      minHeight: 6,
-                      backgroundColor: Colors.white24,
-                      color: const Color(0xFFFF0033),
+                    if (activeChapter != null) ...[
+                      Text(
+                        '${formatChapterTimestamp(activeChapter.startSeconds)} • ${activeChapter.title}',
+                        key: const Key('tv_active_chapter_label'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                    ],
+                    ChapterProgressBar(
+                      progress: progress,
+                      markerFractions: chapterMarkerFractions,
                     ),
                     const SizedBox(height: 8),
                     Row(
@@ -1957,24 +2147,80 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             : Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!compact && _relatedVideos.isNotEmpty && !_showRelatedCarousel)
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: TextButton.icon(
-                          key: const Key('fullscreen_up_next_button'),
-                          onPressed: _openRelatedCarousel,
-                          style: TextButton.styleFrom(
-                            backgroundColor: Colors.black.withValues(alpha: 0.65),
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
-                          label: const Text('Up next', style: TextStyle(fontSize: 12)),
-                        ),
+                  if (_chapters.isNotEmpty || showUpNextButton)
+                    Padding(
+                      padding: EdgeInsets.only(bottom: compact ? 2 : 4),
+                      child: Row(
+                        children: [
+                          if (_chapters.isNotEmpty)
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Material(
+                                  color: Colors.black.withValues(alpha: 0.65),
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: InkWell(
+                                    key: const Key('player_chapter_chip'),
+                                    borderRadius: BorderRadius.circular(14),
+                                    onTap: canSeek ? _openChaptersSheet : null,
+                                    child: Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: compact ? 8 : 10,
+                                        vertical: compact ? 3 : 4,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(
+                                            Icons.list_rounded,
+                                            color: Colors.white70,
+                                            size: 14,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              activeChapter?.title ?? 'Chapters (${_chapters.length})',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: compact ? 11 : 12,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          const Icon(
+                                            Icons.chevron_right_rounded,
+                                            color: Colors.white70,
+                                            size: 15,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            const Spacer(),
+                          if (_chapters.isNotEmpty && showUpNextButton)
+                            const SizedBox(width: 8),
+                          if (showUpNextButton)
+                            TextButton.icon(
+                              key: const Key('fullscreen_up_next_button'),
+                              onPressed: _openRelatedCarousel,
+                              style: TextButton.styleFrom(
+                                backgroundColor: Colors.black.withValues(alpha: 0.65),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
+                              label: const Text('Up next', style: TextStyle(fontSize: 12)),
+                            ),
+                        ],
                       ),
                     ),
                   Row(
@@ -1990,6 +2236,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                             inactiveTrackColor: Colors.white24,
                             thumbColor: const Color(0xFFFF0033),
                             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                            trackShape: ChapterSliderTrackShape(
+                              markerFractions: chapterMarkerFractions,
+                            ),
                             trackHeight: 3,
                           ),
                           child: Slider(

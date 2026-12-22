@@ -118,6 +118,13 @@ class FormatSelector {
       }
     }
 
+    final chapters = extractChapters(
+      manifest: manifest,
+      description: description,
+      durationSeconds: durationSeconds,
+      isLive: isLive,
+    );
+
     return ResolvedManifestStreams(
       youtubeId: videoId,
       isLive: isLive,
@@ -130,7 +137,147 @@ class FormatSelector {
       videoStreams: videoStreams,
       audioUrl: audioUrl,
       audioTracks: audioTracks,
+      chapters: chapters,
     );
+  }
+
+  static final RegExp _leadingChapterRe = RegExp(
+    r'^(?:[-*•]\s*)?(?:(?:\[\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*\]|\(\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*\))\s*(?:[-–—:|]\s*)?|(\d{1,2}:\d{2}(?::\d{2})?)(?:\s*[-–—:|]\s*|\s+))(.+)$',
+  );
+  static final RegExp _trailingChapterRe = RegExp(
+    r'^(.+?)\s+(?:[-–—:|]\s*)?(?:\[\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*\]|\(\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*\)|(\d{1,2}:\d{2}(?::\d{2})?))$',
+  );
+  static final RegExp _trailingSeparatorRe = RegExp(r'\s*[-–—:|]\s*$');
+
+  static int? _parseTimestampSeconds(String raw) {
+    final parts = raw.split(':');
+    if (parts.length != 2 && parts.length != 3) return null;
+    final nums = parts.map(int.tryParse).toList();
+    if (nums.any((n) => n == null || n < 0)) return null;
+    if (parts.length == 2) {
+      final minutes = nums[0]!;
+      final seconds = nums[1]!;
+      if (minutes >= 60 || seconds >= 60) return null;
+      return minutes * 60 + seconds;
+    }
+    final hours = nums[0]!;
+    final minutes = nums[1]!;
+    final seconds = nums[2]!;
+    if (minutes >= 60 || seconds >= 60) return null;
+    return hours * 3600 + minutes * 60 + seconds;
+  }
+
+  static List<VideoChapter> _normalizeChapters(
+    List<({int startSeconds, int? endSeconds, String title})> raw, {
+    int? durationSeconds,
+  }) {
+    final hasDuration = durationSeconds != null && durationSeconds > 0;
+    final filtered = raw.where((c) {
+      if (c.title.isEmpty || c.startSeconds < 0) return false;
+      if (hasDuration && c.startSeconds >= durationSeconds) return false;
+      return true;
+    }).toList()
+      ..sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
+
+    final deduped = <({int startSeconds, int? endSeconds, String title})>[];
+    final seenStarts = <int>{};
+    for (final item in filtered) {
+      if (seenStarts.add(item.startSeconds)) {
+        deduped.add(item);
+      }
+    }
+
+    final result = <VideoChapter>[];
+    for (int i = 0; i < deduped.length; i++) {
+      final item = deduped[i];
+      final nextStart = i + 1 < deduped.length ? deduped[i + 1].startSeconds : null;
+      int? upperBound = nextStart;
+      if (hasDuration && (upperBound == null || durationSeconds < upperBound)) {
+        upperBound = durationSeconds;
+      }
+
+      int? endSec = item.endSeconds;
+      if (endSec == null || endSec <= item.startSeconds) {
+        endSec = upperBound;
+      } else if (upperBound != null && endSec > upperBound) {
+        endSec = upperBound;
+      }
+      if (endSec != null && endSec <= item.startSeconds) {
+        endSec = null;
+      }
+
+      result.add(
+        VideoChapter(
+          title: item.title,
+          startSeconds: item.startSeconds,
+          endSeconds: endSec,
+        ),
+      );
+    }
+    return result;
+  }
+
+  static List<VideoChapter> extractChapters({
+    required Map<String, dynamic> manifest,
+    required String description,
+    int? durationSeconds,
+    required bool isLive,
+  }) {
+    if (isLive) return const [];
+
+    final rawChapters = manifest['chapters'];
+    if (rawChapters is List && rawChapters.isNotEmpty) {
+      final parsed = <({int startSeconds, int? endSeconds, String title})>[];
+      for (final entry in rawChapters) {
+        if (entry is! Map) continue;
+        final rawStart = entry['start_time'];
+        if (rawStart is! num || rawStart.isNaN || rawStart.isInfinite) continue;
+        final startSeconds = rawStart.toInt();
+        final rawEnd = entry['end_time'];
+        final endSeconds = (rawEnd is num && !rawEnd.isNaN && !rawEnd.isInfinite)
+            ? rawEnd.toInt()
+            : null;
+        final title = (entry['title'] ?? '').toString().trim();
+        parsed.add((startSeconds: startSeconds, endSeconds: endSeconds, title: title));
+      }
+      final normalized = _normalizeChapters(parsed, durationSeconds: durationSeconds);
+      if (normalized.isNotEmpty) return normalized;
+    }
+
+    return parseChaptersFromDescription(description, durationSeconds: durationSeconds);
+  }
+
+  static List<VideoChapter> parseChaptersFromDescription(
+    String description, {
+    int? durationSeconds,
+  }) {
+    if (description.trim().isEmpty) return const [];
+    final parsed = <({int startSeconds, int? endSeconds, String title})>[];
+    for (final rawLine in const LineSplitter().convert(description)) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+
+      String? timestamp;
+      String? title;
+      final leading = _leadingChapterRe.firstMatch(line);
+      if (leading != null) {
+        timestamp = leading.group(1) ?? leading.group(2) ?? leading.group(3);
+        title = leading.group(4)?.trim();
+      } else {
+        final trailing = _trailingChapterRe.firstMatch(line);
+        if (trailing != null) {
+          timestamp = trailing.group(2) ?? trailing.group(3) ?? trailing.group(4);
+          title = trailing.group(1)?.replaceAll(_trailingSeparatorRe, '').trim();
+        }
+      }
+      if (timestamp == null || title == null || title.isEmpty) continue;
+      final startSeconds = _parseTimestampSeconds(timestamp);
+      if (startSeconds == null) continue;
+      parsed.add((startSeconds: startSeconds, endSeconds: null, title: title));
+    }
+
+    final normalized = _normalizeChapters(parsed, durationSeconds: durationSeconds);
+    return normalized.length >= 2 ? normalized : const [];
   }
 
   static const Set<String> _nonLanguageNoteTokens = {
