@@ -466,6 +466,47 @@ class LogService extends ChangeNotifier {
     return buffer.toString();
   }
 
+  /// Formats an HTTP error response concisely, extracting `<title>` from HTML WAF/error
+  /// pages instead of dumping raw markup or embedded base64 assets into UI SnackBars.
+  @visibleForTesting
+  static String formatHttpError(int statusCode, String body) {
+    final trimmed = body.trim();
+    if (trimmed.isEmpty) return 'HTTP $statusCode';
+
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('<!doctype') ||
+        lower.startsWith('<html') ||
+        lower.contains('<head') ||
+        lower.contains('<body')) {
+      final match = RegExp(
+        r'<title[^>]*>(.*?)</title>',
+        caseSensitive: false,
+        dotAll: true,
+      ).firstMatch(trimmed);
+      final title = (match?.group(1) ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (title.isNotEmpty) {
+        final capped = title.length > 80 ? '${title.substring(0, 77)}...' : title;
+        return 'HTTP $statusCode ($capped)';
+      }
+      return 'HTTP $statusCode (HTML error response)';
+    }
+
+    final collapsed = trimmed.replaceAll(RegExp(r'\s+'), ' ');
+    final capped = collapsed.length > 160 ? '${collapsed.substring(0, 157)}...' : collapsed;
+    return 'HTTP $statusCode: $capped';
+  }
+
+  static String? _parseValidHttpUrl(String raw) {
+    final cleaned = raw.trim().replaceAll(RegExp(r'''^["']+|["']+$'''), '').trim();
+    if (cleaned.isEmpty || RegExp(r'\s').hasMatch(cleaned)) return null;
+    final parsed = Uri.tryParse(cleaned);
+    if (parsed == null) return null;
+    if ((parsed.scheme != 'http' && parsed.scheme != 'https') || parsed.host.isEmpty) {
+      return null;
+    }
+    return cleaned;
+  }
+
   Future<String> uploadLogs({
     String? proxyBaseUrl,
     http.Client? httpClient,
@@ -476,22 +517,59 @@ class LogService extends ChangeNotifier {
         proxyBaseUrl: proxyBaseUrl,
         httpClient: client,
       );
-      final response = await client
-          .post(
-            Uri.parse('https://dpaste.org/api/'),
-            body: {
-              'content': content,
-              'format': 'url',
-              'expires': '604800',
-              'lexer': '_text',
-            },
-          )
-          .timeout(const Duration(seconds: 12));
 
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        return response.body.trim().replaceAll(RegExp(r'^"+|"+$'), '');
+      String directError;
+      try {
+        final response = await client
+            .post(
+              Uri.parse('https://dpaste.org/api/'),
+              body: {
+                'content': content,
+                'format': 'url',
+                'expires': '604800',
+                'lexer': '_text',
+              },
+            )
+            .timeout(const Duration(seconds: 12));
+
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          final url = _parseValidHttpUrl(response.body);
+          if (url != null) return url;
+          directError = 'Invalid response from dpaste.org';
+        } else {
+          directError = formatHttpError(response.statusCode, response.body);
+        }
+      } catch (e) {
+        directError = e.toString();
       }
-      throw Exception('HTTP ${response.statusCode}: ${response.body.trim()}');
+
+      // Direct upload can fail on VPN exit IPs (e.g., dpaste.org HTTP 403 Security Check).
+      // Relay through the home proxy server so it uploads from the residential IP.
+      final normalizedBase = ProxyClient.normalizeBaseUrl(proxyBaseUrl ?? ProxyClient.defaultBaseUrl);
+      try {
+        final relayResp = await client
+            .post(
+              Uri.parse('$normalizedBase/api/logs/upload'),
+              headers: const {'Content-Type': 'text/plain; charset=utf-8'},
+              body: content,
+            )
+            // Comfortably above the server's sequential dpaste.org (12s) + paste.rs (12s) deadlines.
+            .timeout(const Duration(seconds: 28));
+
+        if (relayResp.statusCode >= 200 && relayResp.statusCode < 300) {
+          final decoded = jsonDecode(relayResp.body);
+          if (decoded is Map && decoded['url'] is String) {
+            final url = _parseValidHttpUrl(decoded['url'] as String);
+            if (url != null) return url;
+          }
+        } else {
+          log('[LOGS] Proxy upload relay HTTP ${relayResp.statusCode}: ${formatHttpError(relayResp.statusCode, relayResp.body)}');
+        }
+      } catch (e) {
+        log('[LOGS] Proxy upload relay failed: $e');
+      }
+
+      throw Exception(directError);
     } finally {
       if (httpClient == null) client.close();
     }

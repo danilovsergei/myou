@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'format_selector.dart';
+import 'log_uploader.dart';
 import 'models.dart';
 import 'related_videos_fetcher.dart';
 import 'update_catalog.dart';
@@ -35,6 +37,7 @@ class MyouProxyServer {
   static const Duration _relatedTtl = Duration(minutes: 5);
   static const int _maxRelatedCacheEntries = 64;
   static const int _maxWatchProgressBodyBytes = 8192;
+  static const int _maxLogUploadBodyBytes = 1024 * 1024;
   static const Duration _manifestTtl = Duration(hours: 5);
   static const Duration _liveManifestTtl = Duration(minutes: 15);
   static const Duration _freshStreamWindow = Duration(seconds: 15);
@@ -55,6 +58,8 @@ class MyouProxyServer {
   PlaylistVideosFetcher? _playlistVideosFetcher;
   WatchProgressReporter? _watchProgressReporter;
   final bool _ownsWatchProgressReporter;
+  final LogUploader _logUploader;
+  final bool _ownsLogUploader;
   final Duration transientRetryDelay;
   final Set<String> extraAllowedUpstreamHosts;
   final UpdateCatalog _updateCatalog;
@@ -119,6 +124,7 @@ class MyouProxyServer {
     WatchProgressReporter? watchProgressReporter,
     WatchSessionExtractor? watchSessionExtractorOverride,
     WatchPingTransport? watchPingTransportOverride,
+    LogUploader? logUploader,
     Duration transientRetryDelay = const Duration(milliseconds: 1750),
     Set<String> extraAllowedUpstreamHosts = const {},
     List<String>? binDirsOverride,
@@ -145,6 +151,8 @@ class MyouProxyServer {
       playlistVideosFetcher: playlistVideosFetcher,
       watchProgressReporter: watchProgressReporter,
       ownsWatchProgressReporter: ownsReporter,
+      logUploader: logUploader ?? DpasteLogUploader(),
+      ownsLogUploader: logUploader == null,
       transientRetryDelay: transientRetryDelay,
       extraAllowedUpstreamHosts: extraAllowedUpstreamHosts,
       updateCatalog: UpdateCatalog(
@@ -205,6 +213,8 @@ class MyouProxyServer {
     required PlaylistVideosFetcher? playlistVideosFetcher,
     required WatchProgressReporter? watchProgressReporter,
     required bool ownsWatchProgressReporter,
+    required LogUploader logUploader,
+    required bool ownsLogUploader,
     required this.transientRetryDelay,
     required this.extraAllowedUpstreamHosts,
     required UpdateCatalog updateCatalog,
@@ -219,6 +229,8 @@ class MyouProxyServer {
         _playlistVideosFetcher = playlistVideosFetcher,
         _watchProgressReporter = watchProgressReporter,
         _ownsWatchProgressReporter = ownsWatchProgressReporter,
+        _logUploader = logUploader,
+        _ownsLogUploader = ownsLogUploader,
         _updateCatalog = updateCatalog;
 
   int get boundHttpPort => _httpServer?.port ?? httpPort;
@@ -243,6 +255,9 @@ class MyouProxyServer {
     _udpSocket?.close();
     if (_ownsWatchProgressReporter) {
       _watchProgressReporter?.close();
+    }
+    if (_ownsLogUploader) {
+      _logUploader.close();
     }
     if (_ownsRelatedRunner && _relatedRunner is InnertubeRelatedVideosFetcher) {
       (_relatedRunner as InnertubeRelatedVideosFetcher).close();
@@ -305,6 +320,8 @@ class MyouProxyServer {
         });
       } else if (path == '/api/logs') {
         await _sendJson(req, HttpStatus.ok, {'logs': List<String>.from(_logs)});
+      } else if (path == '/api/logs/upload') {
+        await _handleLogUpload(req);
       } else if (path == '/api/recommendations') {
         await _handleRecommendations(req);
       } else if (path == '/api/subscriptions') {
@@ -1247,6 +1264,82 @@ class MyouProxyServer {
     }
 
     await _pipeUpstreamResponse(req, upstreamResp);
+  }
+
+  Future<void> _handleLogUpload(HttpRequest req) async {
+    if (req.method != 'POST') {
+      req.response.headers.set('Allow', 'POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'POST required'});
+      return;
+    }
+
+    if (req.contentLength > _maxLogUploadBodyBytes) {
+      await _sendJson(
+        req,
+        HttpStatus.requestEntityTooLarge,
+        {'error': 'Log payload too large (max 1 MB)'},
+      );
+      return;
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in req) {
+      builder.add(chunk);
+      if (builder.length > _maxLogUploadBodyBytes) {
+        await _sendJson(
+          req,
+          HttpStatus.requestEntityTooLarge,
+          {'error': 'Log payload too large (max 1 MB)'},
+        );
+        return;
+      }
+    }
+
+    final bytes = builder.takeBytes();
+    final String rawBody;
+    try {
+      rawBody = utf8.decode(bytes);
+    } on FormatException {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'Invalid UTF-8 log payload'});
+      return;
+    }
+
+    final mime = req.headers.contentType?.mimeType.trim().toLowerCase() ?? '';
+    final String content;
+    if (mime == 'application/json') {
+      try {
+        final decoded = jsonDecode(rawBody);
+        if (decoded is! Map || decoded['content'] is! String) {
+          await _sendJson(
+            req,
+            HttpStatus.badRequest,
+            {'error': 'JSON body must include string field "content"'},
+          );
+          return;
+        }
+        content = decoded['content'] as String;
+      } on FormatException {
+        await _sendJson(req, HttpStatus.badRequest, {'error': 'Malformed JSON body'});
+        return;
+      }
+    } else {
+      content = rawBody;
+    }
+
+    if (content.trim().isEmpty) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'Log content is empty'});
+      return;
+    }
+
+    final sw = Stopwatch()..start();
+    try {
+      final url = await _logUploader.upload(content);
+      _log('[LOGS_UPLOAD] Uploaded ${bytes.length} bytes -> $url in ${sw.elapsedMilliseconds}ms');
+      await _sendJson(req, HttpStatus.ok, {'url': url});
+    } on LogUploadException catch (e) {
+      _log('[LOGS_UPLOAD] Upload failed HTTP ${e.statusCode}: ${e.message}');
+      await _sendJson(req, e.statusCode, {'error': e.message});
+    }
   }
 
   Future<void> _handleUpdatesLatest(HttpRequest req) async {
