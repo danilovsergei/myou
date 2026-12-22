@@ -61,6 +61,9 @@ class _ChannelScreenState extends State<ChannelScreen> {
         refresh: refresh,
       );
       if (!mounted) return;
+      if (refresh) {
+        widget.proxyClient.watchProgress.reconcileWithServer(fetched.videos);
+      }
       setState(() {
         _data = fetched;
         _loading = false;
@@ -264,59 +267,64 @@ class _ChannelScreenState extends State<ChannelScreen> {
       );
     }
 
-    if (widget.isTv) {
-      return GridView.builder(
-        key: const Key('channel_tv_grid'),
-        padding: const EdgeInsets.all(24),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
-          mainAxisSpacing: 20,
-          crossAxisSpacing: 20,
-          childAspectRatio: 16 / 14,
-        ),
-        itemCount: videos.length,
-        itemBuilder: (context, index) {
-          final video = videos[index];
-          return TvFocusable(
-            autoFocus: index == 0,
-            scaleFactor: 1.03,
-            normalBackgroundColor: const Color(0xFF181818),
-            focusedBackgroundColor: const Color(0xFF22222A),
-            focusedBorderColor: Colors.white,
-            onTap: () => _openVideo(video),
-            child: VideoThumbnailCard(video: video, compact: false, showChannelRow: false),
-          );
-        },
-      );
-    }
-
-    return RefreshIndicator(
-      color: const Color(0xFFFF0033),
-      onRefresh: () => _loadVideos(refresh: true),
-      child: ListView.builder(
-        key: const Key('channel_video_list'),
-        padding: const EdgeInsets.only(bottom: 24),
-        itemCount: videos.length,
-        itemBuilder: (context, index) {
-          final video = videos[index];
-          return InkWell(
-            onTap: () => _openVideo(video),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(
-                video: video,
-                compact: true,
-                showChannelRow: false,
-                onShare: () => VideoShareService.shareVideoWithFeedback(
-                  context,
-                  videoId: video.id,
-                  title: video.title,
-                ),
-              ),
+    return ListenableBuilder(
+      listenable: widget.proxyClient.watchProgress,
+      builder: (context, _) {
+        if (widget.isTv) {
+          return GridView.builder(
+            key: const Key('channel_tv_grid'),
+            padding: const EdgeInsets.all(24),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              mainAxisSpacing: 20,
+              crossAxisSpacing: 20,
+              childAspectRatio: 16 / 14,
             ),
+            itemCount: videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+              return TvFocusable(
+                autoFocus: index == 0,
+                scaleFactor: 1.03,
+                normalBackgroundColor: const Color(0xFF181818),
+                focusedBackgroundColor: const Color(0xFF22222A),
+                focusedBorderColor: Colors.white,
+                onTap: () => _openVideo(video),
+                child: VideoThumbnailCard(video: video, compact: false, showChannelRow: false),
+              );
+            },
           );
-        },
-      ),
+        }
+
+        return RefreshIndicator(
+          color: const Color(0xFFFF0033),
+          onRefresh: () => _loadVideos(refresh: true),
+          child: ListView.builder(
+            key: const Key('channel_video_list'),
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+              return InkWell(
+                onTap: () => _openVideo(video),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: VideoThumbnailCard(
+                    video: video,
+                    compact: true,
+                    showChannelRow: false,
+                    onShare: () => VideoShareService.shareVideoWithFeedback(
+                      context,
+                      videoId: video.id,
+                      title: video.title,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 }

@@ -39,6 +39,34 @@ class RecommendedVideo {
     return Duration(seconds: sec);
   }
 
+  RecommendedVideo withWatchProgress({
+    required int? resumePositionSeconds,
+    required int? watchedPercent,
+    int? durationSeconds,
+  }) {
+    if (isLive) return this;
+    final normalizedResume =
+        (resumePositionSeconds != null && resumePositionSeconds > 0) ? resumePositionSeconds : null;
+    final normalizedPercent =
+        (watchedPercent != null && watchedPercent > 0) ? watchedPercent.clamp(1, 100) : null;
+    final normalizedDuration =
+        (durationSeconds != null && durationSeconds > 0) ? durationSeconds : this.durationSeconds;
+    return RecommendedVideo(
+      id: id,
+      title: title,
+      channel: channel,
+      channelId: channelId,
+      thumbnailUrl: thumbnailUrl,
+      durationSeconds: normalizedDuration,
+      durationText: durationText,
+      isLive: isLive,
+      uploadTimestamp: uploadTimestamp,
+      uploadDate: uploadDate,
+      watchedPercent: normalizedPercent,
+      resumePositionSeconds: normalizedResume,
+    );
+  }
+
   factory RecommendedVideo.fromJson(Map<String, dynamic> json) {
     final rawPercent = (json['watchedPercent'] as num?)?.round();
     final watchedPercent =

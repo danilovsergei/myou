@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/video_models.dart';
 import 'log_service.dart';
+import 'watch_progress_store.dart';
 
 typedef HttpClientFactory = http.Client Function();
 
@@ -33,6 +34,7 @@ class ProxyClient extends ChangeNotifier {
   final Duration _retryRequestTimeout;
   final Duration _retryDelay;
   final int _maxRetries;
+  final WatchProgressStore watchProgress = WatchProgressStore();
   late http.Client _httpClient;
   String _baseUrl;
   bool _isConnected = false;
@@ -95,6 +97,7 @@ class ProxyClient extends ChangeNotifier {
       final normalized = normalizeBaseUrl(saved);
       if (normalized != _baseUrl) {
         _baseUrl = normalized;
+        watchProgress.clear();
         _resetHttpClient();
         notifyListeners();
       }
@@ -106,6 +109,7 @@ class ProxyClient extends ChangeNotifier {
     final changed = normalized != _baseUrl;
     _baseUrl = normalized;
     if (changed) {
+      watchProgress.clear();
       _resetHttpClient();
     }
     final prefs = await SharedPreferences.getInstance();
@@ -539,6 +543,7 @@ class ProxyClient extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    watchProgress.dispose();
     _httpClient.close();
     super.dispose();
   }

@@ -115,6 +115,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   String? _error;
   bool _showControls = true;
   bool _isPlaying = false;
+  bool _hasLoadedPlayback = false;
   bool _isExiting = false;
   bool _isOpeningShare = false;
   bool _pendingResumePlay = false;
@@ -169,11 +170,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
 
-    final initialPos = widget.initialPosition ?? widget.video.effectiveResumePosition;
+    final effectiveVideo = widget.proxyClient.watchProgress.applyTo(widget.video);
+    final initialPos = widget.initialPosition ?? effectiveVideo.effectiveResumePosition;
     final hasInitialPos = initialPos != null && initialPos > Duration.zero;
     _position = hasInitialPos ? initialPos : _backend.position;
-    _duration = widget.video.durationSeconds != null
-        ? Duration(seconds: widget.video.durationSeconds!)
+    _duration = effectiveVideo.durationSeconds != null
+        ? Duration(seconds: effectiveVideo.durationSeconds!)
         : _backend.duration;
 
     _watchTracker = WatchProgressTracker(
@@ -728,6 +730,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (widget.isTv) {
           LogService.instance.log('[MYOU_PLAYER] Deferring TV play() because app is backgrounded');
           _pendingResumePlay = true;
+          _hasLoadedPlayback = true;
           _watchTracker.onStreamReloadEnd(startAt ?? _position);
           setState(() {
             _loading = false;
@@ -740,6 +743,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
 
       await _backend.play();
+      _hasLoadedPlayback = true;
       LogService.instance.log('[MYOU_PLAYER] play() call completed');
       unawaited(_refreshLiveDiagnostics(logSummary: true));
 
@@ -950,8 +954,20 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  void _persistLocalWatchProgress({bool deferNotify = false}) {
+    if (!_hasLoadedPlayback || _isLive) return;
+    widget.proxyClient.watchProgress.record(
+      videoId: widget.video.id,
+      position: _position,
+      duration: _duration,
+      isLive: _isLive,
+      deferNotify: deferNotify,
+    );
+  }
+
   Future<void> _stopAndCleanupPlayback() async {
     _isExiting = true;
+    _persistLocalWatchProgress();
     _watchTracker.onExit();
     _controlsHideTimer?.cancel();
     _seekCommitTimer?.cancel();
@@ -1116,6 +1132,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _lifecycleCoordinator.dispose();
     if (!_isExiting) {
       _isExiting = true;
+      _persistLocalWatchProgress(deferNotify: true);
       _watchTracker.onExit();
     }
     _watchTracker.dispose();

@@ -178,6 +178,9 @@ class _FeedScreenState extends State<FeedScreen> {
           items = await widget.proxyClient.fetchHistory(refresh: refresh);
         }
         if (isStale()) return;
+        if (refresh) {
+          widget.proxyClient.watchProgress.reconcileWithServer(items);
+        }
         setState(() {
           _videoTabs[tab] = items;
           _loadedTabs.add(tab);
@@ -631,58 +634,63 @@ class _FeedScreenState extends State<FeedScreen> {
   }
 
   Widget _buildVideosBody(FeedTab tab, List<RecommendedVideo> videos) {
-    if (widget.isTv) {
-      return GridView.builder(
-        key: tab == FeedTab.home ? const Key('tv_feed_grid') : Key('tv_${tab.name}_grid'),
-        padding: const EdgeInsets.all(24),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
-          mainAxisSpacing: 20,
-          crossAxisSpacing: 20,
-          childAspectRatio: 16 / 14,
-        ),
-        itemCount: videos.length,
-        itemBuilder: (context, index) {
-          final video = videos[index];
-          return TvFocusable(
-            autoFocus: tab == FeedTab.home && index == 0,
-            scaleFactor: 1.03,
-            normalBackgroundColor: const Color(0xFF181818),
-            focusedBackgroundColor: const Color(0xFF22222A),
-            focusedBorderColor: Colors.white,
-            onTap: () => widget.onSelectVideo(video),
-            child: VideoThumbnailCard(video: video, compact: false),
-          );
-        },
-      );
-    }
-
-    return RefreshIndicator(
-      color: const Color(0xFFFF0033),
-      onRefresh: () => _loadTab(tab, refresh: true),
-      child: ListView.builder(
-        key: tab == FeedTab.home ? const Key('phone_feed_list') : Key('phone_${tab.name}_list'),
-        padding: const EdgeInsets.only(bottom: 24),
-        itemCount: videos.length,
-        itemBuilder: (context, index) {
-          final video = videos[index];
-          return InkWell(
-            onTap: () => widget.onSelectVideo(video),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(
-                video: video,
-                compact: true,
-                onShare: () => VideoShareService.shareVideoWithFeedback(
-                  context,
-                  videoId: video.id,
-                  title: video.title,
-                ),
-              ),
+    return ListenableBuilder(
+      listenable: widget.proxyClient.watchProgress,
+      builder: (context, _) {
+        if (widget.isTv) {
+          return GridView.builder(
+            key: tab == FeedTab.home ? const Key('tv_feed_grid') : Key('tv_${tab.name}_grid'),
+            padding: const EdgeInsets.all(24),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              mainAxisSpacing: 20,
+              crossAxisSpacing: 20,
+              childAspectRatio: 16 / 14,
             ),
+            itemCount: videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+              return TvFocusable(
+                autoFocus: tab == FeedTab.home && index == 0,
+                scaleFactor: 1.03,
+                normalBackgroundColor: const Color(0xFF181818),
+                focusedBackgroundColor: const Color(0xFF22222A),
+                focusedBorderColor: Colors.white,
+                onTap: () => widget.onSelectVideo(video),
+                child: VideoThumbnailCard(video: video, compact: false),
+              );
+            },
           );
-        },
-      ),
+        }
+
+        return RefreshIndicator(
+          color: const Color(0xFFFF0033),
+          onRefresh: () => _loadTab(tab, refresh: true),
+          child: ListView.builder(
+            key: tab == FeedTab.home ? const Key('phone_feed_list') : Key('phone_${tab.name}_list'),
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+              return InkWell(
+                onTap: () => widget.onSelectVideo(video),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: VideoThumbnailCard(
+                    video: video,
+                    compact: true,
+                    onShare: () => VideoShareService.shareVideoWithFeedback(
+                      context,
+                      videoId: video.id,
+                      title: video.title,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 

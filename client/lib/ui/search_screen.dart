@@ -69,6 +69,9 @@ class _SearchScreenState extends State<SearchScreen> {
     try {
       final results = await widget.proxyClient.searchVideos(query, refresh: refresh);
       if (!mounted || gen != _searchGeneration) return;
+      if (refresh) {
+        widget.proxyClient.watchProgress.reconcileWithServer(results);
+      }
       setState(() {
         _videos = results;
         _loading = false;
@@ -226,60 +229,65 @@ class _SearchScreenState extends State<SearchScreen> {
       );
     }
 
-    if (widget.isTv) {
-      return GridView.builder(
-        key: const Key('search_tv_grid'),
-        padding: const EdgeInsets.all(24),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
-          mainAxisSpacing: 20,
-          crossAxisSpacing: 20,
-          childAspectRatio: 16 / 14,
-        ),
-        itemCount: _videos.length,
-        itemBuilder: (context, index) {
-          final video = _videos[index];
-          return TvFocusable(
-            autoFocus: index == 0,
-            scaleFactor: 1.03,
-            normalBackgroundColor: const Color(0xFF181818),
-            focusedBackgroundColor: const Color(0xFF22222A),
-            focusedBorderColor: Colors.white,
-            onTap: () => widget.onSelectVideo(video),
-            child: VideoThumbnailCard(video: video, compact: false, showChannelRow: true),
-          );
-        },
-      );
-    }
-
-    return RefreshIndicator(
-      color: const Color(0xFFFF0033),
-      onRefresh: () => _runSearch(refresh: true),
-      child: ListView.builder(
-        key: const Key('search_video_list'),
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.only(bottom: 24),
-        itemCount: _videos.length,
-        itemBuilder: (context, index) {
-          final video = _videos[index];
-          return InkWell(
-            onTap: () => widget.onSelectVideo(video),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: VideoThumbnailCard(
-                video: video,
-                compact: true,
-                showChannelRow: true,
-                onShare: () => VideoShareService.shareVideoWithFeedback(
-                  context,
-                  videoId: video.id,
-                  title: video.title,
-                ),
-              ),
+    return ListenableBuilder(
+      listenable: widget.proxyClient.watchProgress,
+      builder: (context, _) {
+        if (widget.isTv) {
+          return GridView.builder(
+            key: const Key('search_tv_grid'),
+            padding: const EdgeInsets.all(24),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              mainAxisSpacing: 20,
+              crossAxisSpacing: 20,
+              childAspectRatio: 16 / 14,
             ),
+            itemCount: _videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(_videos[index]);
+              return TvFocusable(
+                autoFocus: index == 0,
+                scaleFactor: 1.03,
+                normalBackgroundColor: const Color(0xFF181818),
+                focusedBackgroundColor: const Color(0xFF22222A),
+                focusedBorderColor: Colors.white,
+                onTap: () => widget.onSelectVideo(video),
+                child: VideoThumbnailCard(video: video, compact: false, showChannelRow: true),
+              );
+            },
           );
-        },
-      ),
+        }
+
+        return RefreshIndicator(
+          color: const Color(0xFFFF0033),
+          onRefresh: () => _runSearch(refresh: true),
+          child: ListView.builder(
+            key: const Key('search_video_list'),
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: _videos.length,
+            itemBuilder: (context, index) {
+              final video = widget.proxyClient.watchProgress.applyTo(_videos[index]);
+              return InkWell(
+                onTap: () => widget.onSelectVideo(video),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: VideoThumbnailCard(
+                    video: video,
+                    compact: true,
+                    showChannelRow: true,
+                    onShare: () => VideoShareService.shareVideoWithFeedback(
+                      context,
+                      videoId: video.id,
+                      title: video.title,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 }
