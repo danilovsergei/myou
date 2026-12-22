@@ -191,7 +191,7 @@ void main() {
     );
   });
 
-  testWidgets('quick phone resume attaches vo=gpu during inactive without vid=no or cover flash', (tester) async {
+  testWidgets('quick phone resume on directSurface disables video immediately and holds cover until firstFrame', (tester) async {
     final proxy = _SimpleProxyClient(resolved);
     final backend = _ResumeTestPlayerBackend();
 
@@ -222,7 +222,7 @@ void main() {
     await backend.onSurfaceDestroyedCb?.call();
     await tester.pump();
 
-    expect(backend.props, ['vo=null', 'wid=0']);
+    expect(backend.props, ['vid=no', 'vo=null', 'wid=0']);
     backend.props.clear();
 
     // Return via hidden -> inactive -> onSurfaceCreated -> resumed
@@ -231,13 +231,16 @@ void main() {
     backend.onSurfaceCreatedCb?.call(99);
     await tester.pump();
 
-    expect(backend.props, ['android-surface-size=1920x1080', 'wid=99', 'vo=mediacodec_embed']);
+    expect(backend.props, ['android-surface-size=1920x1080', 'wid=99', 'vid=auto', 'vo=mediacodec_embed']);
+    expect(find.byKey(const Key('player_loading_cover')), findsOneWidget);
+
+    backend.emitFirstFrame(true);
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('player_loading_cover')), findsNothing);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     expect(find.byKey(const Key('player_loading_cover')), findsNothing);
-    expect(backend.props, isNot(contains('vid=no')));
   });
 
   testWidgets('long background resume holds cover across audio position ticks until firstFrame emits during inactive', (tester) async {

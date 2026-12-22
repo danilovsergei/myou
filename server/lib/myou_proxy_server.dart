@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'format_selector.dart';
@@ -62,6 +63,10 @@ class MyouProxyServer {
   final bool _ownsLogUploader;
   final Duration transientRetryDelay;
   final Set<String> extraAllowedUpstreamHosts;
+  final int streamChunkBytes;
+  final Duration upstreamConnectTimeout;
+  final Duration upstreamReadTimeout;
+  final int maxStreamChunkRetries;
   final UpdateCatalog _updateCatalog;
 
   HttpServer? _httpServer;
@@ -98,6 +103,7 @@ class MyouProxyServer {
   final Map<String, _CachedEntry<Map<String, dynamic>>> _manifestCache = {};
   final Map<String, Future<Map<String, dynamic>>> _inFlightManifests = {};
   final Map<String, _CachedEntry<String>> _streamUrlCache = {};
+  final Map<String, int> _streamContentLengthCache = {};
   final List<String> _logs = [];
 
   void _log(String msg) {
@@ -127,6 +133,10 @@ class MyouProxyServer {
     LogUploader? logUploader,
     Duration transientRetryDelay = const Duration(milliseconds: 1750),
     Set<String> extraAllowedUpstreamHosts = const {},
+    int streamChunkBytes = 4 * 1024 * 1024,
+    Duration upstreamConnectTimeout = const Duration(seconds: 8),
+    Duration upstreamReadTimeout = const Duration(seconds: 7),
+    int maxStreamChunkRetries = 3,
     List<String>? binDirsOverride,
   }) {
     final resolvedRunner = runner ?? ProcessYtDlpRunner();
@@ -155,6 +165,10 @@ class MyouProxyServer {
       ownsLogUploader: logUploader == null,
       transientRetryDelay: transientRetryDelay,
       extraAllowedUpstreamHosts: extraAllowedUpstreamHosts,
+      streamChunkBytes: streamChunkBytes,
+      upstreamConnectTimeout: upstreamConnectTimeout,
+      upstreamReadTimeout: upstreamReadTimeout,
+      maxStreamChunkRetries: maxStreamChunkRetries,
       updateCatalog: UpdateCatalog(
         binDirs: binDirsOverride ?? UpdateCatalog.defaultBinDirs,
       ),
@@ -217,6 +231,10 @@ class MyouProxyServer {
     required bool ownsLogUploader,
     required this.transientRetryDelay,
     required this.extraAllowedUpstreamHosts,
+    required this.streamChunkBytes,
+    required this.upstreamConnectTimeout,
+    required this.upstreamReadTimeout,
+    required this.maxStreamChunkRetries,
     required UpdateCatalog updateCatalog,
   })  : _channelRunner = channelRunner,
         _searchRunner = searchRunner,
@@ -945,6 +963,7 @@ class MyouProxyServer {
   void _evictVideoCache(String videoId) {
     _manifestCache.remove(videoId);
     _streamUrlCache.removeWhere((k, _) => k.startsWith('$videoId:'));
+    _streamContentLengthCache.removeWhere((k, _) => k.startsWith('$videoId:'));
   }
 
   Future<Map<String, dynamic>> _getOrExtractManifest(String videoId) async {
@@ -974,7 +993,14 @@ class MyouProxyServer {
       final fId = (f['format_id'] ?? '').toString();
       final url = (f['url'] ?? '').toString();
       if (fId.isNotEmpty && url.isNotEmpty) {
-        _streamUrlCache['$videoId:$fId'] = _CachedEntry(url, ttl);
+        final key = '$videoId:$fId';
+        _streamUrlCache[key] = _CachedEntry(url, ttl);
+        final length = (f['filesize'] as num?)?.toInt() ??
+            int.tryParse(Uri.tryParse(url)?.queryParameters['clen'] ?? '') ??
+            (f['filesize_approx'] as num?)?.toInt();
+        if (length != null && length > 0) {
+          _streamContentLengthCache[key] = length;
+        }
       }
     }
   }
@@ -989,18 +1015,70 @@ class MyouProxyServer {
     return _streamUrlCache[cacheKey];
   }
 
+  static final RegExp _byteRangeRegex = RegExp(r'^bytes=(\d+)-(\d*)$');
+  static final RegExp _contentRangeRegex = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+)$');
+
+  static ({int start, int? end})? _parseByteRange(String? header) {
+    if (header == null) return null;
+    final match = _byteRangeRegex.firstMatch(header.trim());
+    if (match == null) return null;
+    final start = int.tryParse(match.group(1)!);
+    if (start == null || start < 0) return null;
+    final endGroup = match.group(2)!;
+    if (endGroup.isEmpty) return (start: start, end: null);
+    final end = int.tryParse(endGroup);
+    if (end == null || end < start) return null;
+    return (start: start, end: end);
+  }
+
+  static ({int start, int end, int total})? _parseContentRange(String? header) {
+    if (header == null) return null;
+    final match = _contentRangeRegex.firstMatch(header.trim());
+    if (match == null) return null;
+    final start = int.tryParse(match.group(1)!);
+    final end = int.tryParse(match.group(2)!);
+    final total = int.tryParse(match.group(3)!);
+    if (start == null || end == null || total == null || start < 0 || end < start || total <= end) {
+      return null;
+    }
+    return (start: start, end: end, total: total);
+  }
+
   Future<HttpClientResponse> _openUpstream(
     String method,
     String url, {
     String? rangeHeader,
   }) async {
-    final upstreamReq = await _httpClient.openUrl(method, Uri.parse(url));
-    if (rangeHeader != null && rangeHeader.isNotEmpty) {
-      upstreamReq.headers.set('Range', rangeHeader);
-    }
-    upstreamReq.headers.set('User-Agent', _desktopUserAgent);
-    upstreamReq.headers.set('Referer', 'https://www.youtube.com/');
-    return upstreamReq.close();
+    HttpClientRequest? activeReq;
+    var timedOut = false;
+    final openFuture = () async {
+      final req = await _httpClient.openUrl(method, Uri.parse(url));
+      activeReq = req;
+      if (timedOut) {
+        req.abort();
+        throw TimeoutException('Upstream connect timed out', upstreamConnectTimeout);
+      }
+      if (rangeHeader != null && rangeHeader.isNotEmpty) {
+        req.headers.set('Range', rangeHeader);
+      }
+      req.headers.set('User-Agent', _desktopUserAgent);
+      req.headers.set('Referer', 'https://www.youtube.com/');
+      final resp = await req.close();
+      if (timedOut) {
+        unawaited(_drainQuietly(resp));
+        throw TimeoutException('Upstream connect timed out', upstreamConnectTimeout);
+      }
+      return resp;
+    }();
+    return openFuture.timeout(
+      upstreamConnectTimeout,
+      onTimeout: () {
+        timedOut = true;
+        final err = TimeoutException('Upstream connect timed out', upstreamConnectTimeout);
+        activeReq?.abort(err);
+        throw err;
+      },
+    );
   }
 
   Future<void> _drainQuietly(HttpClientResponse resp) async {
@@ -1065,30 +1143,27 @@ class MyouProxyServer {
     return resp;
   }
 
-  Future<void> _handleStream(HttpRequest req, String videoId, String itag) async {
-    if (!_videoIdRegex.hasMatch(videoId) || itag.isEmpty) {
-      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId or missing itag'});
-      return;
+  Future<({_CachedEntry<String>? entry, HttpClientResponse? resp})> _openStreamUpstreamWithRecovery({
+    required String method,
+    required String videoId,
+    required String itag,
+    required _CachedEntry<String> entry,
+    required String? rangeHeader,
+    bool logInitial = false,
+  }) async {
+    var activeEntry = entry;
+    var upstreamResp = await _openUpstream(method, activeEntry.value, rangeHeader: rangeHeader);
+    if (logInitial) {
+      _log('[STREAM] $videoId:$itag ($method range=${rangeHeader ?? "none"}) -> HTTP ${upstreamResp.statusCode}');
     }
-
-    var entry = await _resolveFormatEntry(videoId, itag);
-    if (entry == null || entry.value.isEmpty) {
-      await _sendJson(req, HttpStatus.notFound, {'error': 'format $itag not found'});
-      return;
-    }
-
-    final rangeHeader = req.headers.value('range');
-    final upstreamMethod = req.method == 'HEAD' ? 'HEAD' : 'GET';
-    var upstreamResp = await _openUpstream(upstreamMethod, entry.value, rangeHeader: rangeHeader);
-    _log('[STREAM] $videoId:$itag ($upstreamMethod range=${rangeHeader ?? "none"}) -> HTTP ${upstreamResp.statusCode}');
 
     // Transient 403 backoff on freshly extracted URLs.
     if (upstreamResp.statusCode == HttpStatus.forbidden &&
-        DateTime.now().difference(entry.createdAt) < _freshStreamWindow) {
+        DateTime.now().difference(activeEntry.createdAt) < _freshStreamWindow) {
       upstreamResp = await _retryFresh403(
         initialResp: upstreamResp,
-        method: upstreamMethod,
-        url: entry.value,
+        method: method,
+        url: activeEntry.value,
         rangeHeader: rangeHeader,
         videoId: videoId,
         itag: itag,
@@ -1102,28 +1177,281 @@ class MyouProxyServer {
       _log('[STREAM] Upstream ${upstreamResp.statusCode} for $videoId:$itag -> refreshing manifest');
       await _drainQuietly(upstreamResp);
       final currentCached = _streamUrlCache['$videoId:$itag'];
-      if (currentCached != null && currentCached.value == entry.value) {
+      if (currentCached != null && currentCached.value == activeEntry.value) {
         _evictVideoCache(videoId);
       }
-      entry = await _resolveFormatEntry(videoId, itag);
-      if (entry == null || entry.value.isEmpty) {
-        await _sendJson(req, HttpStatus.badGateway, {
-          'error': 'format $itag unavailable after cache refresh',
-        });
-        return;
+      final refreshed = await _resolveFormatEntry(videoId, itag);
+      if (refreshed == null || refreshed.value.isEmpty) {
+        return (entry: null, resp: null);
       }
-      upstreamResp = await _openUpstream(upstreamMethod, entry.value, rangeHeader: rangeHeader);
+      activeEntry = refreshed;
+      upstreamResp = await _openUpstream(method, activeEntry.value, rangeHeader: rangeHeader);
       _log('[STREAM] Retry after refresh for $videoId:$itag -> HTTP ${upstreamResp.statusCode}');
       if (upstreamResp.statusCode == HttpStatus.forbidden) {
         upstreamResp = await _retryFresh403(
           initialResp: upstreamResp,
-          method: upstreamMethod,
-          url: entry.value,
+          method: method,
+          url: activeEntry.value,
           rangeHeader: rangeHeader,
           videoId: videoId,
           itag: itag,
           phase: 'post-refresh',
         );
+      }
+    }
+
+    return (entry: activeEntry, resp: upstreamResp);
+  }
+
+  int _chunkEndFor(int start, int finalEnd) => math.min(finalEnd, start + streamChunkBytes - 1);
+
+  Future<void> _streamByteChunks({
+    required HttpRequest req,
+    required String videoId,
+    required String itag,
+    required _CachedEntry<String> initialEntry,
+    required HttpClientResponse initialResp,
+    required int statusCode,
+    required int start,
+    required int finalEnd,
+    required int initialChunkEnd,
+    required int? totalLength,
+    required bool allowRangeResume,
+  }) async {
+    req.response.bufferOutput = false;
+    req.response.statusCode = statusCode;
+    final contentType = initialResp.headers.value('content-type');
+    if (contentType != null && contentType.isNotEmpty) {
+      req.response.headers.set('content-type', contentType);
+    }
+    final acceptRanges = initialResp.headers.value('accept-ranges');
+    if (statusCode == HttpStatus.partialContent && totalLength != null) {
+      req.response.headers.set('content-range', 'bytes $start-$finalEnd/$totalLength');
+      req.response.headers.set('accept-ranges', 'bytes');
+    } else if (acceptRanges != null && acceptRanges.isNotEmpty) {
+      req.response.headers.set('accept-ranges', acceptRanges);
+    }
+    req.response.contentLength = finalEnd - start + 1;
+
+    var clientClosed = false;
+    unawaited(
+      req.response.done.then(
+        (_) => clientClosed = true,
+        onError: (_) => clientClosed = true,
+      ),
+    );
+
+    var entry = initialEntry;
+    var activeResp = initialResp;
+    var cursor = start;
+    var currentChunkEnd = initialChunkEnd;
+    var chunkRetries = 0;
+
+    while (cursor <= finalEnd && !clientClosed) {
+      final iter = StreamIterator<List<int>>(activeResp);
+      var readFailed = false;
+      try {
+        while (cursor <= finalEnd && !clientClosed) {
+          final hasNext = await iter.moveNext().timeout(upstreamReadTimeout);
+          if (!hasNext) break;
+          final rawChunk = iter.current;
+          if (rawChunk.isEmpty) continue;
+          final remaining = finalEnd - cursor + 1;
+          final slice = rawChunk.length > remaining ? rawChunk.sublist(0, remaining) : rawChunk;
+          try {
+            req.response.add(slice);
+            // Flush before arming the next upstreamReadTimeout so client backpressure pauses cleanly.
+            await req.response.flush();
+          } catch (_) {
+            clientClosed = true;
+            break;
+          }
+          cursor += slice.length;
+        }
+      } catch (e) {
+        readFailed = true;
+        _log('[STREAM] Chunk stall/error for $videoId:$itag at byte=$cursor: $e');
+      } finally {
+        try {
+          await iter.cancel();
+        } catch (_) {}
+      }
+
+      if (clientClosed || cursor > finalEnd) break;
+      if (!allowRangeResume) break;
+
+      final isRecovery = readFailed || cursor <= currentChunkEnd;
+      if (isRecovery) {
+        if (chunkRetries >= maxStreamChunkRetries) {
+          _log('[STREAM] Giving up on $videoId:$itag at byte=$cursor after $maxStreamChunkRetries retries');
+          break;
+        }
+        chunkRetries++;
+        _log(
+          '[STREAM] Recovering $videoId:$itag at byte=$cursor '
+          '(retry $chunkRetries/$maxStreamChunkRetries)',
+        );
+      } else {
+        chunkRetries = 0;
+      }
+
+      var openedNext = false;
+      while (!openedNext && !clientClosed) {
+        final nextEnd = _chunkEndFor(cursor, finalEnd);
+        final nextRange = 'bytes=$cursor-$nextEnd';
+        try {
+          final opened = await _openStreamUpstreamWithRecovery(
+            method: 'GET',
+            videoId: videoId,
+            itag: itag,
+            entry: entry,
+            rangeHeader: nextRange,
+          );
+          final nextResp = opened.resp;
+          final nextEntry = opened.entry;
+          if (nextEntry == null || nextResp == null) {
+            _log('[STREAM] Format $videoId:$itag unavailable while resuming byte=$cursor');
+            break;
+          }
+          if (nextResp.statusCode == HttpStatus.forbidden ||
+              nextResp.statusCode == HttpStatus.gone) {
+            await _drainQuietly(nextResp);
+            _log(
+              '[STREAM] Persistent HTTP ${nextResp.statusCode} for $videoId:$itag '
+              '($nextRange) after refresh; aborting chunk recovery',
+            );
+            break;
+          }
+          if (nextResp.statusCode != HttpStatus.partialContent) {
+            await _drainQuietly(nextResp);
+            throw HttpException('unexpected HTTP ${nextResp.statusCode} for $nextRange');
+          }
+          final cr = _parseContentRange(nextResp.headers.value('content-range'));
+          if (cr == null ||
+              cr.start != cursor ||
+              (totalLength != null && cr.total != totalLength)) {
+            await _drainQuietly(nextResp);
+            throw HttpException('invalid content-range ${nextResp.headers.value('content-range')} for $nextRange');
+          }
+          entry = nextEntry;
+          activeResp = nextResp;
+          currentChunkEnd = math.min(cr.end, finalEnd);
+          openedNext = true;
+        } catch (e) {
+          if (chunkRetries >= maxStreamChunkRetries) {
+            _log(
+              '[STREAM] Giving up opening next chunk for $videoId:$itag ($nextRange) '
+              'after $maxStreamChunkRetries retries: $e',
+            );
+            break;
+          }
+          chunkRetries++;
+          _log(
+            '[STREAM] Next chunk open failed for $videoId:$itag ($nextRange, '
+            'retry $chunkRetries/$maxStreamChunkRetries): $e',
+          );
+        }
+      }
+
+      if (!openedNext) break;
+    }
+
+    try {
+      await req.response.close();
+    } catch (_) {}
+  }
+
+  Future<void> _handleStream(HttpRequest req, String videoId, String itag) async {
+    if (!_videoIdRegex.hasMatch(videoId) || itag.isEmpty) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId or missing itag'});
+      return;
+    }
+
+    final initialEntry = await _resolveFormatEntry(videoId, itag);
+    if (initialEntry == null || initialEntry.value.isEmpty) {
+      await _sendJson(req, HttpStatus.notFound, {'error': 'format $itag not found'});
+      return;
+    }
+
+    final rangeHeader = req.headers.value('range');
+    final upstreamMethod = req.method == 'HEAD' ? 'HEAD' : 'GET';
+    final parsedRange = upstreamMethod == 'GET' ? _parseByteRange(rangeHeader) : null;
+    final knownTotal = _streamContentLengthCache['$videoId:$itag'];
+
+    String? initialRangeHeader = rangeHeader;
+    if (parsedRange != null && (knownTotal == null || parsedRange.start < knownTotal)) {
+      final int cappedEnd;
+      if (parsedRange.end != null) {
+        final reqEnd = knownTotal != null ? math.min(parsedRange.end!, knownTotal - 1) : parsedRange.end!;
+        cappedEnd = _chunkEndFor(parsedRange.start, reqEnd);
+      } else {
+        cappedEnd = knownTotal != null
+            ? _chunkEndFor(parsedRange.start, knownTotal - 1)
+            : parsedRange.start + streamChunkBytes - 1;
+      }
+      initialRangeHeader = 'bytes=${parsedRange.start}-$cappedEnd';
+    }
+
+    final opened = await _openStreamUpstreamWithRecovery(
+      method: upstreamMethod,
+      videoId: videoId,
+      itag: itag,
+      entry: initialEntry,
+      rangeHeader: initialRangeHeader,
+      logInitial: true,
+    );
+    final entry = opened.entry;
+    final upstreamResp = opened.resp;
+    if (entry == null || upstreamResp == null) {
+      await _sendJson(req, HttpStatus.badGateway, {
+        'error': 'format $itag unavailable after cache refresh',
+      });
+      return;
+    }
+
+    if (upstreamMethod == 'GET' && parsedRange != null && upstreamResp.statusCode == HttpStatus.partialContent) {
+      final cr = _parseContentRange(upstreamResp.headers.value('content-range'));
+      if (cr != null && cr.start == parsedRange.start) {
+        _streamContentLengthCache['$videoId:$itag'] = cr.total;
+        final finalEnd = parsedRange.end != null
+            ? math.min(parsedRange.end!, cr.total - 1)
+            : cr.total - 1;
+        await _streamByteChunks(
+          req: req,
+          videoId: videoId,
+          itag: itag,
+          initialEntry: entry,
+          initialResp: upstreamResp,
+          statusCode: HttpStatus.partialContent,
+          start: parsedRange.start,
+          finalEnd: finalEnd,
+          initialChunkEnd: math.min(cr.end, finalEnd),
+          totalLength: cr.total,
+          allowRangeResume: true,
+        );
+        return;
+      }
+    }
+
+    if (upstreamMethod == 'GET' && rangeHeader == null && upstreamResp.statusCode == HttpStatus.ok) {
+      final contentLength = upstreamResp.headers.contentLength;
+      final acceptRanges = (upstreamResp.headers.value('accept-ranges') ?? '').toLowerCase();
+      if (contentLength > 0 && acceptRanges == 'bytes') {
+        _streamContentLengthCache['$videoId:$itag'] = contentLength;
+        await _streamByteChunks(
+          req: req,
+          videoId: videoId,
+          itag: itag,
+          initialEntry: entry,
+          initialResp: upstreamResp,
+          statusCode: HttpStatus.ok,
+          start: 0,
+          finalEnd: contentLength - 1,
+          initialChunkEnd: contentLength - 1,
+          totalLength: contentLength,
+          allowRangeResume: true,
+        );
+        return;
       }
     }
 

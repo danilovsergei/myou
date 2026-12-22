@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -31,6 +32,7 @@ class ProxyClient extends ChangeNotifier {
   final Duration _initialRequestTimeout;
   final Duration _retryRequestTimeout;
   final Duration _retryDelay;
+  final int _maxRetries;
   late http.Client _httpClient;
   String _baseUrl;
   bool _isConnected = false;
@@ -42,11 +44,14 @@ class ProxyClient extends ChangeNotifier {
     HttpClientFactory? httpClientFactory,
     Duration initialRequestTimeout = const Duration(seconds: 12),
     Duration retryRequestTimeout = const Duration(seconds: 25),
-    Duration retryDelay = const Duration(milliseconds: 200),
+    Duration retryDelay = const Duration(milliseconds: 500),
+    int maxRetries = 2,
   })  : _baseUrl = normalizeBaseUrl(baseUrl ?? defaultBaseUrl),
         _initialRequestTimeout = initialRequestTimeout,
         _retryRequestTimeout = retryRequestTimeout,
         _retryDelay = retryDelay,
+        _maxRetries = maxRetries,
+        assert(maxRetries >= 0, 'maxRetries must be non-negative'),
         assert(
           httpClient == null || httpClientFactory == null,
           'Provide either httpClient or httpClientFactory, not both',
@@ -58,7 +63,7 @@ class ProxyClient extends ChangeNotifier {
 
   static http.Client _createDefaultHttpClient() {
     final ioHttp = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 5)
+      ..connectionTimeout = const Duration(seconds: 8)
       ..idleTimeout = const Duration(seconds: 5);
     return IOClient(ioHttp);
   }
@@ -130,33 +135,39 @@ class ProxyClient extends ChangeNotifier {
     required String label,
     Duration? initialTimeout,
     Duration? retryTimeout,
+    int? maxRetries,
   }) async {
     final firstTimeout = initialTimeout ?? _initialRequestTimeout;
     final secondTimeout = retryTimeout ?? _retryRequestTimeout;
-    final attemptClient = _httpClient;
+    final effectiveMaxRetries = maxRetries ?? _maxRetries;
 
-    try {
-      return await attemptClient.get(uri).timeout(firstTimeout);
-    } catch (e) {
-      if (!_isRetryableTransportError(e) || _disposed) rethrow;
-
-      LogService.instance.log(
-        '[PROXY] $label transport error ($e) -> resetting HTTP pool and retrying on fresh socket',
-      );
-      _resetHttpClient(ifSameAs: attemptClient);
-
-      if (_retryDelay > Duration.zero) {
-        await Future<void>.delayed(_retryDelay);
-        if (_disposed) rethrow;
-      }
-
+    for (var attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+      final attemptClient = _httpClient;
+      final timeout = attempt == 0 ? firstTimeout : secondTimeout;
       try {
-        return await _httpClient.get(uri).timeout(secondTimeout);
-      } catch (_) {
-        _setConnected(false);
-        rethrow;
+        return await attemptClient.get(uri).timeout(timeout);
+      } catch (e) {
+        if (!_isRetryableTransportError(e) || _disposed || attempt >= effectiveMaxRetries) {
+          if (_isRetryableTransportError(e) && attempt >= effectiveMaxRetries) {
+            _setConnected(false);
+          }
+          rethrow;
+        }
+
+        final delay = _retryDelay * (1 << attempt);
+        LogService.instance.log(
+          '[PROXY] $label transport error ($e) -> resetting HTTP pool and retrying '
+          '(${attempt + 1}/$effectiveMaxRetries, delay=${delay.inMilliseconds}ms)',
+        );
+        _resetHttpClient(ifSameAs: attemptClient);
+
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
+          if (_disposed) rethrow;
+        }
       }
     }
+    throw StateError('Unreachable retry state for $label');
   }
 
   Future<bool> checkHealth({Duration timeout = const Duration(seconds: 3)}) async {
@@ -166,6 +177,7 @@ class ProxyClient extends ChangeNotifier {
         label: 'checkHealth',
         initialTimeout: timeout,
         retryTimeout: timeout,
+        maxRetries: math.min(_maxRetries, 1),
       );
       if (resp.statusCode == 200) {
         final decoded = jsonDecode(resp.body);

@@ -173,7 +173,7 @@ void main() {
       expect(clients.single.closed, isFalse);
     });
 
-    test('surfaces transport error when both initial and fresh-socket retry fail', () async {
+    test('surfaces transport error when initial and fresh-socket retries fail', () async {
       final clients = <_TrackingClient>[];
       final proxy = ProxyClient(
         baseUrl: 'http://192.168.31.49:8090',
@@ -190,8 +190,9 @@ void main() {
         () => proxy.resolveVideo('vid_down'),
         throwsA(isA<SocketException>()),
       );
-      expect(clients.length, 2);
+      expect(clients.length, 3);
       expect(clients[0].closed, isTrue);
+      expect(clients[1].closed, isTrue);
       expect(proxy.isConnected, isFalse);
     });
 

@@ -361,9 +361,15 @@ void main() {
       ]);
       ops.clear();
 
-      // Quick background + resume uses fast re-attach
+      // directSurface disables video immediately on background (vid=no, vo=null, wid=0)
+      // to avoid CPU software decode stalls; resume re-enables vid=auto before vo=mediacodec_embed.
       await coord.onAppLifecycleStateChanged(AppLifecycleState.paused);
       await coord.onSurfaceDestroyed();
+      expect(ops, [
+        'vid=no',
+        'vo=null',
+        'wid=0',
+      ]);
       ops.clear();
 
       await coord.onAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -371,21 +377,6 @@ void main() {
       expect(ops, [
         'android-surface-size=1920x1080',
         'wid=102',
-        'vo=mediacodec_embed',
-      ]);
-      ops.clear();
-
-      // Long background grace timer -> vid=no -> resume re-enables vid=auto before vo=mediacodec_embed
-      await coord.onAppLifecycleStateChanged(AppLifecycleState.paused);
-      await coord.onSurfaceDestroyed();
-      await Future<void>.delayed(const Duration(milliseconds: 45));
-      ops.clear();
-
-      await coord.onAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await coord.onSurfaceCreated(103);
-      expect(ops, [
-        'android-surface-size=1920x1080',
-        'wid=103',
         'vid=auto',
         'vo=mediacodec_embed',
       ]);
@@ -397,11 +388,43 @@ void main() {
       expect(ops, [
         'vo=null',
         'android-surface-size=1920x1080',
-        'wid=103',
+        'wid=102',
         'hwdec=mediacodec-copy',
         'hwdec-codecs=all',
         'vo=gpu',
         'vid=auto',
+      ]);
+      ops.clear();
+
+      // gpuCopy still uses the 60s warm-video grace timer on quick resume.
+      await coord.onAppLifecycleStateChanged(AppLifecycleState.paused);
+      await coord.onSurfaceDestroyed();
+      expect(ops, ['vo=null', 'wid=0']);
+      ops.clear();
+
+      await coord.onAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await coord.onSurfaceCreated(103);
+      expect(ops, [
+        'android-surface-size=1920x1080',
+        'wid=103',
+        'vo=gpu',
+      ]);
+      ops.clear();
+
+      // Long background grace timer on gpuCopy -> vid=no -> resume re-enables vid=auto before vo=gpu
+      await coord.onAppLifecycleStateChanged(AppLifecycleState.paused);
+      await coord.onSurfaceDestroyed();
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(ops, ['vo=null', 'wid=0', 'vid=no']);
+      ops.clear();
+
+      await coord.onAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await coord.onSurfaceCreated(104);
+      expect(ops, [
+        'android-surface-size=1920x1080',
+        'wid=104',
+        'vid=auto',
+        'vo=gpu',
       ]);
       coord.dispose();
     });

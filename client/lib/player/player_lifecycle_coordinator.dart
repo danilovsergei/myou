@@ -177,18 +177,26 @@ class PlayerLifecycleCoordinator {
           _isBackgrounded &&
           !_videoDisabledInBackground &&
           isAndroidProvider()) {
-        if (!_hasAttachedOnce) {
+        final activePipeline = _appliedPipeline ?? pipelineProvider?.call();
+        if (!_hasAttachedOnce || activePipeline == AndroidPlaybackPipeline.directSurface) {
           _videoDisabledInBackground = true;
           await setProperty('vid', 'no');
-          logger?.call('Backgrounded before surface attach: vid=no');
+          logger?.call(
+            !_hasAttachedOnce
+                ? 'Backgrounded before surface attach: vid=no'
+                : 'Backgrounded on directSurface without bound wid: vid=no',
+          );
         } else {
           _scheduleBackgroundVideoDisableTimer();
         }
       }
       return;
     }
-    if (!allowBackgroundAudio) {
-      // Disable video decoding first so audio-only playback continues without decoding dropped frames.
+    final activePipeline = _appliedPipeline ?? pipelineProvider?.call();
+    // Zero-copy mediacodec_embed cannot decode without a surface and would fall back to CPU SW decode.
+    final disableVideoImmediately =
+        !allowBackgroundAudio || activePipeline == AndroidPlaybackPipeline.directSurface;
+    if (disableVideoImmediately) {
       _videoDisabledInBackground = true;
       final voAlreadyDisconnected = await _disconnectSurfaceLocked(disableVideo: true);
       logger?.call(

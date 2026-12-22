@@ -264,22 +264,37 @@ class MediaKitPlayerBackend
     }
   }
 
-  Future<void> _configureMpvDefaults() async {
-    await setProperty('load-scripts', 'no');
-    await setProperty('ytdl', 'no');
-    await setProperty('tls-verify', 'no');
-    await setProperty('cache', 'yes');
-    await setProperty('cache-on-disk', 'no');
-    await setProperty('force-seekable', 'yes');
-    await setProperty('demuxer-max-bytes', '33554432');
-    await setProperty('demuxer-max-back-bytes', '8388608');
-    await setProperty('demuxer-readahead-secs', '20');
-    await setProperty('stream-lavf-o', 'reconnect=1,reconnect_delay_max=5');
+  @visibleForTesting
+  static List<(String, String)> buildMpvDefaultProperties({
+    required bool isAndroid,
+    required String androidHwdec,
+  }) =>
+      [
+        ('load-scripts', 'no'),
+        ('ytdl', 'no'),
+        ('tls-verify', 'no'),
+        ('cache', 'yes'),
+        ('cache-on-disk', 'no'),
+        ('force-seekable', 'yes'),
+        ('demuxer-max-bytes', '33554432'),
+        ('demuxer-max-back-bytes', '8388608'),
+        ('demuxer-readahead-secs', '20'),
+        ('network-timeout', '12'),
+        ('stream-lavf-o', 'reconnect=1,reconnect_delay_max=5'),
+        if (isAndroid) ...[
+          ('ao', 'aaudio,audiotrack,opensles'),
+          ('hwdec', androidHwdec),
+          ('hwdec-codecs', 'all'),
+        ],
+      ];
 
-    if (!kIsWeb && Platform.isAndroid) {
-      await setProperty('ao', 'aaudio,audiotrack,opensles');
-      await setProperty('hwdec', _androidHwdec);
-      await setProperty('hwdec-codecs', 'all');
+  Future<void> _configureMpvDefaults() async {
+    final props = buildMpvDefaultProperties(
+      isAndroid: !kIsWeb && Platform.isAndroid,
+      androidHwdec: _androidHwdec,
+    );
+    for (final (key, value) in props) {
+      await setProperty(key, value);
     }
   }
 

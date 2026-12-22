@@ -479,6 +479,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _mpvLogSub = diag.mpvLogStream.listen((event) {
         if (!mounted || _isExiting) return;
         if (_isAndroid &&
+            !_lifecycleCoordinator.isSurfaceHidden &&
+            !_lifecycleCoordinator.isBackgrounded &&
             _effectiveAndroidPipeline.supportsAutomaticFallback &&
             AndroidPlaybackPipeline.isDirectSurfaceFailureLog(event.prefix, event.text)) {
           unawaited(
@@ -538,6 +540,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  void _cancelPendingSeek({bool rebuild = true}) {
+    _seekCommitTimer?.cancel();
+    _seekCommitTimer = null;
+    _seekFromPosition = null;
+    _watchTracker.onSeekCancel();
+    if (_tvPendingSeek != null || _dragSeekPosition != null) {
+      if (rebuild && mounted) {
+        setState(() {
+          _tvPendingSeek = null;
+          _dragSeekPosition = null;
+        });
+      } else {
+        _tvPendingSeek = null;
+        _dragSeekPosition = null;
+      }
+    }
+  }
+
   void _handleFatalPlaybackError(String err) {
     final trimmed = err.trim();
     if (!mounted || _isExiting || _isAutoRetrying || _error != null || trimmed.isEmpty) return;
@@ -545,6 +565,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_autoRetryCount < 1) {
       _autoRetryCount++;
       _isAutoRetrying = true;
+      _cancelPendingSeek(rebuild: false);
       _watchTracker.onStreamReloadStart();
       final retryGen = _loadGeneration;
       LogService.instance.log(
@@ -571,6 +592,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     LogService.instance.log('[MYOU_PLAYER] Fatal open error after retry; showing error overlay: $trimmed');
     _loadGeneration++;
     _controlsHideTimer?.cancel();
+    _cancelPendingSeek(rebuild: false);
     _clearVideoReenableCover();
     _setWakelock(false);
     _watchTracker.onPlayingChanged(false);
@@ -604,6 +626,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     _loadStartAnchor = startAt ?? Duration.zero;
     _firstPostLoadPosition = null;
+    _cancelPendingSeek(rebuild: false);
     _clearVideoReenableCover();
     if (!isAutoRetry) {
       _autoRetryCount = 0;
@@ -781,6 +804,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _tvSeekBy(int deltaSeconds) {
+    if (_loading || _error != null || _isExiting) return;
     if (_tvPendingSeek == null) {
       _seekFromPosition = _position;
       _watchTracker.onSeekStart();
@@ -798,7 +822,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _seekCommitTimer?.cancel();
     _seekCommitTimer = Timer(const Duration(milliseconds: 250), () async {
       final commitTarget = _tvPendingSeek;
-      if (commitTarget == null) return;
+      if (commitTarget == null || _loading || _error != null || _isExiting) {
+        _cancelPendingSeek();
+        return;
+      }
       final fromPos = _seekFromPosition ?? _position;
       _seekFromPosition = null;
       await _backend.seek(commitTarget);
@@ -1847,6 +1874,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     required bool compact,
   }) {
     final progress = (effectivePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
+    final canSeek = !_loading && _error == null;
 
     return Positioned(
       left: 0,
@@ -1951,27 +1979,37 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                             value: effectivePos.inMilliseconds.toDouble().clamp(0, totalMs.toDouble()),
                             min: 0,
                             max: totalMs.toDouble(),
-                            onChangeStart: (v) {
-                              _controlsHideTimer?.cancel();
-                              _seekFromPosition = _position;
-                              _watchTracker.onSeekStart();
-                              setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                            },
-                            onChanged: (v) {
-                              setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                            },
-                            onChangeEnd: (v) async {
-                              final target = Duration(milliseconds: v.round());
-                              final fromPos = _seekFromPosition ?? _position;
-                              _seekFromPosition = null;
-                              setState(() {
-                                _position = target;
-                                _dragSeekPosition = null;
-                              });
-                              await _backend.seek(target);
-                              _watchTracker.onSeekCommit(fromPos, target);
-                              _scheduleControlsAutoHide();
-                            },
+                            onChangeStart: !canSeek
+                                ? null
+                                : (v) {
+                                    _controlsHideTimer?.cancel();
+                                    _seekFromPosition = _position;
+                                    _watchTracker.onSeekStart();
+                                    setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+                                  },
+                            onChanged: !canSeek
+                                ? null
+                                : (v) {
+                                    setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+                                  },
+                            onChangeEnd: !canSeek
+                                ? null
+                                : (v) async {
+                                    if (_loading || _error != null || _isExiting) {
+                                      _cancelPendingSeek();
+                                      return;
+                                    }
+                                    final target = Duration(milliseconds: v.round());
+                                    final fromPos = _seekFromPosition ?? _position;
+                                    _seekFromPosition = null;
+                                    setState(() {
+                                      _position = target;
+                                      _dragSeekPosition = null;
+                                    });
+                                    await _backend.seek(target);
+                                    _watchTracker.onSeekCommit(fromPos, target);
+                                    _scheduleControlsAutoHide();
+                                  },
                           ),
                         ),
                       ),

@@ -207,6 +207,14 @@ class WatchProgressTracker {
     _stopHeartbeat();
   }
 
+  void onSeekCancel() {
+    if (!_seeking) return;
+    _seeking = false;
+    if (_isActivelyPlaying && _started && !_ended && !_exited && !_reloading && !_disposed) {
+      _startHeartbeat();
+    }
+  }
+
   void onSeekCommit(Duration from, Duration to) {
     _seeking = false;
     final safeFrom = from < Duration.zero ? Duration.zero : from;
