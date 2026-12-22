@@ -10,21 +10,26 @@ class AppSettingsService extends ChangeNotifier {
   static const int defaultWifiMaxVideoHeight = 720;
   static const int defaultCellularMaxVideoHeight = 480;
   static const int defaultMaxVideoHeight = defaultWifiMaxVideoHeight;
+  static const bool defaultShowPlayerDiagnostics = false;
 
   static const String _wifiMaxVideoHeightKey = 'myou_max_video_height';
   static const String _cellularMaxVideoHeightKey = 'myou_cellular_max_video_height';
+  static const String _showPlayerDiagnosticsKey = 'myou_show_player_diagnostics';
   static const List<int?> resolutionOptions = [null, 2160, 1440, 1080, 720, 480, 360];
 
   int? _wifiMaxVideoHeight;
   int? _cellularMaxVideoHeight;
+  bool _showPlayerDiagnostics;
   final Future<NetworkTransport> Function() _networkTransportDetector;
 
   AppSettingsService({
     int? initialMaxVideoHeight = defaultWifiMaxVideoHeight,
     int? initialCellularMaxVideoHeight = defaultCellularMaxVideoHeight,
+    bool initialShowPlayerDiagnostics = defaultShowPlayerDiagnostics,
     Future<NetworkTransport> Function()? networkTransportDetector,
   })  : _wifiMaxVideoHeight = initialMaxVideoHeight,
         _cellularMaxVideoHeight = initialCellularMaxVideoHeight,
+        _showPlayerDiagnostics = initialShowPlayerDiagnostics,
         _networkTransportDetector =
             networkTransportDetector ?? DeviceModeService.detectNetworkTransport;
 
@@ -36,6 +41,9 @@ class AppSettingsService extends ChangeNotifier {
 
   /// Maximum preferred video height on Cellular in pixels, or `null` for Best available.
   int? get cellularMaxVideoHeight => _cellularMaxVideoHeight;
+
+  /// Whether to show the live decoder/pipeline diagnostics badge over the video player.
+  bool get showPlayerDiagnostics => _showPlayerDiagnostics;
 
   static String labelForMaxHeight(int? height) {
     if (height == null) return 'Best available';
@@ -69,6 +77,13 @@ class AppSettingsService extends ChangeNotifier {
         }
       }
     }
+    if (prefs.containsKey(_showPlayerDiagnosticsKey)) {
+      final stored = prefs.getBool(_showPlayerDiagnosticsKey);
+      if (stored != null && stored != _showPlayerDiagnostics) {
+        _showPlayerDiagnostics = stored;
+        changed = true;
+      }
+    }
     if (changed) notifyListeners();
   }
 
@@ -89,6 +104,14 @@ class AppSettingsService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_cellularMaxVideoHeightKey, normalized ?? 0);
     LogService.instance.log('[SETTINGS] cellularMaxVideoHeight=${labelForMaxHeight(normalized)}');
+    notifyListeners();
+  }
+
+  Future<void> setShowPlayerDiagnostics(bool enabled) async {
+    _showPlayerDiagnostics = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_showPlayerDiagnosticsKey, enabled);
+    LogService.instance.log('[SETTINGS] showPlayerDiagnostics=$enabled');
     notifyListeners();
   }
 

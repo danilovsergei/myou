@@ -145,6 +145,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   selectHeight: (s) => s.cellularMaxVideoHeight,
                   onSelect: (height) => widget.settingsService.setCellularMaxVideoHeight(height),
                 ),
+                const SizedBox(height: 16),
+                _buildDiagnosticsCard(),
               ],
             ),
           ),
@@ -470,6 +472,106 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: rowContent,
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildDiagnosticsCard() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF18181F),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.speed_outlined, color: Colors.white70, size: 20),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Player Diagnostics',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Show live codec, hardware decoder, video output pipeline, and dropped frame counts over the video player.',
+            style: TextStyle(color: Colors.grey[400], fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          AnimatedBuilder(
+            animation: widget.settingsService,
+            builder: (_, _) {
+              final enabled = widget.settingsService.showPlayerDiagnostics;
+              final toggleRow = Semantics(
+                toggled: enabled,
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'On-screen diagnostics overlay',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    IgnorePointer(
+                      child: Switch(
+                        value: enabled,
+                        activeThumbColor: const Color(0xFFFF0033),
+                        onChanged: (_) {},
+                      ),
+                    ),
+                  ],
+                ),
+              );
+
+              if (widget.isTv) {
+                return TvFocusable(
+                  key: const Key('settings_show_diagnostics_toggle'),
+                  normalBackgroundColor: const Color(0xFF121218),
+                  normalBorderColor: enabled ? const Color(0xFFFF0033) : Colors.white12,
+                  focusedBackgroundColor: const Color(0xFF163554),
+                  focusedBorderColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  onTap: () => widget.settingsService.setShowPlayerDiagnostics(!enabled),
+                  child: toggleRow,
+                );
+              }
+
+              return Material(
+                color: const Color(0xFF121218),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  side: BorderSide(
+                    color: enabled ? const Color(0xFFFF0033) : Colors.white12,
+                  ),
+                ),
+                child: InkWell(
+                  key: const Key('settings_show_diagnostics_toggle'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => widget.settingsService.setShowPlayerDiagnostics(!enabled),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    child: toggleRow,
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
       ),
     );
   }

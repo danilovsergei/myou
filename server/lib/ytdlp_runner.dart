@@ -111,18 +111,28 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
     ];
   }
 
-  /// Omits cookies by default because cookieless extraction yields fuller format sets;
-  /// passes browser cookies only when [browserForCookies] is supplied as a fallback.
+  static const String cookielessPlayerClient = 'visionos';
+
+  /// Uses `player_client=visionos` when cookieless to avoid YouTube's pre-roll ad
+  /// 403 gate on `tv_samsung`/`tv_downgraded`; falls back to default clients when
+  /// [browserForCookies] is supplied (e.g. age-restricted/members-only videos).
   static List<String> buildManifestArgs(
     String videoId, {
     String? denoPath,
     String? browserForCookies,
+    String? playerClient,
   }) {
+    final hasCookies = browserForCookies != null && browserForCookies.isNotEmpty;
+    final effectiveClient = playerClient ?? (hasCookies ? '' : cookielessPlayerClient);
     return [
       if (denoPath != null && denoPath.isNotEmpty) ...['--js-runtimes', 'deno:$denoPath'],
-      if (browserForCookies != null && browserForCookies.isNotEmpty) ...[
+      if (hasCookies) ...[
         '--cookies-from-browser',
         browserForCookies,
+      ],
+      if (effectiveClient.isNotEmpty) ...[
+        '--extractor-args',
+        'youtube:player_client=$effectiveClient',
       ],
       '-j',
       '--no-warnings',
@@ -318,6 +328,17 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
       final formats = decoded['formats'];
       if (formats is! List || formats.isEmpty) {
         return (null, 'empty formats list');
+      }
+      final hasPlayable = formats.any((f) {
+        if (f is! Map) return false;
+        final url = (f['url'] ?? '').toString();
+        if (url.isEmpty) return false;
+        final ext = (f['ext'] ?? '').toString().toLowerCase();
+        final proto = (f['protocol'] ?? '').toString().toLowerCase();
+        return ext != 'mhtml' && proto != 'mhtml';
+      });
+      if (!hasPlayable) {
+        return (null, 'no playable formats (storyboard only)');
       }
       return (decoded, null);
     } catch (e) {

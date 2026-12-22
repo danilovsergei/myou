@@ -231,7 +231,7 @@ void main() {
     backend.onSurfaceCreatedCb?.call(99);
     await tester.pump();
 
-    expect(backend.props, ['android-surface-size=1920x1080', 'wid=99', 'vo=gpu']);
+    expect(backend.props, ['android-surface-size=1920x1080', 'wid=99', 'vo=mediacodec_embed']);
     expect(find.byKey(const Key('player_loading_cover')), findsNothing);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -284,7 +284,7 @@ void main() {
       'android-surface-size=1920x1080',
       'wid=99',
       'vid=auto',
-      'vo=gpu',
+      'vo=mediacodec_embed',
     ]);
     expect(find.byKey(const Key('player_loading_cover')), findsOneWidget);
 

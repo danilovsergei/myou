@@ -16,6 +16,7 @@ import '../ui/channel_screen.dart';
 import '../ui/diagnostics_screen.dart';
 import '../ui/related_videos_widgets.dart';
 import '../ui/tv_focusable.dart';
+import 'android_playback_pipeline.dart';
 import 'player_backend.dart';
 import 'player_lifecycle_coordinator.dart';
 import 'watch_progress_tracker.dart';
@@ -74,6 +75,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   StreamSubscription<String>? _errorSub;
   StreamSubscription<String>? _mediaCommandSub;
   StreamSubscription<bool>? _firstFrameSub;
+  StreamSubscription<double>? _aspectRatioSub;
+  StreamSubscription<({String prefix, String text})>? _mpvLogSub;
 
   Timer? _controlsHideTimer;
   Timer? _seekCommitTimer;
@@ -81,6 +84,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Timer? _videoReenableCoverTimer;
 
   final GlobalKey _videoViewKey = GlobalKey();
+  bool _directSurfaceFallbackActive = false;
+  double _videoAspectRatio = 16 / 9;
+  String? _activeHwdec;
+  String? _activeVo;
+  String? _activeVideoCodec;
+  int _droppedFrames = 0;
 
   List<VideoStreamOption> _streams = const [];
   List<AudioTrackOption> _audioTracks = const [];
@@ -136,6 +145,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  bool get _isAndroid => widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid && _ownsBackend);
+
+  AndroidPlaybackPipeline get _effectiveAndroidPipeline =>
+      _directSurfaceFallbackActive
+          ? AndroidPlaybackPipeline.gpuCopy
+          : AndroidPlaybackPipeline.directSurface;
+
   @override
   void initState() {
     super.initState();
@@ -174,9 +190,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
 
     _lifecycleCoordinator = PlayerLifecycleCoordinator(
-      isAndroidProvider: () => widget.isAndroidOverride ?? (!kIsWeb && Platform.isAndroid && _ownsBackend),
+      isAndroidProvider: () => _isAndroid,
       isPlayingProvider: () => _backend.isPlaying,
       allowBackgroundAudio: !widget.isTv,
+      pipelineProvider: () => _effectiveAndroidPipeline,
       setProperty: _backend.setProperty,
       pausePlayer: _backend.pause,
       onSetScreenWakelock: _setWakelock,
@@ -184,6 +201,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       onWillReenableVideo: _handleWillReenableVideo,
       logger: (m) => LogService.instance.log('[LIFECYCLE] $m'),
     );
+
+    if (_backend is DiagnosticsAwarePlayerBackend && _isAndroid) {
+      (_backend as DiagnosticsAwarePlayerBackend).setAndroidHwdec(_effectiveAndroidPipeline.hwdec);
+    }
 
     _bindStreams();
     _loadAndPlay(startAt: hasInitialPos ? initialPos : null);
@@ -306,6 +327,78 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     } catch (_) {}
   }
 
+  Future<void> _triggerDirectSurfaceFallback({required String reason}) async {
+    if (!_isAndroid || _directSurfaceFallbackActive || !mounted || _isExiting) return;
+    _directSurfaceFallbackActive = true;
+    LogService.instance.log(
+      '[PIPELINE_FALLBACK] Falling back from mediacodec_embed to gpu/mediacodec-copy: $reason',
+    );
+    if (_backend is DiagnosticsAwarePlayerBackend) {
+      (_backend as DiagnosticsAwarePlayerBackend).setAndroidHwdec(
+        AndroidPlaybackPipeline.gpuCopy.hwdec,
+      );
+    }
+    final shouldReopen = (_loading || _awaitingFirstFrame || _error != null) &&
+        _selectedStream != null &&
+        !_isAutoRetrying;
+    if (shouldReopen) {
+      _autoRetryTimer?.cancel();
+      _isAutoRetrying = true;
+      final fallbackGen = ++_loadGeneration;
+      final resumePos = _position > Duration.zero
+          ? _position
+          : (_loadStartAnchor > Duration.zero ? _loadStartAnchor : null);
+      await _lifecycleCoordinator.reapplyPipeline();
+      if (!mounted || _isExiting || _loadGeneration != fallbackGen) {
+        if (_loadGeneration == fallbackGen) _isAutoRetrying = false;
+        return;
+      }
+      unawaited(
+        _loadAndPlay(
+          overrideStream: _selectedStream,
+          startAt: resumePos,
+          isAutoRetry: true,
+        ),
+      );
+      return;
+    }
+    await _lifecycleCoordinator.reapplyPipeline();
+    await _refreshLiveDiagnostics(logSummary: true);
+  }
+
+  Future<void> _refreshLiveDiagnostics({bool logSummary = false}) async {
+    if (!mounted || _isExiting || _backend is! DiagnosticsAwarePlayerBackend) return;
+    final diag = _backend as DiagnosticsAwarePlayerBackend;
+    final rawHwdec = (await diag.getProperty('hwdec-current'))?.trim();
+    final rawVo = (await diag.getProperty('current-vo'))?.trim();
+    final rawCodec = (await diag.getProperty('video-codec'))?.trim();
+    var parsedDrops = 0;
+    for (final prop in const ['vo-drop-frame-count', 'frame-drop-count']) {
+      final val = (await diag.getProperty(prop))?.trim();
+      final parsed = int.tryParse(val ?? '') ?? 0;
+      if (parsed > parsedDrops) parsedDrops = parsed;
+    }
+    if (!mounted || _isExiting) return;
+    final changed = _activeHwdec != rawHwdec ||
+        _activeVo != rawVo ||
+        _activeVideoCodec != rawCodec ||
+        _droppedFrames != parsedDrops;
+    if (changed) {
+      setState(() {
+        _activeHwdec = rawHwdec;
+        _activeVo = rawVo;
+        _activeVideoCodec = rawCodec;
+        _droppedFrames = parsedDrops;
+      });
+    }
+    if (logSummary || changed) {
+      final suffix = _isAndroid ? ' (configured=${_effectiveAndroidPipeline.id})' : '';
+      LogService.instance.log(
+        '[HARDWARE_ACCELERATION] Active pipeline: vo=${rawVo ?? ''}, hwdec=${rawHwdec ?? ''}, codec=${rawCodec ?? ''}, drops=$parsedDrops$suffix',
+      );
+    }
+  }
+
   void _bindStreams() {
     _playingSub = _backend.playingStream.listen((playing) {
       if (!mounted || _isExiting || _error != null) return;
@@ -317,6 +410,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           _setWakelock(true);
         }
       } else {
+        unawaited(_refreshLiveDiagnostics());
         _controlsHideTimer?.cancel();
         _setWakelock(false);
       }
@@ -364,11 +458,34 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           LogService.instance.log('[MYOU_PLAYER] First frame ready (pos=${_position.inMilliseconds}ms)');
           _clearVideoReenableCover();
           setState(() => _awaitingFirstFrame = false);
+          unawaited(_refreshLiveDiagnostics(logSummary: true));
         } else if (!ready && !_awaitingFirstFrame) {
           setState(() {
             _firstPostLoadPosition = null;
             _awaitingFirstFrame = true;
           });
+        }
+      });
+    }
+
+    if (_backend is DiagnosticsAwarePlayerBackend) {
+      final diag = _backend as DiagnosticsAwarePlayerBackend;
+      _aspectRatioSub = diag.aspectRatioStream.listen((ratio) {
+        if (!mounted || _isExiting) return;
+        if ((ratio - _videoAspectRatio).abs() > 0.005) {
+          setState(() => _videoAspectRatio = ratio);
+        }
+      });
+      _mpvLogSub = diag.mpvLogStream.listen((event) {
+        if (!mounted || _isExiting) return;
+        if (_isAndroid &&
+            _effectiveAndroidPipeline.supportsAutomaticFallback &&
+            AndroidPlaybackPipeline.isDirectSurfaceFailureLog(event.prefix, event.text)) {
+          unawaited(
+            _triggerDirectSurfaceFallback(reason: '${event.prefix}: ${event.text.trim()}'),
+          );
+        } else if (event.prefix == 'cplayer' && _isFatalOpenError(event.text)) {
+          _handleFatalPlaybackError(event.text.trim());
         }
       });
     }
@@ -391,48 +508,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (!mounted || _isExiting || err.trim().isEmpty) return;
       LogService.instance.log('[MYOU_PLAYER] errorStream: $err');
       if (!_isFatalOpenError(err)) return;
-      if (_isAutoRetrying || _error != null) return;
-
-      if (_autoRetryCount < 1) {
-        _autoRetryCount++;
-        _isAutoRetrying = true;
-        _watchTracker.onStreamReloadStart();
-        final retryGen = _loadGeneration;
-        LogService.instance.log(
-          '[MYOU_PLAYER] Fatal open error; scheduling auto-retry '
-          '$_autoRetryCount/1 in ${widget.errorRetryDelay.inMilliseconds}ms',
-        );
-        _clearVideoReenableCover();
-        setState(() {
-          _loading = true;
-          _buffering = false;
-          _awaitingFirstFrame = _tracksFirstFrame;
-        });
-        _autoRetryTimer = Timer(widget.errorRetryDelay, () {
-          if (!mounted || _isExiting || retryGen != _loadGeneration) return;
-          _loadAndPlay(
-            overrideStream: _selectedStream,
-            startAt: _position > Duration.zero ? _position : null,
-            isAutoRetry: true,
-          );
-        });
-        return;
-      }
-
-      LogService.instance.log('[MYOU_PLAYER] Fatal open error after retry; showing error overlay: $err');
-      _loadGeneration++;
-      _controlsHideTimer?.cancel();
-      _clearVideoReenableCover();
-      _setWakelock(false);
-      _watchTracker.onPlayingChanged(false);
-      _watchTracker.onStreamReloadEnd(_position);
-      setState(() {
-        _loading = false;
-        _buffering = false;
-        _awaitingFirstFrame = false;
-        _isPlaying = false;
-        _error = err;
-      });
+      _handleFatalPlaybackError(err);
     });
 
     _mediaCommandSub = _mediaBridge.commands.listen((cmd) async {
@@ -462,19 +538,53 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
-  static bool _isFatalOpenError(String err) {
-    final lower = err.toLowerCase();
-    return lower.contains('failed to open') ||
-        lower.contains('could not open') ||
-        lower.contains('can not open external file') ||
-        lower.contains('http error 403') ||
-        lower.contains('http error 404') ||
-        lower.contains('http error 410') ||
-        lower.contains('http error 5') ||
-        lower.contains('unrecognized file format') ||
-        lower.contains('failed to recognize file format') ||
-        lower.contains('no video or audio streams selected');
+  void _handleFatalPlaybackError(String err) {
+    final trimmed = err.trim();
+    if (!mounted || _isExiting || _isAutoRetrying || _error != null || trimmed.isEmpty) return;
+
+    if (_autoRetryCount < 1) {
+      _autoRetryCount++;
+      _isAutoRetrying = true;
+      _watchTracker.onStreamReloadStart();
+      final retryGen = _loadGeneration;
+      LogService.instance.log(
+        '[MYOU_PLAYER] Fatal open error; scheduling auto-retry '
+        '$_autoRetryCount/1 in ${widget.errorRetryDelay.inMilliseconds}ms',
+      );
+      _clearVideoReenableCover();
+      setState(() {
+        _loading = true;
+        _buffering = false;
+        _awaitingFirstFrame = _tracksFirstFrame;
+      });
+      _autoRetryTimer = Timer(widget.errorRetryDelay, () {
+        if (!mounted || _isExiting || retryGen != _loadGeneration) return;
+        _loadAndPlay(
+          overrideStream: _selectedStream,
+          startAt: _position > Duration.zero ? _position : null,
+          isAutoRetry: true,
+        );
+      });
+      return;
+    }
+
+    LogService.instance.log('[MYOU_PLAYER] Fatal open error after retry; showing error overlay: $trimmed');
+    _loadGeneration++;
+    _controlsHideTimer?.cancel();
+    _clearVideoReenableCover();
+    _setWakelock(false);
+    _watchTracker.onPlayingChanged(false);
+    _watchTracker.onStreamReloadEnd(_position);
+    setState(() {
+      _loading = false;
+      _buffering = false;
+      _awaitingFirstFrame = false;
+      _isPlaying = false;
+      _error = trimmed;
+    });
   }
+
+  static bool _isFatalOpenError(String err) => isFatalMpvOpenError(err);
 
   bool _shouldAbortLoad(int gen) =>
       !mounted || _isExiting || gen != _loadGeneration || _isAutoRetrying || _error != null;
@@ -580,7 +690,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         '[MYOU_PLAYER] selected ${chosen.height}p (itag=${chosen.formatId}, hasAudio=${chosen.hasAudio}) url=${chosen.url}',
       );
 
-      await _lifecycleCoordinator.ensureSurfaceAttached();
+      await _lifecycleCoordinator.waitForSurfaceAttached();
       if (_shouldAbortLoad(gen)) return;
 
       await _backend.open(chosen.url, start: startAt);
@@ -608,6 +718,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
       await _backend.play();
       LogService.instance.log('[MYOU_PLAYER] play() call completed');
+      unawaited(_refreshLiveDiagnostics(logSummary: true));
 
       if (_shouldAbortLoad(gen)) return;
       _watchTracker.onStreamReloadEnd(startAt ?? _position);
@@ -658,6 +769,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _toggleControls() {
     setState(() => _showControls = !_showControls);
     if (_showControls) {
+      unawaited(_refreshLiveDiagnostics());
       _scheduleControlsAutoHide();
     }
   }
@@ -965,6 +1077,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _errorSub?.cancel();
     _mediaCommandSub?.cancel();
     _firstFrameSub?.cancel();
+    _aspectRatioSub?.cancel();
+    _mpvLogSub?.cancel();
     _rootFocusNode.dispose();
     _backButtonFocusNode.dispose();
     _logsButtonFocusNode.dispose();
@@ -1153,37 +1267,141 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     required int totalMs,
     required bool compact,
   }) {
-    return AspectRatio(
-      aspectRatio: 16 / 9,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          KeyedSubtree(
-            key: _videoViewKey,
-            child: _backend.buildVideoView(
-              onSurfaceCreated: _lifecycleCoordinator.onSurfaceCreated,
-              onSurfaceChanged: _lifecycleCoordinator.onSurfaceChanged,
-              onSurfaceDestroyed: _lifecycleCoordinator.onSurfaceDestroyed,
+    final stack = Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(
+          color: Colors.black,
+          child: Center(
+            child: AspectRatio(
+              key: const Key('android_video_aspect_ratio'),
+              aspectRatio: _videoAspectRatio,
+              child: KeyedSubtree(
+                key: _videoViewKey,
+                child: _backend.buildVideoView(
+                  onSurfaceCreated: _lifecycleCoordinator.onSurfaceCreated,
+                  onSurfaceChanged: _lifecycleCoordinator.onSurfaceChanged,
+                  onSurfaceDestroyed: _lifecycleCoordinator.onSurfaceDestroyed,
+                ),
+              ),
             ),
           ),
-          if (showLoadingCover) _buildLoadingThumbnailCover(),
-          if (!showLoadingCover && _buffering && _error == null)
-            const Center(
-              child: CircularProgressIndicator(color: Color(0xFFFF0033)),
-            ),
-          if (compact && _error != null) _buildErrorOverlay(compact: true),
-          if (compact && controlsVisible && _error == null) ...[
-            _buildTopBar(showLoadingCover: showLoadingCover, compact: true),
-            if (!showLoadingCover) _buildCenterPlayButton(),
-            _buildBottomProgressBar(
-              effectivePos: effectivePos,
-              totalMs: totalMs,
-              showLoadingCover: showLoadingCover,
-              compact: true,
-            ),
-          ],
+        ),
+        if (showLoadingCover) _buildLoadingThumbnailCover(),
+        if (!showLoadingCover && _buffering && _error == null)
+          const Center(
+            child: CircularProgressIndicator(color: Color(0xFFFF0033)),
+          ),
+        if (widget.settingsService != null)
+          _buildDiagnosticsPill(compact: compact, controlsVisible: controlsVisible),
+        if (compact && _error != null) _buildErrorOverlay(compact: true),
+        if (compact && controlsVisible && _error == null) ...[
+          _buildTopBar(showLoadingCover: showLoadingCover, compact: true),
+          if (!showLoadingCover) _buildCenterPlayButton(),
+          _buildBottomProgressBar(
+            effectivePos: effectivePos,
+            totalMs: totalMs,
+            showLoadingCover: showLoadingCover,
+            compact: true,
+          ),
         ],
-      ),
+      ],
+    );
+    if (compact) {
+      return AspectRatio(aspectRatio: 16 / 9, child: stack);
+    }
+    return stack;
+  }
+
+  Widget _buildDiagnosticsPill({
+    required bool compact,
+    required bool controlsVisible,
+  }) {
+    final settings = widget.settingsService!;
+    return AnimatedBuilder(
+      animation: settings,
+      builder: (context, _) {
+        if (!settings.showPlayerDiagnostics || _error != null) {
+          return const SizedBox.shrink();
+        }
+        final videoHeight = _backend is DiagnosticsAwarePlayerBackend
+            ? (_backend as DiagnosticsAwarePlayerBackend).videoHeight
+            : null;
+        final h = (videoHeight != null && videoHeight > 0)
+            ? videoHeight
+            : _selectedStream?.height;
+        final badge = AndroidPlaybackPipeline.formatDiagnosticsBadge(
+          configuredPipeline: _effectiveAndroidPipeline,
+          hwdecCurrent: _activeHwdec,
+          currentVo: _activeVo,
+          videoCodec: _activeVideoCodec,
+          droppedFrames: _droppedFrames,
+          isAndroid: _isAndroid,
+        );
+        final topInset = compact
+            ? (controlsVisible ? 52.0 : 8.0)
+            : MediaQuery.paddingOf(context).top + (controlsVisible ? 64.0 : 16.0);
+        Text diagText(String text, Color color, {FontWeight weight = FontWeight.normal}) => Text(
+              text,
+              style: TextStyle(
+                color: color,
+                fontWeight: weight,
+                fontSize: 11,
+                fontFamily: 'monospace',
+              ),
+            );
+        final segments = <Widget>[
+          if (h != null && h > 0)
+            diagText('${h}p', Colors.white, weight: FontWeight.bold),
+          diagText(badge.codecLabel, Colors.white70, weight: FontWeight.bold),
+          diagText(
+            badge.decoderLabel,
+            badge.decoderLabel == 'SW' ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
+            weight: FontWeight.bold,
+          ),
+          diagText(badge.voLabel, Colors.grey[300]!),
+          diagText(badge.dropsLabel, Colors.grey[400]!),
+        ];
+        final children = <Widget>[];
+        for (var i = 0; i < segments.length; i++) {
+          if (i > 0) {
+            children.add(const SizedBox(width: 6));
+            children.add(Text('•', style: TextStyle(color: Colors.grey[500], fontSize: 11)));
+            children.add(const SizedBox(width: 6));
+          }
+          children.add(segments[i]);
+        }
+        return Positioned(
+          top: topInset,
+          left: compact ? 8 : 16,
+          right: compact ? 8 : 16,
+          child: IgnorePointer(
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: Container(
+                key: const Key('player_diagnostics_pill'),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 8 : 10,
+                  vertical: compact ? 4 : 5,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: children,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
