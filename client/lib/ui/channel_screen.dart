@@ -41,14 +41,168 @@ class ChannelScreen extends StatefulWidget {
 }
 
 class _ChannelScreenState extends State<ChannelScreen> {
+  static final RegExp _ucChannelIdRegex = RegExp(r'^UC[A-Za-z0-9_-]{2,62}$');
+
   ChannelVideosData? _data;
   bool _loading = true;
   String? _error;
+
+  ChannelSubscriptionInfo? _subscriptionInfo;
+  String _subscriptionChannelId = '';
+  bool _subscriptionUpdating = false;
+  int _subscriptionFetchSeq = 0;
 
   @override
   void initState() {
     super.initState();
     _loadVideos();
+    final initialId = widget.channelId.trim();
+    if (_ucChannelIdRegex.hasMatch(initialId)) {
+      _loadSubscriptionStatus(initialId);
+    }
+  }
+
+  Future<void> _loadSubscriptionStatus(String channelId, {bool refresh = false}) async {
+    final trimmed = channelId.trim();
+    if (!_ucChannelIdRegex.hasMatch(trimmed)) return;
+    _subscriptionChannelId = trimmed;
+    final seq = ++_subscriptionFetchSeq;
+    try {
+      final info = await widget.proxyClient.fetchChannelSubscriptionStatus(
+        trimmed,
+        refresh: refresh,
+      );
+      if (!mounted || seq != _subscriptionFetchSeq || _subscriptionUpdating) {
+        return;
+      }
+      setState(() {
+        _subscriptionInfo = info;
+      });
+    } catch (_) {
+      // Leave previous subscription state unchanged on failed lookups so channel browsing works.
+    }
+  }
+
+  Future<bool> _confirmUnsubscribe(String channelName) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        final message = 'You will no longer see new uploads from $channelName in Subscriptions.';
+        final actions = widget.isTv
+            ? [
+                TvFocusable(
+                  key: const Key('unsubscribe_cancel_button'),
+                  autoFocus: true,
+                  borderRadius: BorderRadius.circular(20),
+                  normalBackgroundColor: const Color(0xFF282834),
+                  focusedBackgroundColor: const Color(0xFF3A3A48),
+                  focusedBorderColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  onTap: () => Navigator.of(dialogContext).pop(false),
+                  child: const Text(
+                    'Cancel',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TvFocusable(
+                  key: const Key('unsubscribe_confirm_button'),
+                  borderRadius: BorderRadius.circular(20),
+                  normalBackgroundColor: const Color(0xFFFF0033),
+                  focusedBackgroundColor: const Color(0xFFFF1A47),
+                  focusedBorderColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  onTap: () => Navigator.of(dialogContext).pop(true),
+                  child: const Text(
+                    'Unsubscribe',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ]
+            : [
+                TextButton(
+                  key: const Key('unsubscribe_cancel_button'),
+                  onPressed: () => Navigator.of(dialogContext).pop(false),
+                  child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
+                ),
+                TextButton(
+                  key: const Key('unsubscribe_confirm_button'),
+                  onPressed: () => Navigator.of(dialogContext).pop(true),
+                  child: const Text(
+                    'Unsubscribe',
+                    style: TextStyle(color: Color(0xFFFF5252), fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ];
+        return AlertDialog(
+          backgroundColor: const Color(0xFF1A1A22),
+          title: Text(
+            'Unsubscribe from $channelName?',
+            style: const TextStyle(color: Colors.white),
+          ),
+          content: Text(message, style: TextStyle(color: Colors.grey[300])),
+          actions: actions,
+        );
+      },
+    );
+    return result == true;
+  }
+
+  Future<void> _onSubscribePressed(String channelName) async {
+    var current = _subscriptionInfo;
+    if (current == null ||
+        !current.authenticated ||
+        _subscriptionUpdating ||
+        _subscriptionChannelId.isEmpty) {
+      return;
+    }
+
+    final targetSubscribed = !current.subscribed;
+    if (!targetSubscribed) {
+      final confirmed = await _confirmUnsubscribe(channelName);
+      if (!mounted || !confirmed || _subscriptionUpdating) return;
+      current = _subscriptionInfo;
+      if (current == null || !current.authenticated || !current.subscribed) {
+        return;
+      }
+    }
+
+    final previous = current;
+    _subscriptionFetchSeq++;
+    setState(() {
+      _subscriptionUpdating = true;
+      _subscriptionInfo = previous.copyWith(subscribed: targetSubscribed);
+    });
+
+    final resolvedName = _data?.channelName.isNotEmpty == true
+        ? _data!.channelName
+        : widget.initialChannelName.trim();
+    try {
+      await widget.proxyClient.setChannelSubscription(
+        channelId: _subscriptionChannelId,
+        subscribed: targetSubscribed,
+        channelName: resolvedName,
+        avatarUrl: _data?.avatarUrl ?? '',
+      );
+      if (!mounted) return;
+      setState(() => _subscriptionUpdating = false);
+      final feedback = targetSubscribed
+          ? 'Subscribed to $channelName'
+          : 'Unsubscribed from $channelName';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(feedback)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _subscriptionUpdating = false;
+        _subscriptionInfo = previous;
+      });
+      final actionLabel = targetSubscribed ? 'subscribe' : 'unsubscribe';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('Failed to $actionLabel: $e')));
+    }
   }
 
   Future<void> _loadVideos({bool refresh = false}) async {
@@ -69,6 +223,11 @@ class _ChannelScreenState extends State<ChannelScreen> {
         _data = fetched;
         _loading = false;
       });
+      final canonicalId = fetched.channelId.trim();
+      if (_ucChannelIdRegex.hasMatch(canonicalId) &&
+          (_subscriptionChannelId != canonicalId || refresh)) {
+        _loadSubscriptionStatus(canonicalId, refresh: refresh);
+      }
     } catch (e) {
       if (!mounted) return;
       final message = e.toString();
@@ -216,7 +375,72 @@ class _ChannelScreenState extends State<ChannelScreen> {
               ],
             ),
           ),
+          if (_subscriptionInfo?.authenticated == true) ...[
+            const SizedBox(width: 12),
+            _buildSubscribeButton(channelName),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildSubscribeButton(String channelName) {
+    final isSubscribed = _subscriptionInfo?.subscribed == true;
+    final bgColor = isSubscribed ? const Color(0xFF27272F) : Colors.white;
+    final fgColor = isSubscribed ? Colors.white : const Color(0xFF0F0F0F);
+    final label = isSubscribed ? 'Subscribed' : 'Subscribe';
+    final content = Opacity(
+      opacity: _subscriptionUpdating ? 0.65 : 1.0,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (isSubscribed) ...[
+            Icon(Icons.check_rounded, color: fgColor, size: 17),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              color: fgColor,
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (widget.isTv) {
+      return TvFocusable(
+        key: const Key('channel_subscribe_button'),
+        borderRadius: BorderRadius.circular(20),
+        normalBackgroundColor: bgColor,
+        normalBorderColor: isSubscribed ? Colors.white24 : Colors.transparent,
+        focusedBackgroundColor: isSubscribed ? const Color(0xFF3A3A46) : const Color(0xFFEAEAEA),
+        focusedBorderColor: Colors.white,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        onTap: () => _onSubscribePressed(channelName),
+        child: content,
+      );
+    }
+
+    return Material(
+      color: bgColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: isSubscribed ? Colors.white24 : Colors.transparent),
+      ),
+      child: InkWell(
+        key: const Key('channel_subscribe_button'),
+        borderRadius: BorderRadius.circular(20),
+        onTap: _subscriptionUpdating ? null : () => _onSubscribePressed(channelName),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 40),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+            child: Center(widthFactor: 1.0, child: content),
+          ),
+        ),
       ),
     );
   }

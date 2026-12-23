@@ -644,6 +644,61 @@ class ProxyClient extends ChangeNotifier {
     return data;
   }
 
+  /// Fetches the authenticated user's subscription state for a canonical `UC...` channel ID.
+  Future<ChannelSubscriptionInfo> fetchChannelSubscriptionStatus(
+    String channelId, {
+    bool refresh = false,
+  }) async {
+    final encodedId = Uri.encodeComponent(channelId.trim());
+    final uri = Uri.parse('$_baseUrl/api/channel/$encodedId/subscription').replace(
+      queryParameters: refresh ? {'refresh': '1'} : null,
+    );
+    final resp = await _getWithFreshSocketRetry(
+      uri,
+      label: 'fetchChannelSubscriptionStatus($channelId)',
+    );
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log(
+        '[PROXY] fetchChannelSubscriptionStatus($channelId) HTTP ${resp.statusCode}: $err',
+      );
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    return ChannelSubscriptionInfo.fromJson(decoded);
+  }
+
+  /// Subscribes or unsubscribes the authenticated user from a canonical `UC...` channel ID.
+  Future<void> setChannelSubscription({
+    required String channelId,
+    required bool subscribed,
+    String channelName = '',
+    String avatarUrl = '',
+  }) async {
+    final encodedId = Uri.encodeComponent(channelId.trim());
+    final uri = Uri.parse('$_baseUrl/api/channel/$encodedId/subscription');
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'subscribed': subscribed,
+            if (channelName.isNotEmpty) 'channelName': channelName,
+            if (avatarUrl.isNotEmpty) 'avatarUrl': avatarUrl,
+          }),
+        )
+        .timeout(_initialRequestTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      final err = _extractError(resp.body);
+      LogService.instance.log(
+        '[PROXY] setChannelSubscription($channelId, subscribed=$subscribed) HTTP ${resp.statusCode}: $err',
+      );
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+  }
+
   /// Fetches related / "Up next" videos for [videoId] from `/api/related/<videoId>`.
   Future<List<RecommendedVideo>> fetchRelatedVideos(
     String videoId, {

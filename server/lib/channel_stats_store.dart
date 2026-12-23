@@ -268,6 +268,45 @@ class ChannelStatsStore {
     updatedAt = now ?? DateTime.now().toUtc();
   }
 
+  /// Updates the subscription status for a single channel (e.g. after a user
+  /// subscribes or unsubscribes on the Channel page).
+  void setChannelSubscribed({
+    required String channelId,
+    String name = '',
+    String avatarUrl = '',
+    required bool subscribed,
+    DateTime? now,
+  }) {
+    final trimmedId = channelId.trim();
+    if (trimmedId.isEmpty) return;
+    final sanitizedName = _sanitizeName(name);
+    var record = _byChannelId[trimmedId];
+    if (record == null && !subscribed && sanitizedName != null) {
+      final byName = _byLowerName[sanitizedName.toLowerCase()];
+      if (byName != null && byName.channelId.isEmpty) {
+        record = byName;
+      }
+    }
+    if (record == null && (!subscribed || sanitizedName == null)) {
+      return;
+    }
+    if (sanitizedName != null) {
+      record = _upsertRecord(
+        channelId: trimmedId,
+        name: sanitizedName,
+        avatarUrl: avatarUrl.trim(),
+      );
+    } else if (record != null && avatarUrl.trim().isNotEmpty) {
+      record.avatarUrl = avatarUrl.trim();
+    }
+    record!.isSubscribed = subscribed;
+    if (!subscribed) {
+      record.subscribedOrder = _unsetOrder;
+    }
+    updatedAt = now ?? DateTime.now().toUtc();
+    _evictPassiveOverflow();
+  }
+
   /// Records videos from `FEhistory` (newest-first), incrementing each channel's
   /// `watchCount` only once per distinct `video.id`.
   void recordWatchHistory(

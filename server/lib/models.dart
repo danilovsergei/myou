@@ -337,3 +337,31 @@ class VideoLikeInfo {
         'authenticated': authenticated,
       };
 }
+
+class ChannelSubscriptionInfo {
+  final String channelId;
+  final bool subscribed;
+  final bool authenticated;
+
+  const ChannelSubscriptionInfo({
+    required this.channelId,
+    this.subscribed = false,
+    this.authenticated = false,
+  });
+
+  ChannelSubscriptionInfo copyWith({
+    bool? subscribed,
+    bool? authenticated,
+  }) =>
+      ChannelSubscriptionInfo(
+        channelId: channelId,
+        subscribed: subscribed ?? this.subscribed,
+        authenticated: authenticated ?? this.authenticated,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'channelId': channelId,
+        'subscribed': subscribed,
+        'authenticated': authenticated,
+      };
+}

@@ -671,3 +671,33 @@ String formatRelativeUploadTime({
   final years = diff.inDays ~/ 365;
   return years == 1 ? '1 year ago' : '$years years ago';
 }
+
+class ChannelSubscriptionInfo {
+  final String channelId;
+  final bool subscribed;
+  final bool authenticated;
+
+  const ChannelSubscriptionInfo({
+    required this.channelId,
+    this.subscribed = false,
+    this.authenticated = false,
+  });
+
+  ChannelSubscriptionInfo copyWith({
+    bool? subscribed,
+    bool? authenticated,
+  }) =>
+      ChannelSubscriptionInfo(
+        channelId: channelId,
+        subscribed: subscribed ?? this.subscribed,
+        authenticated: authenticated ?? this.authenticated,
+      );
+
+  factory ChannelSubscriptionInfo.fromJson(Map<String, dynamic> json) {
+    return ChannelSubscriptionInfo(
+      channelId: (json['channelId'] ?? '').toString(),
+      subscribed: json['subscribed'] == true,
+      authenticated: json['authenticated'] == true,
+    );
+  }
+}

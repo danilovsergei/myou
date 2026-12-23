@@ -57,6 +57,16 @@ abstract interface class VideoFeedbackRunner {
   Future<void> submitVideoFeedback(String videoId, String action);
 }
 
+/// Interface for reading and updating a user's subscription state for a YouTube channel.
+abstract interface class ChannelSubscriptionRunner {
+  Future<ChannelSubscriptionInfo> fetchChannelSubscriptionStatus(
+    String channelId, {
+    bool forceRefresh = false,
+  });
+
+  Future<void> setChannelSubscription(String channelId, {required bool subscribed});
+}
+
 /// Cached YouTube cookie credentials held in server RAM only.
 class YouTubeCookieSnapshot {
   final String cookieHeader;
@@ -365,10 +375,22 @@ print(json.dumps({
 /// Fetches related ("Up Next") videos and authenticated browse feeds directly
 /// from YouTube Innertube APIs (`/youtubei/v1/next`, `/youtubei/v1/browse`).
 class InnertubeRelatedVideosFetcher
-    implements RelatedVideosRunner, VideoLikeRunner, VideoFeedbackRunner {
+    implements
+        RelatedVideosRunner,
+        VideoLikeRunner,
+        VideoFeedbackRunner,
+        ChannelSubscriptionRunner {
   static const String _origin = 'https://www.youtube.com';
   static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
   static const String _browseUrl = 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
+  static const String _subscribeUrl =
+      'https://www.youtube.com/youtubei/v1/subscription/subscribe?prettyPrint=false';
+  static const String _unsubscribeUrl =
+      'https://www.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false';
+  static const String _defaultSubscribeParams = 'EgIIAhgA';
+  static const String _defaultUnsubscribeParams = 'CgIIAhgA';
+  static const Duration _subscriptionInfoTtl = Duration(minutes: 2);
+  static const int _maxSubscriptionCacheEntries = 64;
   static const String _feedbackUrl =
       'https://www.youtube.com/youtubei/v1/feedback?prettyPrint=false';
   static const Set<String> validFeedbackActions = {
@@ -397,6 +419,15 @@ class InnertubeRelatedVideosFetcher
   final Duration timeout;
   final Map<String, ({VideoLikeInfo info, DateTime expiresAt})> _likeInfoCache = {};
   final Map<String, int> _likeMutationGen = {};
+  final Map<
+      String,
+      ({
+        ChannelSubscriptionInfo info,
+        String subscribeParams,
+        String unsubscribeParams,
+        DateTime expiresAt,
+      })> _subscriptionInfoCache = {};
+  final Map<String, int> _subscriptionMutationGen = {};
   final Map<String, VideoFeedbackTokens> _feedbackTokens = {};
 
   InnertubeRelatedVideosFetcher({
@@ -839,6 +870,320 @@ class InnertubeRelatedVideosFetcher
     } else {
       _feedbackTokens[videoId] = updated;
     }
+  }
+
+  static String _extractUnsubscribeParams(List<dynamic> actions) {
+    for (final rawAct in actions) {
+      final confirm = _asMap(
+        _asMap(_asMap(_asMap(rawAct)['openPopupAction'])['popup'])['confirmDialogRenderer'],
+      );
+      final unsubEp = _asMap(
+        _asMap(
+          _asMap(_asMap(confirm['confirmButton'])['buttonRenderer'])['serviceEndpoint'],
+        )['unsubscribeEndpoint'],
+      );
+      final candidate = (unsubEp['params'] ?? '').toString().trim();
+      if (candidate.isNotEmpty) return candidate;
+    }
+    return '';
+  }
+
+  static ({
+    ChannelSubscriptionInfo info,
+    String subscribeParams,
+    String unsubscribeParams,
+  }) parseBrowseChannelSubscription(
+    Map<String, dynamic> data, {
+    required String channelId,
+    required bool authenticated,
+  }) {
+    bool? subscribed;
+    String subscribeStateKey = '';
+    String subscribeParams = '';
+    String unsubscribeParams = '';
+
+    // 1. Inspect header first: modern pageHeaderViewModel...subscribeButtonViewModel.
+    final header = _asMap(data['header']);
+    final pageHeaderVm = _asMap(
+      _asMap(_asMap(header['pageHeaderRenderer'])['content'])['pageHeaderViewModel'],
+    );
+    final rows = _asList(
+      _asMap(_asMap(pageHeaderVm['actions'])['flexibleActionsViewModel'])['actionsRows'],
+    );
+    for (final rawRow in rows) {
+      for (final rawAction in _asList(_asMap(rawRow)['actions'])) {
+        final subVm = _asMap(_asMap(rawAction)['subscribeButtonViewModel']);
+        if (subVm.isEmpty) continue;
+        final subContent = _asMap(subVm['subscribeButtonContent']);
+        final state = _asMap(subContent['subscribeState']);
+        if (subscribeStateKey.isEmpty) {
+          subscribeStateKey = (state['key'] ?? '').toString().trim();
+        }
+        if (subscribed == null && state['subscribed'] is bool) {
+          subscribed = state['subscribed'] as bool;
+        }
+        final subEp = _asMap(
+          _asMap(_asMap(subContent['onTapCommand'])['innertubeCommand'])['subscribeEndpoint'],
+        );
+        if (subscribeParams.isEmpty) {
+          subscribeParams = (subEp['params'] ?? '').toString().trim();
+        }
+        if (unsubscribeParams.isEmpty) {
+          final unsubContent = _asMap(subVm['unsubscribeButtonContent']);
+          final unsubActions = _asList(
+            _asMap(
+              _asMap(_asMap(unsubContent['onTapCommand'])['innertubeCommand'])[
+                  'signalServiceEndpoint'],
+            )['actions'],
+          );
+          unsubscribeParams = _extractUnsubscribeParams(unsubActions);
+        }
+      }
+    }
+
+    // 2. Fallback to legacy c4TabbedHeaderRenderer.subscribeButton.subscribeButtonRenderer.
+    final legacySub = _asMap(
+      _asMap(_asMap(header['c4TabbedHeaderRenderer'])['subscribeButton'])['subscribeButtonRenderer'],
+    );
+    if (legacySub.isNotEmpty) {
+      if (subscribed == null && legacySub['subscribed'] is bool) {
+        subscribed = legacySub['subscribed'] as bool;
+      }
+      if (subscribeParams.isEmpty) {
+        for (final rawEp in _asList(legacySub['onSubscribeEndpoints'])) {
+          final candidate =
+              (_asMap(_asMap(rawEp)['subscribeEndpoint'])['params'] ?? '').toString().trim();
+          if (candidate.isNotEmpty) {
+            subscribeParams = candidate;
+            break;
+          }
+        }
+      }
+      if (unsubscribeParams.isEmpty) {
+        for (final rawEp in _asList(legacySub['onUnsubscribeEndpoints'])) {
+          final actions = _asList(_asMap(_asMap(rawEp)['signalServiceEndpoint'])['actions']);
+          unsubscribeParams = _extractUnsubscribeParams(actions);
+          if (unsubscribeParams.isNotEmpty) break;
+        }
+      }
+    }
+
+    // 3. Reconcile with frameworkUpdates subscriptionStateEntity only when key matches
+    //    the header button (or as fallback when header supplied no boolean state).
+    final mutations = _asList(
+      _asMap(_asMap(data['frameworkUpdates'])['entityBatchUpdate'])['mutations'],
+    );
+    bool? fallbackEntitySubscribed;
+    for (final rawMutation in mutations) {
+      final entity = _asMap(_asMap(_asMap(rawMutation)['payload'])['subscriptionStateEntity']);
+      if (entity['subscribed'] is! bool) continue;
+      final entityKey = (entity['key'] ?? '').toString().trim();
+      final entityVal = entity['subscribed'] as bool;
+      if (subscribeStateKey.isNotEmpty && entityKey == subscribeStateKey) {
+        subscribed = entityVal;
+        break;
+      }
+      fallbackEntitySubscribed ??= entityVal;
+    }
+    subscribed ??= fallbackEntitySubscribed;
+
+    return (
+      info: ChannelSubscriptionInfo(
+        channelId: channelId,
+        subscribed: subscribed ?? false,
+        authenticated: authenticated,
+      ),
+      subscribeParams: subscribeParams.isNotEmpty ? subscribeParams : _defaultSubscribeParams,
+      unsubscribeParams:
+          unsubscribeParams.isNotEmpty ? unsubscribeParams : _defaultUnsubscribeParams,
+    );
+  }
+
+  void _cacheSubscriptionInfo({
+    required ChannelSubscriptionInfo info,
+    required String subscribeParams,
+    required String unsubscribeParams,
+  }) {
+    if (_subscriptionInfoCache.length >= _maxSubscriptionCacheEntries &&
+        !_subscriptionInfoCache.containsKey(info.channelId)) {
+      final now = DateTime.now();
+      _subscriptionInfoCache.removeWhere((_, v) => !now.isBefore(v.expiresAt));
+      if (_subscriptionInfoCache.length >= _maxSubscriptionCacheEntries) {
+        _subscriptionInfoCache.remove(_subscriptionInfoCache.keys.first);
+      }
+    }
+    _subscriptionInfoCache.remove(info.channelId);
+    _subscriptionInfoCache[info.channelId] = (
+      info: info,
+      subscribeParams: subscribeParams,
+      unsubscribeParams: unsubscribeParams,
+      expiresAt: DateTime.now().add(_subscriptionInfoTtl),
+    );
+  }
+
+  Future<ChannelSubscriptionInfo> _fetchChannelSubscriptionOnce(
+    String channelId,
+    YouTubeCookieSnapshot cookies,
+  ) async {
+    final expectedGen = _subscriptionMutationGen[channelId] ?? 0;
+    final headers = _buildHeaders(referer: '$_origin/channel/$channelId', cookies: cookies);
+    final body = jsonEncode({'browseId': channelId, 'context': _clientContext});
+    final resp = await _postJson(Uri.parse(_browseUrl), headers, body);
+    if (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden) {
+      final msg = 'Innertube /browse subscription status HTTP ${resp.statusCode} for $channelId';
+      logger?.call('[SUB] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /browse subscription status HTTP ${resp.statusCode} for $channelId';
+      logger?.call('[SUB] $msg');
+      throw HttpException(msg);
+    }
+    final decoded = jsonDecode(resp.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw FormatException('Innertube /browse returned non-object JSON for $channelId');
+    }
+    if (isUnauthenticatedResponse(decoded)) {
+      throw _InnertubeAuthException('Innertube /browse returned logged_in=0 for $channelId');
+    }
+    final parsed = parseBrowseChannelSubscription(
+      decoded,
+      channelId: channelId,
+      authenticated: true,
+    );
+    if ((_subscriptionMutationGen[channelId] ?? 0) == expectedGen) {
+      _cacheSubscriptionInfo(
+        info: parsed.info,
+        subscribeParams: parsed.subscribeParams,
+        unsubscribeParams: parsed.unsubscribeParams,
+      );
+    }
+    return parsed.info;
+  }
+
+  @override
+  Future<ChannelSubscriptionInfo> fetchChannelSubscriptionStatus(
+    String channelId, {
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh) {
+      final cached = _subscriptionInfoCache[channelId];
+      if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
+        return cached.info;
+      }
+    }
+
+    final provider = cookieProvider;
+    final snapshot = provider != null ? await provider.getCookies() : null;
+    if (snapshot == null || snapshot.cookieHeader.isEmpty) {
+      return ChannelSubscriptionInfo(channelId: channelId, authenticated: false);
+    }
+
+    try {
+      return await _fetchChannelSubscriptionOnce(channelId, snapshot);
+    } on _InnertubeAuthException catch (e) {
+      if (provider is RefreshableYouTubeCookieProvider) {
+        logger?.call('[SUB] Stale session on get ($e); refreshing cookies and retrying once');
+        final refreshed = await provider.refreshCookies(staleSnapshot: snapshot);
+        if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+          try {
+            return await _fetchChannelSubscriptionOnce(channelId, refreshed);
+          } on _InnertubeAuthException catch (retryErr) {
+            _throwPublicAuthError('[SUB]', retryErr);
+          }
+        }
+      }
+      _throwPublicAuthError('[SUB]', e);
+    }
+  }
+
+  Future<void> _setChannelSubscriptionOnce(
+    String channelId, {
+    required bool subscribed,
+    required String params,
+    required YouTubeCookieSnapshot cookies,
+  }) async {
+    final url = subscribed ? _subscribeUrl : _unsubscribeUrl;
+    final action = subscribed ? 'subscribe' : 'unsubscribe';
+    final headers = _buildHeaders(referer: '$_origin/channel/$channelId', cookies: cookies);
+    final body = jsonEncode({
+      'context': _clientContext,
+      'channelIds': [channelId],
+      'params': params,
+    });
+    final resp = await _postJson(Uri.parse(url), headers, body);
+    if (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden) {
+      final msg = 'Innertube /subscription/$action HTTP ${resp.statusCode} for $channelId';
+      logger?.call('[SUB] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /subscription/$action HTTP ${resp.statusCode} for $channelId';
+      logger?.call('[SUB] $msg');
+      throw HttpException(msg);
+    }
+    if (resp.body.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic> && isUnauthenticatedResponse(decoded)) {
+          throw _InnertubeAuthException(
+            'Innertube /subscription/$action returned logged_in=0 for $channelId',
+          );
+        }
+      } on FormatException {
+        // HTTP 200 mutation succeeded even if response body is non-JSON.
+      }
+    }
+  }
+
+  @override
+  Future<void> setChannelSubscription(String channelId, {required bool subscribed}) async {
+    final existing = _subscriptionInfoCache[channelId];
+    final params = subscribed
+        ? (existing?.subscribeParams ?? _defaultSubscribeParams)
+        : (existing?.unsubscribeParams ?? _defaultUnsubscribeParams);
+    final snapshot = await _requireCookies('[SUB]');
+    try {
+      await _setChannelSubscriptionOnce(
+        channelId,
+        subscribed: subscribed,
+        params: params,
+        cookies: snapshot,
+      );
+    } on _InnertubeAuthException catch (e) {
+      final provider = cookieProvider;
+      if (provider is RefreshableYouTubeCookieProvider) {
+        logger?.call('[SUB] Stale session on set ($e); refreshing cookies and retrying once');
+        final refreshed = await provider.refreshCookies(staleSnapshot: snapshot);
+        if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+          try {
+            await _setChannelSubscriptionOnce(
+              channelId,
+              subscribed: subscribed,
+              params: params,
+              cookies: refreshed,
+            );
+          } on _InnertubeAuthException catch (retryErr) {
+            _throwPublicAuthError('[SUB]', retryErr);
+          }
+        } else {
+          _throwPublicAuthError('[SUB]', e);
+        }
+      } else {
+        _throwPublicAuthError('[SUB]', e);
+      }
+    }
+
+    _subscriptionMutationGen[channelId] = (_subscriptionMutationGen[channelId] ?? 0) + 1;
+    _cacheSubscriptionInfo(
+      info: ChannelSubscriptionInfo(
+        channelId: channelId,
+        subscribed: subscribed,
+        authenticated: true,
+      ),
+      subscribeParams: existing?.subscribeParams ?? _defaultSubscribeParams,
+      unsubscribeParams: existing?.unsubscribeParams ?? _defaultUnsubscribeParams,
+    );
   }
 
   Future<({int statusCode, String body})> _postJson(

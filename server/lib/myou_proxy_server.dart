@@ -56,6 +56,7 @@ class MyouProxyServer {
   static const int _maxChannelOrderBodyBytes = 16384;
   static const int _maxVideoLikeBodyBytes = 2048;
   static const int _maxVideoFeedbackBodyBytes = 2048;
+  static const int _maxChannelSubscriptionBodyBytes = 2048;
   static const int _maxPinnedChannels = 100;
   static const Set<String> _allowedTranscribeMimeTypes = {
     'audio/wav',
@@ -83,6 +84,7 @@ class MyouProxyServer {
   final bool _ownsRelatedRunner;
   VideoLikeRunner? _videoLikeRunner;
   VideoFeedbackRunner? _videoFeedbackRunner;
+  ChannelSubscriptionRunner? _channelSubscriptionRunner;
   RecommendationsFetcher? _recommendationsInnertubeFetcher;
   RecommendationsFetcher? _subscriptionsFetcher;
   SubscribedChannelsFetcher? _subscribedChannelsFetcher;
@@ -112,6 +114,7 @@ class MyouProxyServer {
   final HttpClient _httpClient = HttpClient()..idleTimeout = const Duration(seconds: 30);
   static final RegExp _videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{3,32}$');
   static final RegExp _channelIdRegex = FormatSelector.routeChannelIdRegex;
+  static final RegExp _ucChannelIdRegex = RegExp(r'^UC[A-Za-z0-9_-]{2,62}$');
   static final RegExp _playlistIdRegex = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
 
   int _browseCacheEpoch = 0;
@@ -170,6 +173,7 @@ class MyouProxyServer {
     RelatedVideosRunner? relatedRunner,
     VideoLikeRunner? videoLikeRunner,
     VideoFeedbackRunner? videoFeedbackRunner,
+    ChannelSubscriptionRunner? channelSubscriptionRunner,
     RecommendationsFetcher? recommendationsInnertubeFetcher,
     RecommendationsFetcher? subscriptionsFetcher,
     SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -211,6 +215,7 @@ class MyouProxyServer {
       ownsRelatedRunner: ownsRelated,
       videoLikeRunner: videoLikeRunner,
       videoFeedbackRunner: videoFeedbackRunner,
+      channelSubscriptionRunner: channelSubscriptionRunner,
       recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
       subscriptionsFetcher: subscriptionsFetcher,
       subscribedChannelsFetcher: subscribedChannelsFetcher,
@@ -250,6 +255,7 @@ class MyouProxyServer {
       server._relatedRunner = innertubeFetcher;
       server._videoLikeRunner ??= innertubeFetcher;
       server._videoFeedbackRunner ??= innertubeFetcher;
+      server._channelSubscriptionRunner ??= innertubeFetcher;
       server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
       server._subscriptionsFetcher ??= ({required int limit}) =>
           innertubeFetcher.fetchSubscriptions(limit: limit);
@@ -301,6 +307,7 @@ class MyouProxyServer {
     required bool ownsRelatedRunner,
     required VideoLikeRunner? videoLikeRunner,
     required VideoFeedbackRunner? videoFeedbackRunner,
+    required ChannelSubscriptionRunner? channelSubscriptionRunner,
     required RecommendationsFetcher? recommendationsInnertubeFetcher,
     required RecommendationsFetcher? subscriptionsFetcher,
     required SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -330,6 +337,7 @@ class MyouProxyServer {
         _ownsRelatedRunner = ownsRelatedRunner,
         _videoLikeRunner = videoLikeRunner,
         _videoFeedbackRunner = videoFeedbackRunner,
+        _channelSubscriptionRunner = channelSubscriptionRunner,
         _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
         _subscriptionsFetcher = subscriptionsFetcher,
         _subscribedChannelsFetcher = subscribedChannelsFetcher,
@@ -747,7 +755,7 @@ class MyouProxyServer {
         }
       } else if (path.startsWith('/api/channel/')) {
         final rest = path.substring('/api/channel/'.length).split('/');
-        if (rest.length == 2 && rest[1] == 'videos') {
+        if (rest.length == 2 && (rest[1] == 'videos' || rest[1] == 'subscription')) {
           final String channelId;
           try {
             channelId = Uri.decodeComponent(rest[0]).trim();
@@ -755,7 +763,11 @@ class MyouProxyServer {
             await _sendJson(req, HttpStatus.badRequest, {'error': 'malformed channelId'});
             return;
           }
-          await _handleChannelVideos(req, channelId);
+          if (rest[1] == 'videos') {
+            await _handleChannelVideos(req, channelId);
+          } else {
+            await _handleChannelSubscription(req, channelId);
+          }
         } else {
           await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
         }
@@ -1294,6 +1306,110 @@ class MyouProxyServer {
     ]);
     _log('[CHANNEL] $channelId -> ${data.videos.length} videos (limit=$limit, refresh=$forceRefresh)');
     await _sendJson(req, HttpStatus.ok, data.toJson());
+  }
+
+  void _invalidateSubscriptionsCache() {
+    final keys = <int>{..._subscriptionsCache.keys, ..._inFlightSubscriptions.keys};
+    for (final key in keys) {
+      _subscriptionsEpoch[key] = (_subscriptionsEpoch[key] ?? 0) + 1;
+    }
+    _subscriptionsCache.clear();
+    _inFlightSubscriptions.clear();
+  }
+
+  Future<void> _handleChannelSubscription(HttpRequest req, String channelId) async {
+    if (!_ucChannelIdRegex.hasMatch(channelId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'canonical UC channelId required'});
+      return;
+    }
+    if (req.method != 'GET' && req.method != 'POST') {
+      req.response.headers.set('Allow', 'GET, POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'GET or POST required'});
+      return;
+    }
+
+    final subRunner = _channelSubscriptionRunner;
+    if (subRunner == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': 'channel subscription API not configured',
+      });
+      return;
+    }
+
+    Future<Map<String, dynamic>?> runSubAction(
+      Future<Map<String, dynamic>> Function() action,
+    ) async {
+      try {
+        return await action();
+      } on StateError catch (e) {
+        await _sendJson(req, HttpStatus.serviceUnavailable, {'error': e.message});
+        return null;
+      } on HttpException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+        return null;
+      } on FormatException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+        return null;
+      } on TimeoutException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message ?? 'upstream timeout'});
+        return null;
+      }
+    }
+
+    if (req.method == 'GET') {
+      final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+      final payload = await runSubAction(() async {
+        final info = await subRunner.fetchChannelSubscriptionStatus(
+          channelId,
+          forceRefresh: forceRefresh,
+        );
+        return info.toJson();
+      });
+      if (payload != null) {
+        await _sendJson(req, HttpStatus.ok, payload);
+      }
+      return;
+    }
+
+    final body = await _readPostJsonObject(req, _maxChannelSubscriptionBodyBytes);
+    if (body == null) return;
+    final rawSubscribed = body['subscribed'];
+    if (rawSubscribed is! bool) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'subscribed boolean required'});
+      return;
+    }
+    final rawName = body['channelName'];
+    final rawAvatar = body['avatarUrl'];
+    if ((rawName != null && rawName is! String) || (rawAvatar != null && rawAvatar is! String)) {
+      await _sendJson(req, HttpStatus.badRequest, {
+        'error': 'channelName and avatarUrl must be strings',
+      });
+      return;
+    }
+    final channelName = (rawName as String?)?.trim() ?? '';
+    final avatarUrl = (rawAvatar as String?)?.trim() ?? '';
+
+    final payload = await runSubAction(() async {
+      await subRunner.setChannelSubscription(channelId, subscribed: rawSubscribed);
+      _channelStats.setChannelSubscribed(
+        channelId: channelId,
+        name: channelName,
+        avatarUrl: avatarUrl,
+        subscribed: rawSubscribed,
+      );
+      _channelStats.save();
+      _rebuildVoiceVocabulary();
+      _invalidateSubscriptionsCache();
+      _log('[SUB] $channelId -> subscribed=$rawSubscribed');
+      return ChannelSubscriptionInfo(
+        channelId: channelId,
+        subscribed: rawSubscribed,
+        authenticated: true,
+      ).toJson();
+    });
+    if (payload != null) {
+      await _sendJson(req, HttpStatus.ok, payload);
+    }
   }
 
   Future<void> _handleResolve(HttpRequest req, String videoId) async {
