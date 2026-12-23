@@ -18,6 +18,45 @@ abstract interface class VideoLikeRunner {
   Future<void> setVideoLikeStatus(String videoId, String status);
 }
 
+/// Opaque YouTube Innertube feedback tokens attached to a Home recommendation card.
+class VideoFeedbackTokens {
+  final String? notInterested;
+  final String? dontRecommendChannel;
+
+  const VideoFeedbackTokens({
+    this.notInterested,
+    this.dontRecommendChannel,
+  });
+
+  bool get isEmpty => notInterested == null && dontRecommendChannel == null;
+
+  String? tokenForAction(String action) => switch (action) {
+        'not_interested' => notInterested,
+        'dont_recommend_channel' => dontRecommendChannel,
+        _ => null,
+      };
+
+  VideoFeedbackTokens withoutAction(String action) => switch (action) {
+        'not_interested' => VideoFeedbackTokens(dontRecommendChannel: dontRecommendChannel),
+        'dont_recommend_channel' => VideoFeedbackTokens(notInterested: notInterested),
+        _ => this,
+      };
+}
+
+/// Raised when no cached YouTube feedback token is available for the requested video/action.
+class FeedbackTokenUnavailableException implements Exception {
+  final String message;
+  const FeedbackTokenUnavailableException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+/// Interface for submitting Home feed feedback actions ("Not interested" / "Don't recommend channel").
+abstract interface class VideoFeedbackRunner {
+  Future<void> submitVideoFeedback(String videoId, String action);
+}
+
 /// Cached YouTube cookie credentials held in server RAM only.
 class YouTubeCookieSnapshot {
   final String cookieHeader;
@@ -325,10 +364,18 @@ print(json.dumps({
 
 /// Fetches related ("Up Next") videos and authenticated browse feeds directly
 /// from YouTube Innertube APIs (`/youtubei/v1/next`, `/youtubei/v1/browse`).
-class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRunner {
+class InnertubeRelatedVideosFetcher
+    implements RelatedVideosRunner, VideoLikeRunner, VideoFeedbackRunner {
   static const String _origin = 'https://www.youtube.com';
   static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
   static const String _browseUrl = 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
+  static const String _feedbackUrl =
+      'https://www.youtube.com/youtubei/v1/feedback?prettyPrint=false';
+  static const Set<String> validFeedbackActions = {
+    'not_interested',
+    'dont_recommend_channel',
+  };
+  static const int _maxFeedbackTokenEntries = 256;
   static const String _likeUrl = 'https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false';
   static const String _dislikeUrl =
       'https://www.youtube.com/youtubei/v1/like/dislike?prettyPrint=false';
@@ -350,6 +397,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
   final Duration timeout;
   final Map<String, ({VideoLikeInfo info, DateTime expiresAt})> _likeInfoCache = {};
   final Map<String, int> _likeMutationGen = {};
+  final Map<String, VideoFeedbackTokens> _feedbackTokens = {};
 
   InnertubeRelatedVideosFetcher({
     this.cookieProvider,
@@ -685,6 +733,114 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
     }
   }
 
+  void _cacheFeedbackTokens(Map<String, VideoFeedbackTokens> tokens) {
+    for (final entry in tokens.entries) {
+      if (entry.value.isEmpty) continue;
+      _feedbackTokens.remove(entry.key);
+      _feedbackTokens[entry.key] = entry.value;
+    }
+    while (_feedbackTokens.length > _maxFeedbackTokenEntries) {
+      _feedbackTokens.remove(_feedbackTokens.keys.first);
+    }
+  }
+
+  Future<void> _submitFeedbackOnce(
+    String videoId,
+    String action,
+    String token,
+    YouTubeCookieSnapshot cookies,
+  ) async {
+    final headers = _buildHeaders(referer: '$_origin/', cookies: cookies);
+    final body = jsonEncode({
+      'context': _clientContext,
+      'feedbackTokens': [token],
+      'isFeedbackTokenUnencrypted': false,
+      'shouldMerge': false,
+    });
+    final resp = await _postJson(Uri.parse(_feedbackUrl), headers, body);
+    if (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden) {
+      final msg = 'Innertube /feedback ($action) HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[FEEDBACK] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /feedback ($action) HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[FEEDBACK] $msg');
+      throw HttpException(msg);
+    }
+    if (resp.body.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) {
+          if (isUnauthenticatedResponse(decoded)) {
+            throw _InnertubeAuthException(
+              'Innertube /feedback ($action) returned logged_in=0 for $videoId',
+            );
+          }
+          final responses = _asList(decoded['feedbackResponses']);
+          if (responses.isNotEmpty) {
+            final first = _asMap(responses.first);
+            if (first['isProcessed'] == false) {
+              throw HttpException(
+                'Innertube /feedback ($action) rejected token for $videoId (isProcessed=false)',
+              );
+            }
+          }
+        }
+      } on FormatException {
+        // HTTP 200 succeeded even if response body is non-JSON.
+      }
+    }
+  }
+
+  @override
+  Future<void> submitVideoFeedback(String videoId, String action) async {
+    if (!validFeedbackActions.contains(action)) {
+      throw ArgumentError.value(
+        action,
+        'action',
+        'must be one of: ${validFeedbackActions.join(", ")}',
+      );
+    }
+    final existing = _feedbackTokens[videoId];
+    final token = existing?.tokenForAction(action);
+    if (token == null || token.isEmpty) {
+      throw FeedbackTokenUnavailableException(
+        'No cached $action feedback token for $videoId (refresh Home feed and try again)',
+      );
+    }
+
+    final snapshot = await _requireCookies('[FEEDBACK]');
+    try {
+      await _submitFeedbackOnce(videoId, action, token, snapshot);
+    } on _InnertubeAuthException catch (e) {
+      final provider = cookieProvider;
+      if (provider is RefreshableYouTubeCookieProvider) {
+        logger?.call('[FEEDBACK] Stale session ($e); refreshing cookies and retrying once');
+        final refreshed = await provider.refreshCookies(staleSnapshot: snapshot);
+        if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+          try {
+            await _submitFeedbackOnce(videoId, action, token, refreshed);
+          } on _InnertubeAuthException catch (retryErr) {
+            _throwPublicAuthError('[FEEDBACK]', retryErr);
+          }
+        } else {
+          _throwPublicAuthError('[FEEDBACK]', e);
+        }
+      } else {
+        _throwPublicAuthError('[FEEDBACK]', e);
+      }
+    }
+
+    // Consume token only after YouTube accepts it so failed requests can be retried.
+    final updated = _feedbackTokens[videoId]?.withoutAction(action);
+    if (updated == null || updated.isEmpty) {
+      _feedbackTokens.remove(videoId);
+    } else {
+      _feedbackTokens[videoId] = updated;
+    }
+  }
+
   Future<({int statusCode, String body})> _postJson(
     Uri uri,
     Map<String, String> headers,
@@ -924,7 +1080,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
       cookies: snapshot,
       idOf: (v) => v.id,
       parsePage: (data, {required page, required limit}) {
-        final parsed = parseBrowseRecommendationsResponse(data, limit: limit);
+        final parsed = parseBrowseRecommendationsWithFeedback(data, limit: limit);
+        _cacheFeedbackTokens(parsed.feedbackTokens);
         return (items: parsed.videos, continuationToken: parsed.continuationToken);
       },
     );
@@ -1192,9 +1349,44 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
     Map<String, dynamic> data, {
     int limit = 30,
   }) {
+    final parsed = _parseBrowseRecommendationsInternal(
+      data,
+      limit: limit,
+      includeFeedback: false,
+    );
+    return (videos: parsed.videos, continuationToken: parsed.continuationToken);
+  }
+
+  /// Parses Home recommendations along with per-video feedback tokens for
+  /// "Not interested" and "Don't recommend channel".
+  static ({
+    List<RecommendedVideo> videos,
+    String? continuationToken,
+    Map<String, VideoFeedbackTokens> feedbackTokens,
+  }) parseBrowseRecommendationsWithFeedback(
+    Map<String, dynamic> data, {
+    int limit = 30,
+  }) {
+    return _parseBrowseRecommendationsInternal(
+      data,
+      limit: limit,
+      includeFeedback: true,
+    );
+  }
+
+  static ({
+    List<RecommendedVideo> videos,
+    String? continuationToken,
+    Map<String, VideoFeedbackTokens> feedbackTokens,
+  }) _parseBrowseRecommendationsInternal(
+    Map<String, dynamic> data, {
+    required int limit,
+    required bool includeFeedback,
+  }) {
     final rawItems = _collectSelectedTabItems(data, gridMode: true);
     final seen = <String>{};
     final out = <RecommendedVideo>[];
+    final feedbackTokens = <String, VideoFeedbackTokens>{};
     String? continuationToken;
 
     for (final raw in rawItems) {
@@ -1209,21 +1401,121 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
       final content = _asMap(entry['richItemRenderer'])['content'];
       final itemMap = content is Map<String, dynamic> ? content : entry;
       RecommendedVideo? parsed;
+      VideoFeedbackTokens? tokens;
       if (itemMap.containsKey('lockupViewModel')) {
-        parsed = _parseLockupViewModel(_asMap(itemMap['lockupViewModel']));
+        final vm = _asMap(itemMap['lockupViewModel']);
+        if (includeFeedback) {
+          tokens = _extractLockupFeedbackTokens(vm);
+        }
+        parsed = _parseLockupViewModel(vm, feedbackTokens: tokens);
       } else if (itemMap.containsKey('videoRenderer')) {
         final vr = _asMap(itemMap['videoRenderer']);
         if (!_isShortVideoRenderer(vr)) {
-          parsed = _parseVideoRenderer(vr, preferOwnerText: true);
+          if (includeFeedback) {
+            tokens = _extractVideoRendererFeedbackTokens(vr);
+          }
+          parsed = _parseVideoRenderer(
+            vr,
+            preferOwnerText: true,
+            feedbackTokens: tokens,
+          );
         }
       }
       if (parsed == null || parsed.id.isEmpty || !seen.add(parsed.id)) {
         continue;
       }
+      if (includeFeedback && tokens != null && !tokens.isEmpty) {
+        feedbackTokens[parsed.id] = tokens;
+      }
       out.add(parsed);
     }
 
-    return (videos: out, continuationToken: continuationToken);
+    return (
+      videos: out,
+      continuationToken: continuationToken,
+      feedbackTokens: feedbackTokens,
+    );
+  }
+
+  static VideoFeedbackTokens _extractLockupFeedbackTokens(Map<String, dynamic> vm) {
+    final metaVm = _asMap(_asMap(vm['metadata'])['lockupMetadataViewModel']);
+    final showSheet = _asMap(
+      _asMap(
+        _asMap(_asMap(metaVm['menuButton'])['buttonViewModel'])['onTap'],
+      )['innertubeCommand'],
+    )['showSheetCommand'];
+    final sheetContent = _asMap(
+      _asMap(
+        _asMap(_asMap(showSheet)['panelLoadingStrategy'])['inlineContent'],
+      )['sheetViewModel'],
+    )['content'];
+    final items = _asList(_asMap(_asMap(sheetContent)['listViewModel'])['listItems']);
+
+    String? notInterested;
+    String? dontRecommendChannel;
+    for (final rawItem in items) {
+      final li = _asMap(_asMap(rawItem)['listItemViewModel']);
+      if (li.isEmpty) continue;
+      final endpoint = _asMap(
+        _asMap(
+          _asMap(
+            _asMap(_asMap(li['rendererContext'])['commandContext'])['onTap'],
+          )['innertubeCommand'],
+        )['feedbackEndpoint'],
+      );
+      final token = (endpoint['feedbackToken'] ?? '').toString().trim();
+      if (token.isEmpty) continue;
+
+      final sources = _asList(_asMap(li['leadingImage'])['sources']);
+      final iconName = sources.isNotEmpty
+          ? (_asMap(_asMap(sources.first)['clientResource'])['imageName'] ?? '')
+              .toString()
+              .trim()
+              .toUpperCase()
+          : '';
+      final title = (_asMap(li['title'])['content'] ?? '').toString().trim().toLowerCase();
+
+      if (iconName == 'HIDE' || title == 'not interested') {
+        notInterested ??= token;
+      } else if (iconName == 'REMOVE' || title == "don't recommend channel") {
+        dontRecommendChannel ??= token;
+      }
+    }
+    return VideoFeedbackTokens(
+      notInterested: notInterested,
+      dontRecommendChannel: dontRecommendChannel,
+    );
+  }
+
+  static VideoFeedbackTokens _extractVideoRendererFeedbackTokens(Map<String, dynamic> vr) {
+    final items = _asList(_asMap(_asMap(vr['menu'])['menuRenderer'])['items']);
+    String? notInterested;
+    String? dontRecommendChannel;
+    for (final rawItem in items) {
+      final msr = _asMap(_asMap(rawItem)['menuServiceItemRenderer']);
+      if (msr.isEmpty) continue;
+      final token = (_asMap(
+        _asMap(msr['serviceEndpoint'])['feedbackEndpoint'],
+      )['feedbackToken'] ??
+              '')
+          .toString()
+          .trim();
+      if (token.isEmpty) continue;
+
+      final iconType = (_asMap(msr['icon'])['iconType'] ?? '').toString().trim().toUpperCase();
+      final title = _extractText(msr['text']).toLowerCase();
+      if (iconType == 'NOT_INTERESTED' || iconType == 'HIDE' || title == 'not interested') {
+        notInterested ??= token;
+      } else if (iconType == 'REMOVE_CIRCLE_OUTLINE' ||
+          iconType == 'REMOVE' ||
+          title == "don't recommend channel") {
+        dontRecommendChannel ??= token;
+      }
+    }
+    return VideoFeedbackTokens(
+      notInterested: notInterested,
+      dontRecommendChannel: dontRecommendChannel,
+    );
   }
 
   /// Parses video items and continuation token from YouTube `/youtubei/v1/browse` (`FEhistory`) JSON.
@@ -1516,7 +1808,10 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
     return out;
   }
 
-  static RecommendedVideo? _parseLockupViewModel(Map<String, dynamic> vm) {
+  static RecommendedVideo? _parseLockupViewModel(
+    Map<String, dynamic> vm, {
+    VideoFeedbackTokens? feedbackTokens,
+  }) {
     final contentType = (vm['contentType'] ?? '').toString();
     if (contentType.isNotEmpty && contentType != 'LOCKUP_CONTENT_TYPE_VIDEO') {
       return null;
@@ -1607,6 +1902,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
       uploadDate: uploadDate,
       watchedPercent: progress.watchedPercent,
       resumePositionSeconds: progress.resumePositionSeconds,
+      canMarkNotInterested: feedbackTokens?.notInterested != null,
+      canDontRecommendChannel: feedbackTokens?.dontRecommendChannel != null,
     );
   }
 
@@ -1616,6 +1913,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
   static RecommendedVideo? _parseVideoRenderer(
     Map<String, dynamic> r, {
     required bool preferOwnerText,
+    VideoFeedbackTokens? feedbackTokens,
   }) {
     final videoId = (r['videoId'] ?? '').toString().trim();
     if (videoId.isEmpty) return null;
@@ -1689,6 +1987,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRun
       uploadDate: uploadDate,
       watchedPercent: progress.watchedPercent,
       resumePositionSeconds: progress.resumePositionSeconds,
+      canMarkNotInterested: feedbackTokens?.notInterested != null,
+      canDontRecommendChannel: feedbackTokens?.dontRecommendChannel != null,
     );
   }
 

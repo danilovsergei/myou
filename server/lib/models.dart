@@ -12,6 +12,8 @@ class RecommendedVideo {
   final String uploadDate;
   final int? watchedPercent;
   final int? resumePositionSeconds;
+  final bool canMarkNotInterested;
+  final bool canDontRecommendChannel;
 
   const RecommendedVideo({
     required this.id,
@@ -26,6 +28,8 @@ class RecommendedVideo {
     this.uploadDate = '',
     this.watchedPercent,
     this.resumePositionSeconds,
+    this.canMarkNotInterested = false,
+    this.canDontRecommendChannel = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -41,6 +45,8 @@ class RecommendedVideo {
         'uploadDate': uploadDate,
         'watchedPercent': watchedPercent,
         'resumePositionSeconds': resumePositionSeconds,
+        'canMarkNotInterested': canMarkNotInterested,
+        'canDontRecommendChannel': canDontRecommendChannel,
       };
 }
 

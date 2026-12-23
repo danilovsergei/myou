@@ -40,6 +40,8 @@ class VideoThumbnailCard extends StatelessWidget {
   final bool compact;
   final bool showChannelRow;
   final VoidCallback? onShare;
+  final VoidCallback? onNotInterested;
+  final VoidCallback? onDontRecommendChannel;
 
   const VideoThumbnailCard({
     super.key,
@@ -47,7 +49,11 @@ class VideoThumbnailCard extends StatelessWidget {
     required this.compact,
     this.showChannelRow = true,
     this.onShare,
+    this.onNotInterested,
+    this.onDontRecommendChannel,
   });
+
+  bool get _hasOverflowMenu => onNotInterested != null || onDontRecommendChannel != null;
 
   @override
   Widget build(BuildContext context) {
@@ -57,7 +63,8 @@ class VideoThumbnailCard extends StatelessWidget {
             uploadTimestamp: video.uploadTimestamp,
             uploadDate: video.uploadDate,
           );
-    final trailingPadding = (compact && onShare != null) ? 0.0 : (compact ? 12.0 : 10.0);
+    final hasTrailingAction = _hasOverflowMenu || onShare != null;
+    final trailingPadding = (compact && hasTrailingAction) ? 0.0 : (compact ? 12.0 : 10.0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -135,11 +142,82 @@ class VideoThumbnailCard extends StatelessWidget {
                   ],
                 ),
               ),
-              if (onShare != null) _buildShareButton(),
+              if (_hasOverflowMenu)
+                _buildOverflowMenuButton(context)
+              else if (onShare != null)
+                _buildShareButton(),
             ],
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildOverflowMenuButton(BuildContext context) {
+    return IconButton(
+      key: Key('video_menu_button_${video.id}'),
+      tooltip: 'More options',
+      onPressed: () => _showActionsSheet(context),
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      visualDensity: VisualDensity.standard,
+      icon: Icon(Icons.more_vert, color: Colors.grey[400], size: 22),
+    );
+  }
+
+  void _showActionsSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1A1A22),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) {
+        void runAndClose(VoidCallback action) {
+          Navigator.of(sheetContext).pop();
+          action();
+        }
+
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              if (onNotInterested != null)
+                ListTile(
+                  key: Key('video_action_not_interested_${video.id}'),
+                  leading: const Icon(Icons.not_interested_rounded, color: Colors.white),
+                  title: const Text(
+                    'Not interested',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  onTap: () => runAndClose(onNotInterested!),
+                ),
+              if (onDontRecommendChannel != null)
+                ListTile(
+                  key: Key('video_action_dont_recommend_${video.id}'),
+                  leading: const Icon(Icons.remove_circle_outline_rounded, color: Colors.white),
+                  title: const Text(
+                    "Don't recommend channel",
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  onTap: () => runAndClose(onDontRecommendChannel!),
+                ),
+              if (onShare != null)
+                ListTile(
+                  key: Key('video_action_share_${video.id}'),
+                  leading: const Icon(Icons.share_outlined, color: Colors.white),
+                  title: const Text(
+                    'Share',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  onTap: () => runAndClose(onShare!),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
     );
   }
 

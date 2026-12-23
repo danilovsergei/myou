@@ -1,3 +1,11 @@
+enum VideoFeedbackAction {
+  notInterested('not_interested'),
+  dontRecommendChannel('dont_recommend_channel');
+
+  final String apiValue;
+  const VideoFeedbackAction(this.apiValue);
+}
+
 class RecommendedVideo {
   final String id;
   final String title;
@@ -11,6 +19,8 @@ class RecommendedVideo {
   final String uploadDate;
   final int? watchedPercent;
   final int? resumePositionSeconds;
+  final bool canMarkNotInterested;
+  final bool canDontRecommendChannel;
 
   const RecommendedVideo({
     required this.id,
@@ -25,6 +35,8 @@ class RecommendedVideo {
     this.uploadDate = '',
     this.watchedPercent,
     this.resumePositionSeconds,
+    this.canMarkNotInterested = false,
+    this.canDontRecommendChannel = false,
   });
 
   /// Returns a safe initial playback position from YouTube watch progress,
@@ -64,6 +76,8 @@ class RecommendedVideo {
       uploadDate: uploadDate,
       watchedPercent: normalizedPercent,
       resumePositionSeconds: normalizedResume,
+      canMarkNotInterested: canMarkNotInterested,
+      canDontRecommendChannel: canDontRecommendChannel,
     );
   }
 
@@ -86,6 +100,8 @@ class RecommendedVideo {
       uploadDate: (json['uploadDate'] ?? '').toString(),
       watchedPercent: watchedPercent,
       resumePositionSeconds: resumePositionSeconds,
+      canMarkNotInterested: json['canMarkNotInterested'] == true,
+      canDontRecommendChannel: json['canDontRecommendChannel'] == true,
     );
   }
 }

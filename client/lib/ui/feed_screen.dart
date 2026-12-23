@@ -112,6 +112,11 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   FeedTab _activeTab = FeedTab.home;
   final Map<FeedTab, List<RecommendedVideo>> _videoTabs = {};
   List<WatchedChannelSummary> _channels = const [];
+  bool _homeManageMode = false;
+  List<RecommendedVideo> _homeBaseVideos = const [];
+  final List<({int id, RecommendedVideo video, VideoFeedbackAction action})> _activeHomeFeedback =
+      [];
+  int _homeFeedbackMutationSeq = 0;
   bool _channelsManageMode = false;
   int _channelMutationSeq = 0;
   Future<void> _channelsOrderQueue = Future<void>.value();
@@ -178,6 +183,9 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     if (_activeTab != tab) {
       setState(() {
         _activeTab = tab;
+        if (tab != FeedTab.home) {
+          _homeManageMode = false;
+        }
         if (tab != FeedTab.channels) {
           _channelsManageMode = false;
         }
@@ -232,7 +240,12 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
           widget.proxyClient.watchProgress.reconcileWithServer(items);
         }
         setState(() {
-          _videoTabs[tab] = items;
+          if (tab == FeedTab.home) {
+            _homeBaseVideos = items;
+            _videoTabs[tab] = _applyHomeFeedbackOverlays(items);
+          } else {
+            _videoTabs[tab] = items;
+          }
           _loadedTabs.add(tab);
           _loadingTabs.remove(tab);
         });
@@ -276,6 +289,9 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       setState(() {
         _updateInfo = null;
         _videoTabs.clear();
+        _homeBaseVideos = const [];
+        _activeHomeFeedback.clear();
+        _homeManageMode = false;
         _channels = const [];
         _channelsManageMode = false;
         _playlists = const [];
@@ -790,33 +806,278 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     );
   }
 
+  bool _matchesHomeFeedback(
+    RecommendedVideo candidate,
+    RecommendedVideo target,
+    VideoFeedbackAction action,
+  ) {
+    if (action == VideoFeedbackAction.notInterested) {
+      return candidate.id == target.id;
+    }
+    if (target.channelId.isNotEmpty) {
+      return candidate.channelId == target.channelId;
+    }
+    final lowerChannel = target.channel.trim().toLowerCase();
+    if (lowerChannel.isNotEmpty) {
+      return candidate.channel.trim().toLowerCase() == lowerChannel;
+    }
+    return candidate.id == target.id;
+  }
+
+  List<RecommendedVideo> _applyHomeFeedbackOverlays(List<RecommendedVideo> base) {
+    if (_activeHomeFeedback.isEmpty) return base;
+    return base
+        .where(
+          (candidate) => !_activeHomeFeedback.any(
+            (overlay) => _matchesHomeFeedback(candidate, overlay.video, overlay.action),
+          ),
+        )
+        .toList();
+  }
+
+  Widget _buildTvManageToggle({
+    required Key toggleKey,
+    required bool manageMode,
+    required VoidCallback onToggle,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          TvFocusable(
+            key: toggleKey,
+            borderRadius: BorderRadius.circular(20),
+            normalBackgroundColor: manageMode ? const Color(0xFF281217) : const Color(0xFF1A1A22),
+            normalBorderColor: manageMode ? const Color(0xFFFF0033) : Colors.white24,
+            focusedBackgroundColor: const Color(0xFF2A2A35),
+            focusedBorderColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            onTap: onToggle,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  manageMode ? Icons.check_rounded : Icons.tune_rounded,
+                  color: Colors.white,
+                  size: 16,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  manageMode ? 'Done' : 'Manage',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _submitHomeVideoFeedback(
+    RecommendedVideo video,
+    VideoFeedbackAction action,
+  ) async {
+    final generation = _serverGeneration;
+    final mutationId = ++_homeFeedbackMutationSeq;
+    _tabRequestId[FeedTab.home] = (_tabRequestId[FeedTab.home] ?? 0) + 1;
+
+    setState(() {
+      _loadingTabs.remove(FeedTab.home);
+      _activeHomeFeedback.add((id: mutationId, video: video, action: action));
+      final updated = _applyHomeFeedbackOverlays(_homeBaseVideos);
+      _videoTabs[FeedTab.home] = updated;
+      if (!updated.any((v) => v.canMarkNotInterested || v.canDontRecommendChannel)) {
+        _homeManageMode = false;
+      }
+    });
+
+    try {
+      await widget.proxyClient.submitVideoFeedback(
+        videoId: video.id,
+        action: action,
+        channelId: video.channelId,
+        channel: video.channel,
+      );
+      if (!mounted || _serverGeneration != generation) return;
+      setState(() {
+        _activeHomeFeedback.removeWhere((m) => m.id == mutationId);
+        _homeBaseVideos = _homeBaseVideos
+            .where((candidate) => !_matchesHomeFeedback(candidate, video, action))
+            .toList();
+        _videoTabs[FeedTab.home] = _applyHomeFeedbackOverlays(_homeBaseVideos);
+      });
+      final label = action == VideoFeedbackAction.notInterested
+          ? 'Removed from Home feed'
+          : "Won't recommend ${video.channel.isNotEmpty ? video.channel : 'channel'}";
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(label)));
+    } catch (e) {
+      if (!mounted || _serverGeneration != generation) return;
+      setState(() {
+        _activeHomeFeedback.removeWhere((m) => m.id == mutationId);
+        _videoTabs[FeedTab.home] = _applyHomeFeedbackOverlays(_homeBaseVideos);
+      });
+      final actionLabel = action == VideoFeedbackAction.notInterested
+          ? 'mark not interested'
+          : 'hide channel recommendations';
+      _showActionError(actionLabel, e);
+    }
+  }
+
+  Widget _buildTvHomeFeedbackButton({
+    required Key actionKey,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return TvFocusable(
+      key: actionKey,
+      borderRadius: BorderRadius.circular(8),
+      normalBackgroundColor: const Color(0xFF24242E),
+      normalBorderColor: Colors.white12,
+      focusedBackgroundColor: const Color(0xFF353545),
+      focusedBorderColor: Colors.white,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      onTap: onTap,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, color: Colors.white70, size: 16),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildVideosBody(FeedTab tab, List<RecommendedVideo> videos) {
     return ListenableBuilder(
       listenable: widget.proxyClient.watchProgress,
       builder: (context, _) {
         if (widget.isTv) {
-          return GridView.builder(
-            key: tab == FeedTab.home ? const Key('tv_feed_grid') : Key('tv_${tab.name}_grid'),
-            padding: const EdgeInsets.all(24),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              mainAxisSpacing: 20,
-              crossAxisSpacing: 20,
-              childAspectRatio: 16 / 14,
-            ),
-            itemCount: videos.length,
-            itemBuilder: (context, index) {
-              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
-              return TvFocusable(
-                autoFocus: tab == FeedTab.home && index == 0,
-                scaleFactor: 1.03,
-                normalBackgroundColor: const Color(0xFF181818),
-                focusedBackgroundColor: const Color(0xFF22222A),
-                focusedBorderColor: Colors.white,
-                onTap: () => widget.onSelectVideo(video),
-                child: VideoThumbnailCard(video: video, compact: false),
-              );
-            },
+          final isHome = tab == FeedTab.home;
+          final hasHomeFeedback = isHome &&
+              videos.any((v) => v.canMarkNotInterested || v.canDontRecommendChannel);
+          final manageMode = hasHomeFeedback && _homeManageMode;
+          final gridKey = isHome ? const Key('tv_feed_grid') : Key('tv_${tab.name}_grid');
+
+          final grid = manageMode
+              ? GridView.custom(
+                  key: gridKey,
+                  padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 20,
+                    crossAxisSpacing: 20,
+                    childAspectRatio: 16 / 19.5,
+                  ),
+                  childrenDelegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+                      return Container(
+                        key: ValueKey('tv_home_card_${video.id}'),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF181818),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            VideoThumbnailCard(video: video, compact: false),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (video.canMarkNotInterested)
+                                    _buildTvHomeFeedbackButton(
+                                      actionKey: Key('tv_home_not_interested_${video.id}'),
+                                      icon: Icons.not_interested_rounded,
+                                      label: 'Not interested',
+                                      onTap: () => _submitHomeVideoFeedback(
+                                        video,
+                                        VideoFeedbackAction.notInterested,
+                                      ),
+                                    ),
+                                  if (video.canMarkNotInterested && video.canDontRecommendChannel)
+                                    const SizedBox(height: 6),
+                                  if (video.canDontRecommendChannel)
+                                    _buildTvHomeFeedbackButton(
+                                      actionKey: Key('tv_home_dont_recommend_${video.id}'),
+                                      icon: Icons.remove_circle_outline_rounded,
+                                      label: "Don't recommend channel",
+                                      onTap: () => _submitHomeVideoFeedback(
+                                        video,
+                                        VideoFeedbackAction.dontRecommendChannel,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                    childCount: videos.length,
+                    findChildIndexCallback: (key) {
+                      for (var i = 0; i < videos.length; i++) {
+                        if (ValueKey('tv_home_card_${videos[i].id}') == key) return i;
+                      }
+                      return null;
+                    },
+                  ),
+                )
+              : GridView.builder(
+                  key: gridKey,
+                  padding: hasHomeFeedback
+                      ? const EdgeInsets.fromLTRB(24, 12, 24, 24)
+                      : const EdgeInsets.all(24),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 20,
+                    crossAxisSpacing: 20,
+                    childAspectRatio: 16 / 14,
+                  ),
+                  itemCount: videos.length,
+                  itemBuilder: (context, index) {
+                    final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+                    return TvFocusable(
+                      autoFocus: isHome && index == 0,
+                      scaleFactor: 1.03,
+                      normalBackgroundColor: const Color(0xFF181818),
+                      focusedBackgroundColor: const Color(0xFF22222A),
+                      focusedBorderColor: Colors.white,
+                      onTap: () => widget.onSelectVideo(video),
+                      child: VideoThumbnailCard(video: video, compact: false),
+                    );
+                  },
+                );
+
+          if (!hasHomeFeedback) return grid;
+          return Column(
+            children: [
+              _buildTvManageToggle(
+                toggleKey: const Key('tv_home_manage_toggle'),
+                manageMode: manageMode,
+                onToggle: () => setState(() => _homeManageMode = !_homeManageMode),
+              ),
+              Expanded(child: grid),
+            ],
           );
         }
 
@@ -829,6 +1090,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
             itemCount: videos.length,
             itemBuilder: (context, index) {
               final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
+              final isHome = tab == FeedTab.home;
               return InkWell(
                 onTap: () => widget.onSelectVideo(video),
                 child: Padding(
@@ -841,6 +1103,15 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
                       videoId: video.id,
                       title: video.title,
                     ),
+                    onNotInterested: (isHome && video.canMarkNotInterested)
+                        ? () => _submitHomeVideoFeedback(video, VideoFeedbackAction.notInterested)
+                        : null,
+                    onDontRecommendChannel: (isHome && video.canDontRecommendChannel)
+                        ? () => _submitHomeVideoFeedback(
+                              video,
+                              VideoFeedbackAction.dontRecommendChannel,
+                            )
+                        : null,
                   ),
                 ),
               );
@@ -851,7 +1122,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _showChannelsActionError(String action, Object error) {
+  void _showActionError(String action, Object error) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -880,7 +1151,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       } else {
         unawaited(_loadTab(FeedTab.channels, refresh: false, silent: true));
       }
-      _showChannelsActionError('hide channel', e);
+      _showActionError('hide channel', e);
     }
   }
 
@@ -895,7 +1166,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       return mounted && _serverGeneration == generation;
     } catch (e) {
       if (mounted && _serverGeneration == generation) {
-        _showChannelsActionError('hide channel', e);
+        _showActionError('hide channel', e);
       }
       return false;
     }
@@ -931,7 +1202,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
         if (_channelMutationSeq == mutationSeq) {
           setState(() => _channels = previous);
         }
-        _showChannelsActionError('save channel order', e);
+        _showActionError('save channel order', e);
       }
     });
     _channelsOrderQueue = next;
@@ -983,44 +1254,10 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
           : const <String>[];
       return Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TvFocusable(
-                  key: const Key('tv_channels_manage_toggle'),
-                  borderRadius: BorderRadius.circular(20),
-                  normalBackgroundColor:
-                      _channelsManageMode ? const Color(0xFF281217) : const Color(0xFF1A1A22),
-                  normalBorderColor:
-                      _channelsManageMode ? const Color(0xFFFF0033) : Colors.white24,
-                  focusedBackgroundColor: const Color(0xFF2A2A35),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  onTap: () => setState(() => _channelsManageMode = !_channelsManageMode),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _channelsManageMode ? Icons.check_rounded : Icons.tune_rounded,
-                        color: Colors.white,
-                        size: 16,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        _channelsManageMode ? 'Done' : 'Manage',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+          _buildTvManageToggle(
+            toggleKey: const Key('tv_channels_manage_toggle'),
+            manageMode: _channelsManageMode,
+            onToggle: () => setState(() => _channelsManageMode = !_channelsManageMode),
           ),
           Expanded(
             child: GridView.custom(

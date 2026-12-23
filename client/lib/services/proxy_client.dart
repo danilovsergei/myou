@@ -425,6 +425,36 @@ class ProxyClient extends ChangeNotifier {
     _setConnected(true);
   }
 
+  /// Submits a Home feed feedback action ("Not interested" / "Don't recommend channel").
+  Future<void> submitVideoFeedback({
+    required String videoId,
+    required VideoFeedbackAction action,
+    String channelId = '',
+    String channel = '',
+  }) async {
+    final encodedId = Uri.encodeComponent(videoId.trim());
+    final uri = Uri.parse('$_baseUrl/api/video/$encodedId/feedback');
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'action': action.apiValue,
+            if (channelId.isNotEmpty) 'channelId': channelId,
+            if (channel.isNotEmpty) 'channel': channel,
+          }),
+        )
+        .timeout(_initialRequestTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      final err = _extractError(resp.body);
+      LogService.instance.log(
+        '[PROXY] submitVideoFeedback($videoId, ${action.apiValue}) HTTP ${resp.statusCode}: $err',
+      );
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+  }
+
   Future<List<PlaylistSummary>> fetchPlaylists({
     int limit = 50,
     bool refresh = false,

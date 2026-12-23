@@ -55,6 +55,7 @@ class MyouProxyServer {
   static const int _maxChannelHideBodyBytes = 4096;
   static const int _maxChannelOrderBodyBytes = 16384;
   static const int _maxVideoLikeBodyBytes = 2048;
+  static const int _maxVideoFeedbackBodyBytes = 2048;
   static const int _maxPinnedChannels = 100;
   static const Set<String> _allowedTranscribeMimeTypes = {
     'audio/wav',
@@ -81,6 +82,7 @@ class MyouProxyServer {
   RelatedVideosRunner? _relatedRunner;
   final bool _ownsRelatedRunner;
   VideoLikeRunner? _videoLikeRunner;
+  VideoFeedbackRunner? _videoFeedbackRunner;
   RecommendationsFetcher? _recommendationsInnertubeFetcher;
   RecommendationsFetcher? _subscriptionsFetcher;
   SubscribedChannelsFetcher? _subscribedChannelsFetcher;
@@ -113,6 +115,7 @@ class MyouProxyServer {
   static final RegExp _playlistIdRegex = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
 
   int _browseCacheEpoch = 0;
+  int _recommendationsEpoch = 0;
   final Map<int, _CachedEntry<List<RecommendedVideo>>> _recommendationsCache = {};
   final Map<int, Future<List<RecommendedVideo>>> _inFlightRecommendations = {};
   final Map<int, _CachedEntry<List<RecommendedVideo>>> _subscriptionsCache = {};
@@ -166,6 +169,7 @@ class MyouProxyServer {
     SearchVideosRunner? searchRunner,
     RelatedVideosRunner? relatedRunner,
     VideoLikeRunner? videoLikeRunner,
+    VideoFeedbackRunner? videoFeedbackRunner,
     RecommendationsFetcher? recommendationsInnertubeFetcher,
     RecommendationsFetcher? subscriptionsFetcher,
     SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -206,6 +210,7 @@ class MyouProxyServer {
       relatedRunner: relatedRunner,
       ownsRelatedRunner: ownsRelated,
       videoLikeRunner: videoLikeRunner,
+      videoFeedbackRunner: videoFeedbackRunner,
       recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
       subscriptionsFetcher: subscriptionsFetcher,
       subscribedChannelsFetcher: subscribedChannelsFetcher,
@@ -244,6 +249,7 @@ class MyouProxyServer {
       );
       server._relatedRunner = innertubeFetcher;
       server._videoLikeRunner ??= innertubeFetcher;
+      server._videoFeedbackRunner ??= innertubeFetcher;
       server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
       server._subscriptionsFetcher ??= ({required int limit}) =>
           innertubeFetcher.fetchSubscriptions(limit: limit);
@@ -294,6 +300,7 @@ class MyouProxyServer {
     required RelatedVideosRunner? relatedRunner,
     required bool ownsRelatedRunner,
     required VideoLikeRunner? videoLikeRunner,
+    required VideoFeedbackRunner? videoFeedbackRunner,
     required RecommendationsFetcher? recommendationsInnertubeFetcher,
     required RecommendationsFetcher? subscriptionsFetcher,
     required SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -322,6 +329,7 @@ class MyouProxyServer {
         _relatedRunner = relatedRunner,
         _ownsRelatedRunner = ownsRelatedRunner,
         _videoLikeRunner = videoLikeRunner,
+        _videoFeedbackRunner = videoFeedbackRunner,
         _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
         _subscriptionsFetcher = subscriptionsFetcher,
         _subscribedChannelsFetcher = subscribedChannelsFetcher,
@@ -602,6 +610,8 @@ class MyouProxyServer {
 
   void _invalidateRecommendationsCache() {
     _browseCacheEpoch++;
+    _recommendationsEpoch++;
+    _inFlightRecommendations.clear();
     _recommendationsCache.clear();
     _relatedCache.clear();
     _historyCache.clear();
@@ -730,6 +740,8 @@ class MyouProxyServer {
         final rest = path.substring('/api/video/'.length).split('/');
         if (rest.length == 2 && rest[1] == 'like') {
           await _handleVideoLike(req, rest[0].trim());
+        } else if (rest.length == 2 && rest[1] == 'feedback') {
+          await _handleVideoFeedback(req, rest[0].trim());
         } else {
           await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
         }
@@ -786,26 +798,39 @@ class MyouProxyServer {
         : defaultRecommendationsLimit;
     final forceRefresh = req.uri.queryParameters['refresh'] == '1';
 
-    final cached = _recommendationsCache[limit];
-    if (!forceRefresh && cached != null && !cached.isExpired) {
-      await _sendJson(req, HttpStatus.ok, {
-        'videos': cached.value.map((v) => v.toJson()).toList(),
-        'fetchedAt': cached.createdAt.toUtc().toIso8601String(),
-        'cached': true,
-      });
-      return;
+    if (forceRefresh) {
+      _recommendationsCache.remove(limit);
+      _inFlightRecommendations.remove(limit);
+      _recommendationsEpoch++;
+    } else {
+      final cached = _recommendationsCache[limit];
+      if (cached != null && !cached.isExpired) {
+        await _sendJson(req, HttpStatus.ok, {
+          'videos': cached.value.map((v) => v.toJson()).toList(),
+          'fetchedAt': cached.createdAt.toUtc().toIso8601String(),
+          'cached': true,
+        });
+        return;
+      }
     }
 
-    final future = _inFlightRecommendations.putIfAbsent(
-      limit,
-      () => _fetchRecommendationsWithWatchProgress(limit: limit).whenComplete(() {
-        _inFlightRecommendations.remove(limit);
-      }),
-    );
+    var isCreator = false;
+    late final Future<List<RecommendedVideo>> future;
+    future = _inFlightRecommendations.putIfAbsent(limit, () {
+      isCreator = true;
+      return _fetchRecommendationsWithWatchProgress(limit: limit).whenComplete(() {
+        if (identical(_inFlightRecommendations[limit], future)) {
+          _inFlightRecommendations.remove(limit);
+        }
+      });
+    });
+    final expectedEpoch = _recommendationsEpoch;
 
     final videos = await future;
     final entry = _CachedEntry(videos, _recommendationsTtl);
-    _recommendationsCache[limit] = entry;
+    if (isCreator && _recommendationsEpoch == expectedEpoch) {
+      _recommendationsCache[limit] = entry;
+    }
     _recordPassiveChannels(
       videos.map((v) => (channelId: v.channelId, name: v.channel, avatarUrl: '')),
     );
@@ -1444,6 +1469,130 @@ class MyouProxyServer {
     if (payload != null) {
       await _sendJson(req, HttpStatus.ok, payload);
     }
+  }
+
+  void _evictFeedbackFromRecommendationsCache({
+    required String videoId,
+    required String action,
+    String channelId = '',
+    String channelName = '',
+  }) {
+    _recommendationsEpoch++;
+    _inFlightRecommendations.clear();
+
+    var resolvedChannelId = channelId.trim();
+    var resolvedChannelName = channelName.trim();
+    if (action == 'dont_recommend_channel' &&
+        resolvedChannelId.isEmpty &&
+        resolvedChannelName.isEmpty) {
+      for (final entry in _recommendationsCache.values) {
+        for (final v in entry.value) {
+          if (v.id == videoId) {
+            resolvedChannelId = v.channelId.trim();
+            resolvedChannelName = v.channel.trim();
+            break;
+          }
+        }
+        if (resolvedChannelId.isNotEmpty || resolvedChannelName.isNotEmpty) break;
+      }
+    }
+
+    final lowerName = resolvedChannelName.toLowerCase();
+    final emptyKeys = <int>[];
+    for (final entry in _recommendationsCache.entries) {
+      final cached = entry.value;
+      final filtered = cached.value.where((v) {
+        if (action == 'not_interested') {
+          return v.id != videoId;
+        }
+        if (resolvedChannelId.isNotEmpty) {
+          return v.channelId != resolvedChannelId;
+        }
+        if (lowerName.isNotEmpty) {
+          return v.channel.trim().toLowerCase() != lowerName;
+        }
+        return v.id != videoId;
+      }).toList();
+      if (filtered.isEmpty) {
+        emptyKeys.add(entry.key);
+      } else {
+        final remainingTtl = cached.expiresAt.difference(DateTime.now());
+        if (remainingTtl <= Duration.zero) {
+          emptyKeys.add(entry.key);
+        } else {
+          _recommendationsCache[entry.key] = _CachedEntry(filtered, remainingTtl);
+        }
+      }
+    }
+    for (final key in emptyKeys) {
+      _recommendationsCache.remove(key);
+    }
+  }
+
+  Future<void> _handleVideoFeedback(HttpRequest req, String videoId) async {
+    if (!_videoIdRegex.hasMatch(videoId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId'});
+      return;
+    }
+
+    final body = await _readPostJsonObject(req, _maxVideoFeedbackBodyBytes);
+    if (body == null) return;
+
+    final feedbackRunner = _videoFeedbackRunner;
+    if (feedbackRunner == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': 'video feedback API not configured',
+      });
+      return;
+    }
+    final rawAction = body['action'];
+    if (rawAction is! String ||
+        !InnertubeRelatedVideosFetcher.validFeedbackActions.contains(rawAction)) {
+      await _sendJson(req, HttpStatus.badRequest, {
+        'error': 'action must be one of: not_interested, dont_recommend_channel',
+      });
+      return;
+    }
+    final rawChannelId = body['channelId'];
+    final rawChannel = body['channel'];
+    if ((rawChannelId != null && rawChannelId is! String) ||
+        (rawChannel != null && rawChannel is! String)) {
+      await _sendJson(req, HttpStatus.badRequest, {
+        'error': 'channelId and channel must be strings',
+      });
+      return;
+    }
+    final channelId = (rawChannelId as String?)?.trim() ?? '';
+    final channel = (rawChannel as String?)?.trim() ?? '';
+
+    try {
+      await feedbackRunner.submitVideoFeedback(videoId, rawAction);
+    } on FeedbackTokenUnavailableException catch (e) {
+      await _sendJson(req, HttpStatus.conflict, {'error': e.message});
+      return;
+    } on StateError catch (e) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {'error': e.message});
+      return;
+    } on HttpException catch (e) {
+      await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+      return;
+    } on TimeoutException catch (e) {
+      await _sendJson(req, HttpStatus.badGateway, {'error': e.message ?? 'upstream timeout'});
+      return;
+    }
+
+    _evictFeedbackFromRecommendationsCache(
+      videoId: videoId,
+      action: rawAction,
+      channelId: channelId,
+      channelName: channel,
+    );
+    _log('[FEEDBACK] $videoId -> $rawAction (channelId="$channelId")');
+    await _sendJson(req, HttpStatus.ok, {
+      'status': 'ok',
+      'videoId': videoId,
+      'action': rawAction,
+    });
   }
 
   Future<void> _handleWatchProgress(HttpRequest req, String videoId) async {
