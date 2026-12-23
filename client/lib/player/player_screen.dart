@@ -106,6 +106,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _relatedLoading = false;
   String? _relatedError;
   bool _showRelatedCarousel = false;
+  late VideoLikeInfo _likeInfo;
+  VideoLikeStatus _confirmedLikeStatus = VideoLikeStatus.none;
+  bool _hasConfirmedLikeMutation = false;
+  int _likeMutationSeq = 0;
+  Future<void> _likeActionQueue = Future<void>.value();
   VideoStreamOption? _selectedStream;
   String _audioUrl = '';
   late String _title;
@@ -178,6 +183,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _channel = widget.video.channel;
     _channelId = widget.video.channelId;
     _isLive = widget.video.isLive;
+    _likeInfo = VideoLikeInfo(videoId: widget.video.id);
 
     _ownsMediaBridge = widget.mediaServiceBridge == null;
     _mediaBridge = widget.mediaServiceBridge ?? MediaServiceBridge(enabledOverride: !widget.isTv && !kIsWeb && Platform.isAndroid);
@@ -223,6 +229,59 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _bindStreams();
     _loadAndPlay(startAt: hasInitialPos ? initialPos : null);
     _loadRelatedVideos();
+    if (!widget.isTv) {
+      unawaited(_loadVideoLikeStatus());
+    }
+  }
+
+  Future<void> _loadVideoLikeStatus() async {
+    if (!mounted || _isExiting) return;
+    try {
+      final info = await widget.proxyClient.fetchVideoLikeStatus(widget.video.id);
+      if (!mounted || _isExiting) return;
+      setState(() {
+        if (!_hasConfirmedLikeMutation) {
+          _confirmedLikeStatus = info.status;
+        }
+        if (_likeMutationSeq == 0) {
+          _likeInfo = info;
+        } else {
+          _likeInfo = _likeInfo.copyWith(
+            likeCountText: info.likeCountText,
+            likedCountText: info.likedCountText,
+            authenticated: info.authenticated,
+          );
+        }
+      });
+    } catch (e) {
+      LogService.instance.log('[MYOU_PLAYER] fetchVideoLikeStatus failed: $e');
+    }
+  }
+
+  void _toggleLikeStatus(VideoLikeStatus tapped) {
+    final nextStatus = _likeInfo.status == tapped ? VideoLikeStatus.none : tapped;
+    final seq = ++_likeMutationSeq;
+    setState(() {
+      _likeInfo = _likeInfo.copyWith(status: nextStatus);
+    });
+    final next = _likeActionQueue.then((_) async {
+      try {
+        await widget.proxyClient.setVideoLikeStatus(widget.video.id, nextStatus);
+        _hasConfirmedLikeMutation = true;
+        _confirmedLikeStatus = nextStatus;
+      } catch (e) {
+        if (!mounted || _isExiting) return;
+        if (_likeMutationSeq == seq) {
+          setState(() => _likeInfo = _likeInfo.copyWith(status: _confirmedLikeStatus));
+        }
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text('Failed to update rating: $e')),
+          );
+      }
+    });
+    _likeActionQueue = next;
   }
 
   Future<void> _loadRelatedVideos({bool refresh = false}) async {
@@ -1678,6 +1737,86 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  Widget _buildPortraitLikePill() {
+    final isLiked = _likeInfo.status == VideoLikeStatus.like;
+    final isDisliked = _likeInfo.status == VideoLikeStatus.dislike;
+    final countText = _likeInfo.displayLikeCount;
+
+    return Row(
+      children: [
+        Container(
+          key: const Key('portrait_like_dislike_pill'),
+          decoration: BoxDecoration(
+            color: const Color(0xFF18181F),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Tooltip(
+                  message: isLiked ? 'Unlike' : 'Like',
+                  child: InkWell(
+                    key: const Key('portrait_like_button'),
+                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(20)),
+                    onTap: () => _toggleLikeStatus(VideoLikeStatus.like),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isLiked ? Icons.thumb_up_rounded : Icons.thumb_up_outlined,
+                              color: Colors.white,
+                              size: 19,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              countText.isNotEmpty ? countText : 'Like',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Container(width: 1, height: 22, color: Colors.white12),
+                Tooltip(
+                  message: isDisliked ? 'Remove dislike' : 'Dislike',
+                  child: InkWell(
+                    key: const Key('portrait_dislike_button'),
+                    borderRadius: const BorderRadius.horizontal(right: Radius.circular(20)),
+                    onTap: () => _toggleLikeStatus(VideoLikeStatus.dislike),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                        child: Icon(
+                          isDisliked ? Icons.thumb_down_rounded : Icons.thumb_down_outlined,
+                          color: Colors.white,
+                          size: 19,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildPortraitDetailsPanel() {
     final formattedDate = formatUploadDate(_uploadDate);
     final channelInitial = _channel.isNotEmpty ? _channel[0].toUpperCase() : 'C';
@@ -1780,6 +1919,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               ),
             ],
           ),
+          const SizedBox(height: 10),
+          _buildPortraitLikePill(),
           const SizedBox(height: 14),
           if (_chapters.isNotEmpty) ...[
             PortraitChaptersSection(

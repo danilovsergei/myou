@@ -12,6 +12,12 @@ abstract interface class RelatedVideosRunner {
   Future<List<RecommendedVideo>> fetchRelatedVideos(String videoId, {int limit = 20});
 }
 
+/// Interface for reading and updating a user's YouTube like/dislike state for a video.
+abstract interface class VideoLikeRunner {
+  Future<VideoLikeInfo> fetchVideoLikeStatus(String videoId);
+  Future<void> setVideoLikeStatus(String videoId, String status);
+}
+
 /// Cached YouTube cookie credentials held in server RAM only.
 class YouTubeCookieSnapshot {
   final String cookieHeader;
@@ -319,10 +325,18 @@ print(json.dumps({
 
 /// Fetches related ("Up Next") videos and authenticated browse feeds directly
 /// from YouTube Innertube APIs (`/youtubei/v1/next`, `/youtubei/v1/browse`).
-class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
+class InnertubeRelatedVideosFetcher implements RelatedVideosRunner, VideoLikeRunner {
   static const String _origin = 'https://www.youtube.com';
   static const String _nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
   static const String _browseUrl = 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
+  static const String _likeUrl = 'https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false';
+  static const String _dislikeUrl =
+      'https://www.youtube.com/youtubei/v1/like/dislike?prettyPrint=false';
+  static const String _removeLikeUrl =
+      'https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false';
+  static const Set<String> validLikeStatuses = {'like', 'dislike', 'none'};
+  static const Duration _likeInfoTtl = Duration(minutes: 2);
+  static const int _maxLikeCacheEntries = 64;
   static const String _clientVersion = '2.20261201.00.00';
   static const int _maxBrowseContinuationPages = 4;
   static const String _defaultUserAgent =
@@ -334,6 +348,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
   final HttpClient? _ownedHttpClient;
   final void Function(String)? logger;
   final Duration timeout;
+  final Map<String, ({VideoLikeInfo info, DateTime expiresAt})> _likeInfoCache = {};
+  final Map<String, int> _likeMutationGen = {};
 
   InnertubeRelatedVideosFetcher({
     this.cookieProvider,
@@ -409,6 +425,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       'context': _clientContext,
     });
 
+    final likeGen = _likeMutationGen[videoId] ?? 0;
     final resp = await _postJson(Uri.parse(_nextUrl), headers, body);
     if (resp.statusCode != HttpStatus.ok) {
       final msg = 'Innertube /next HTTP ${resp.statusCode} for $videoId (auth=${cookies != null})';
@@ -419,7 +436,253 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     if (decoded is! Map<String, dynamic>) {
       throw FormatException('Innertube /next returned non-object JSON for $videoId');
     }
+    if (cookies != null && !isUnauthenticatedResponse(decoded)) {
+      _maybeCacheLikeInfo(
+        parseLikeInfoFromNextResponse(decoded, videoId: videoId, authenticated: true),
+        expectedGen: likeGen,
+      );
+    }
     return parseNextResponse(decoded, excludeVideoId: videoId, limit: limit);
+  }
+
+  void _maybeCacheLikeInfo(VideoLikeInfo info, {required int expectedGen}) {
+    if ((_likeMutationGen[info.videoId] ?? 0) != expectedGen) return;
+    if (info.likeCountText.isEmpty && info.status == 'none') return;
+    _cacheLikeInfo(info);
+  }
+
+  void _cacheLikeInfo(VideoLikeInfo info) {
+    _likeInfoCache.remove(info.videoId);
+    if (_likeInfoCache.length >= _maxLikeCacheEntries) {
+      final now = DateTime.now();
+      _likeInfoCache.removeWhere((_, entry) => now.isAfter(entry.expiresAt));
+      if (_likeInfoCache.length >= _maxLikeCacheEntries) {
+        _likeInfoCache.remove(_likeInfoCache.keys.first);
+      }
+    }
+    _likeInfoCache[info.videoId] = (info: info, expiresAt: DateTime.now().add(_likeInfoTtl));
+  }
+
+  static String _sanitizeLikeCountTitle(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final lower = trimmed.toLowerCase();
+    if (lower == 'like' || lower == 'liked' || lower == 'dislike') return '';
+    return trimmed;
+  }
+
+  static String _normalizeYouTubeLikeStatus(String raw) {
+    switch (raw.trim().toUpperCase()) {
+      case 'LIKE':
+        return 'like';
+      case 'DISLIKE':
+        return 'dislike';
+      default:
+        return 'none';
+    }
+  }
+
+  static VideoLikeInfo parseLikeInfoFromNextResponse(
+    Map<String, dynamic> data, {
+    required String videoId,
+    required bool authenticated,
+  }) {
+    final primaryContents = _asList(
+      _asMap(_asMap(_asMap(_asMap(data['contents'])['twoColumnWatchNextResults'])['results'])['results'])['contents'],
+    );
+    Map<String, dynamic> likeVm = const {};
+    for (final rawItem in primaryContents) {
+      final primary = _asMap(_asMap(rawItem)['videoPrimaryInfoRenderer']);
+      if (primary.isEmpty) continue;
+      final buttons = _asList(_asMap(_asMap(primary['videoActions'])['menuRenderer'])['topLevelButtons']);
+      for (final rawBtn in buttons) {
+        final seg = _asMap(_asMap(rawBtn)['segmentedLikeDislikeButtonViewModel']);
+        if (seg.isNotEmpty) {
+          likeVm = _asMap(_asMap(seg['likeButtonViewModel'])['likeButtonViewModel']);
+          break;
+        }
+      }
+      if (likeVm.isNotEmpty) break;
+    }
+
+    final toggle = _asMap(_asMap(likeVm['toggleButtonViewModel'])['toggleButtonViewModel']);
+    final defaultTitle = _sanitizeLikeCountTitle(
+      (_asMap(_asMap(toggle['defaultButtonViewModel'])['buttonViewModel'])['title'] ?? '').toString(),
+    );
+    final toggledTitle = _sanitizeLikeCountTitle(
+      (_asMap(_asMap(toggle['toggledButtonViewModel'])['buttonViewModel'])['title'] ?? '').toString(),
+    );
+
+    var rawStatus = (_asMap(likeVm['likeStatusEntity'])['likeStatus'] ?? '').toString();
+    if (rawStatus.isEmpty) {
+      final mutations = _asList(_asMap(_asMap(data['frameworkUpdates'])['entityBatchUpdate'])['mutations']);
+      for (final rawMutation in mutations) {
+        final candidate = (_asMap(_asMap(_asMap(rawMutation)['payload'])['likeStatusEntity'])['likeStatus'] ?? '').toString();
+        if (candidate.isNotEmpty) {
+          rawStatus = candidate;
+          break;
+        }
+      }
+    }
+
+    return VideoLikeInfo(
+      videoId: videoId,
+      status: _normalizeYouTubeLikeStatus(rawStatus),
+      likeCountText: defaultTitle,
+      likedCountText: toggledTitle.isNotEmpty ? toggledTitle : defaultTitle,
+      authenticated: authenticated,
+    );
+  }
+
+  Future<VideoLikeInfo> _fetchLikeStatusOnce(
+    String videoId, {
+    YouTubeCookieSnapshot? cookies,
+  }) async {
+    final headers = _buildHeaders(referer: '$_origin/watch?v=$videoId', cookies: cookies);
+    final body = jsonEncode({'videoId': videoId, 'context': _clientContext});
+    final likeGen = _likeMutationGen[videoId] ?? 0;
+    final resp = await _postJson(Uri.parse(_nextUrl), headers, body);
+    if (cookies != null &&
+        (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden)) {
+      final msg = 'Innertube /next like status HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[LIKE] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /next like status HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[LIKE] $msg');
+      throw HttpException(msg);
+    }
+    final decoded = jsonDecode(resp.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw FormatException('Innertube /next returned non-object JSON for $videoId');
+    }
+    if (cookies != null && isUnauthenticatedResponse(decoded)) {
+      throw _InnertubeAuthException('Innertube /next returned logged_in=0 for $videoId');
+    }
+    final info = parseLikeInfoFromNextResponse(
+      decoded,
+      videoId: videoId,
+      authenticated: cookies != null,
+    );
+    if (info.authenticated) {
+      _maybeCacheLikeInfo(info, expectedGen: likeGen);
+    }
+    return info;
+  }
+
+  @override
+  Future<VideoLikeInfo> fetchVideoLikeStatus(String videoId) async {
+    final cached = _likeInfoCache[videoId];
+    if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
+      return cached.info;
+    }
+
+    final provider = cookieProvider;
+    YouTubeCookieSnapshot? snapshot;
+    if (provider != null) {
+      snapshot = await provider.getCookies();
+    }
+    if (snapshot != null && snapshot.cookieHeader.isNotEmpty) {
+      try {
+        return await _fetchLikeStatusOnce(videoId, cookies: snapshot);
+      } on _InnertubeAuthException catch (e) {
+        if (provider is RefreshableYouTubeCookieProvider) {
+          logger?.call('[LIKE] Stale session ($e); refreshing cookies and retrying once');
+          final refreshed = await provider.refreshCookies(staleSnapshot: snapshot);
+          if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+            try {
+              return await _fetchLikeStatusOnce(videoId, cookies: refreshed);
+            } on _InnertubeAuthException {
+              return _fetchLikeStatusOnce(videoId);
+            }
+          }
+        }
+        return _fetchLikeStatusOnce(videoId);
+      }
+    }
+    return _fetchLikeStatusOnce(videoId);
+  }
+
+  Future<void> _setLikeStatusOnce(
+    String videoId,
+    String status,
+    YouTubeCookieSnapshot cookies,
+  ) async {
+    final String url;
+    switch (status) {
+      case 'like':
+        url = _likeUrl;
+        break;
+      case 'dislike':
+        url = _dislikeUrl;
+        break;
+      case 'none':
+        url = _removeLikeUrl;
+        break;
+      default:
+        throw ArgumentError.value(status, 'status', 'must be one of: like, dislike, none');
+    }
+    final headers = _buildHeaders(referer: '$_origin/watch?v=$videoId', cookies: cookies);
+    final body = jsonEncode({
+      'context': _clientContext,
+      'target': {'videoId': videoId},
+    });
+    final resp = await _postJson(Uri.parse(url), headers, body);
+    if (resp.statusCode == HttpStatus.unauthorized || resp.statusCode == HttpStatus.forbidden) {
+      final msg = 'Innertube /like/$status HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[LIKE] $msg');
+      throw _InnertubeAuthException(msg, statusCode: resp.statusCode);
+    }
+    if (resp.statusCode != HttpStatus.ok) {
+      final msg = 'Innertube /like/$status HTTP ${resp.statusCode} for $videoId';
+      logger?.call('[LIKE] $msg');
+      throw HttpException(msg);
+    }
+    if (resp.body.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic> && isUnauthenticatedResponse(decoded)) {
+          throw _InnertubeAuthException('Innertube /like/$status returned logged_in=0 for $videoId');
+        }
+      } on FormatException {
+        // HTTP 200 mutation succeeded even if response body is non-JSON.
+      }
+    }
+  }
+
+  @override
+  Future<void> setVideoLikeStatus(String videoId, String status) async {
+    if (!validLikeStatuses.contains(status)) {
+      throw ArgumentError.value(status, 'status', 'must be one of: like, dislike, none');
+    }
+    final snapshot = await _requireCookies('[LIKE]');
+    try {
+      await _setLikeStatusOnce(videoId, status, snapshot);
+    } on _InnertubeAuthException catch (e) {
+      final provider = cookieProvider;
+      if (provider is RefreshableYouTubeCookieProvider) {
+        logger?.call('[LIKE] Stale session on set ($e); refreshing cookies and retrying once');
+        final refreshed = await provider.refreshCookies(staleSnapshot: snapshot);
+        if (refreshed != null && refreshed.cookieHeader.isNotEmpty) {
+          try {
+            await _setLikeStatusOnce(videoId, status, refreshed);
+          } on _InnertubeAuthException catch (retryErr) {
+            _throwPublicAuthError('[LIKE]', retryErr);
+          }
+        } else {
+          _throwPublicAuthError('[LIKE]', e);
+        }
+      } else {
+        _throwPublicAuthError('[LIKE]', e);
+      }
+    }
+
+    _likeMutationGen[videoId] = (_likeMutationGen[videoId] ?? 0) + 1;
+    final existing = _likeInfoCache[videoId];
+    if (existing != null) {
+      _cacheLikeInfo(existing.info.copyWith(status: status, authenticated: true));
+    }
   }
 
   Future<({int statusCode, String body})> _postJson(

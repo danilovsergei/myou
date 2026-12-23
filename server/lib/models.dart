@@ -293,3 +293,41 @@ class SearchResultsData {
     this.videos = const [],
   });
 }
+
+class VideoLikeInfo {
+  final String videoId;
+  final String status; // 'like' | 'dislike' | 'none'
+  final String likeCountText;
+  final String likedCountText;
+  final bool authenticated;
+
+  const VideoLikeInfo({
+    required this.videoId,
+    this.status = 'none',
+    this.likeCountText = '',
+    this.likedCountText = '',
+    this.authenticated = false,
+  });
+
+  VideoLikeInfo copyWith({
+    String? status,
+    String? likeCountText,
+    String? likedCountText,
+    bool? authenticated,
+  }) =>
+      VideoLikeInfo(
+        videoId: videoId,
+        status: status ?? this.status,
+        likeCountText: likeCountText ?? this.likeCountText,
+        likedCountText: likedCountText ?? this.likedCountText,
+        authenticated: authenticated ?? this.authenticated,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'videoId': videoId,
+        'status': status,
+        'likeCountText': likeCountText,
+        'likedCountText': likedCountText,
+        'authenticated': authenticated,
+      };
+}

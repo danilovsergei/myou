@@ -346,6 +346,67 @@ class SearchResults {
   });
 }
 
+enum VideoLikeStatus {
+  none('none'),
+  like('like'),
+  dislike('dislike');
+
+  final String apiValue;
+  const VideoLikeStatus(this.apiValue);
+
+  static VideoLikeStatus fromApi(String? raw) {
+    switch (raw?.trim().toLowerCase()) {
+      case 'like':
+        return VideoLikeStatus.like;
+      case 'dislike':
+        return VideoLikeStatus.dislike;
+      default:
+        return VideoLikeStatus.none;
+    }
+  }
+}
+
+class VideoLikeInfo {
+  final String videoId;
+  final VideoLikeStatus status;
+  final String likeCountText;
+  final String likedCountText;
+  final bool authenticated;
+
+  const VideoLikeInfo({
+    required this.videoId,
+    this.status = VideoLikeStatus.none,
+    this.likeCountText = '',
+    this.likedCountText = '',
+    this.authenticated = false,
+  });
+
+  String get displayLikeCount =>
+      status == VideoLikeStatus.like && likedCountText.isNotEmpty ? likedCountText : likeCountText;
+
+  VideoLikeInfo copyWith({
+    VideoLikeStatus? status,
+    String? likeCountText,
+    String? likedCountText,
+    bool? authenticated,
+  }) =>
+      VideoLikeInfo(
+        videoId: videoId,
+        status: status ?? this.status,
+        likeCountText: likeCountText ?? this.likeCountText,
+        likedCountText: likedCountText ?? this.likedCountText,
+        authenticated: authenticated ?? this.authenticated,
+      );
+
+  factory VideoLikeInfo.fromJson(Map<String, dynamic> json) => VideoLikeInfo(
+        videoId: (json['videoId'] ?? '').toString().trim(),
+        status: VideoLikeStatus.fromApi(json['status']?.toString()),
+        likeCountText: (json['likeCountText'] ?? '').toString().trim(),
+        likedCountText: (json['likedCountText'] ?? '').toString().trim(),
+        authenticated: json['authenticated'] == true,
+      );
+}
+
 class WatchedChannelSummary {
   final String channelId;
   final String name;

@@ -641,6 +641,39 @@ class ProxyClient extends ChangeNotifier {
     return videos;
   }
 
+  /// Fetches the user's YouTube like/dislike status and like count for [videoId].
+  Future<VideoLikeInfo> fetchVideoLikeStatus(String videoId) async {
+    final encodedId = Uri.encodeComponent(videoId.trim());
+    final uri = Uri.parse('$_baseUrl/api/video/$encodedId/like');
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchVideoLikeStatus($videoId)');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchVideoLikeStatus($videoId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    return VideoLikeInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
+  }
+
+  /// Updates the user's YouTube like/dislike state (`like`, `dislike`, or `none`).
+  Future<void> setVideoLikeStatus(String videoId, VideoLikeStatus status) async {
+    final encodedId = Uri.encodeComponent(videoId.trim());
+    final uri = Uri.parse('$_baseUrl/api/video/$encodedId/like');
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({'status': status.apiValue}),
+        )
+        .timeout(_initialRequestTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] setVideoLikeStatus($videoId) HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+  }
+
   /// Transcribes a recorded voice-search clip via `POST /api/transcribe`.
   Future<String> transcribeAudio(
     Uint8List audioBytes, {

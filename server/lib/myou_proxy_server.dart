@@ -54,6 +54,7 @@ class MyouProxyServer {
   static const int _channelFeedCheckLimit = 60;
   static const int _maxChannelHideBodyBytes = 4096;
   static const int _maxChannelOrderBodyBytes = 16384;
+  static const int _maxVideoLikeBodyBytes = 2048;
   static const int _maxPinnedChannels = 100;
   static const Set<String> _allowedTranscribeMimeTypes = {
     'audio/wav',
@@ -79,6 +80,7 @@ class MyouProxyServer {
   final SearchVideosRunner? _searchRunner;
   RelatedVideosRunner? _relatedRunner;
   final bool _ownsRelatedRunner;
+  VideoLikeRunner? _videoLikeRunner;
   RecommendationsFetcher? _recommendationsInnertubeFetcher;
   RecommendationsFetcher? _subscriptionsFetcher;
   SubscribedChannelsFetcher? _subscribedChannelsFetcher;
@@ -163,6 +165,7 @@ class MyouProxyServer {
     ChannelVideosRunner? channelRunner,
     SearchVideosRunner? searchRunner,
     RelatedVideosRunner? relatedRunner,
+    VideoLikeRunner? videoLikeRunner,
     RecommendationsFetcher? recommendationsInnertubeFetcher,
     RecommendationsFetcher? subscriptionsFetcher,
     SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -202,6 +205,7 @@ class MyouProxyServer {
           (resolvedRunner is SearchVideosRunner ? resolvedRunner as SearchVideosRunner : null),
       relatedRunner: relatedRunner,
       ownsRelatedRunner: ownsRelated,
+      videoLikeRunner: videoLikeRunner,
       recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
       subscriptionsFetcher: subscriptionsFetcher,
       subscribedChannelsFetcher: subscribedChannelsFetcher,
@@ -239,6 +243,7 @@ class MyouProxyServer {
         logger: server._log,
       );
       server._relatedRunner = innertubeFetcher;
+      server._videoLikeRunner ??= innertubeFetcher;
       server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
       server._subscriptionsFetcher ??= ({required int limit}) =>
           innertubeFetcher.fetchSubscriptions(limit: limit);
@@ -288,6 +293,7 @@ class MyouProxyServer {
     required SearchVideosRunner? searchRunner,
     required RelatedVideosRunner? relatedRunner,
     required bool ownsRelatedRunner,
+    required VideoLikeRunner? videoLikeRunner,
     required RecommendationsFetcher? recommendationsInnertubeFetcher,
     required RecommendationsFetcher? subscriptionsFetcher,
     required SubscribedChannelsFetcher? subscribedChannelsFetcher,
@@ -315,6 +321,7 @@ class MyouProxyServer {
         _searchRunner = searchRunner,
         _relatedRunner = relatedRunner,
         _ownsRelatedRunner = ownsRelatedRunner,
+        _videoLikeRunner = videoLikeRunner,
         _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
         _subscriptionsFetcher = subscriptionsFetcher,
         _subscribedChannelsFetcher = subscribedChannelsFetcher,
@@ -719,6 +726,13 @@ class MyouProxyServer {
       } else if (path.startsWith('/api/watch-progress/')) {
         final videoId = path.substring('/api/watch-progress/'.length).trim();
         await _handleWatchProgress(req, videoId);
+      } else if (path.startsWith('/api/video/')) {
+        final rest = path.substring('/api/video/'.length).split('/');
+        if (rest.length == 2 && rest[1] == 'like') {
+          await _handleVideoLike(req, rest[0].trim());
+        } else {
+          await _sendJson(req, HttpStatus.notFound, {'error': 'Not Found'});
+        }
       } else if (path.startsWith('/api/channel/')) {
         final rest = path.substring('/api/channel/'.length).split('/');
         if (rest.length == 2 && rest[1] == 'videos') {
@@ -1359,6 +1373,77 @@ class MyouProxyServer {
       'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
       'cached': false,
     });
+  }
+
+  Future<void> _handleVideoLike(HttpRequest req, String videoId) async {
+    if (!_videoIdRegex.hasMatch(videoId)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid videoId'});
+      return;
+    }
+
+    if (req.method != 'GET' && req.method != 'POST') {
+      req.response.headers.set('Allow', 'GET, POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'GET or POST required'});
+      return;
+    }
+
+    final likeRunner = _videoLikeRunner;
+    if (likeRunner == null) {
+      await _sendJson(req, HttpStatus.serviceUnavailable, {
+        'error': 'video like API not configured',
+      });
+      return;
+    }
+
+    Future<Map<String, dynamic>?> runLikeAction(
+      Future<Map<String, dynamic>> Function() action,
+    ) async {
+      try {
+        return await action();
+      } on StateError catch (e) {
+        await _sendJson(req, HttpStatus.serviceUnavailable, {'error': e.message});
+        return null;
+      } on HttpException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+        return null;
+      } on FormatException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message});
+        return null;
+      } on TimeoutException catch (e) {
+        await _sendJson(req, HttpStatus.badGateway, {'error': e.message ?? 'upstream timeout'});
+        return null;
+      }
+    }
+
+    if (req.method == 'GET') {
+      final payload = await runLikeAction(() async {
+        final info = await likeRunner.fetchVideoLikeStatus(videoId);
+        return info.toJson();
+      });
+      if (payload != null) {
+        await _sendJson(req, HttpStatus.ok, payload);
+      }
+      return;
+    }
+
+    final body = await _readPostJsonObject(req, _maxVideoLikeBodyBytes);
+    if (body == null) return;
+    final rawStatus = body['status'];
+    if (rawStatus is! String || !InnertubeRelatedVideosFetcher.validLikeStatuses.contains(rawStatus)) {
+      await _sendJson(req, HttpStatus.badRequest, {
+        'error': 'status must be one of: like, dislike, none',
+      });
+      return;
+    }
+
+    final payload = await runLikeAction(() async {
+      await likeRunner.setVideoLikeStatus(videoId, rawStatus);
+      _log('[LIKE] $videoId -> $rawStatus');
+      return {'status': rawStatus, 'videoId': videoId};
+    });
+    if (payload != null) {
+      await _sendJson(req, HttpStatus.ok, payload);
+    }
   }
 
   Future<void> _handleWatchProgress(HttpRequest req, String videoId) async {
