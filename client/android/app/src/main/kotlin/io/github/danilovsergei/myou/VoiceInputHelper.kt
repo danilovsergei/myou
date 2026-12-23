@@ -3,14 +3,12 @@ package io.github.danilovsergei.myou
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
-import android.speech.RecognizerIntent
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
@@ -26,7 +24,7 @@ import kotlin.math.sqrt
 
 /**
  * Handles short voice-search audio capture (`AudioSource.VOICE_RECOGNITION`,
- * 16 kHz mono 16-bit PCM wrapped in WAV) and Android `RecognizerIntent` fallback.
+ * 16 kHz mono 16-bit PCM wrapped in WAV) for proxy-side Gemini transcription.
  */
 class VoiceInputHelper(private val activity: Activity) {
     companion object {
@@ -34,7 +32,6 @@ class VoiceInputHelper(private val activity: Activity) {
         private const val TAG = "VoiceInputHelper"
 
         private const val REQUEST_RECORD_AUDIO_CODE = 1002
-        private const val REQUEST_SPEECH_FALLBACK_CODE = 1003
 
         private const val SAMPLE_RATE_HZ = 16000
         private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
@@ -60,7 +57,6 @@ class VoiceInputHelper(private val activity: Activity) {
     @Volatile private var activeRecorder: AudioRecord? = null
     @Volatile private var voiceKeyEnabled = false
     private var pendingStartResult: MethodChannel.Result? = null
-    private var pendingFallbackResult: MethodChannel.Result? = null
 
     fun attach(ch: MethodChannel) {
         channel = ch
@@ -86,7 +82,6 @@ class VoiceInputHelper(private val activity: Activity) {
                 }
                 result.success(null)
             }
-            "recognizeSpeechFallback" -> handleRecognizeSpeechFallback(result)
             "setVoiceKeyEnabled" -> {
                 voiceKeyEnabled = call.argument<Boolean>("enabled") ?: false
                 result.success(null)
@@ -349,25 +344,6 @@ class VoiceInputHelper(private val activity: Activity) {
         return out
     }
 
-    private fun handleRecognizeSpeechFallback(result: MethodChannel.Result) {
-        if (pendingFallbackResult != null) {
-            result.error("SPEECH_BUSY", "Voice recognition is already active", null)
-            return
-        }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search YouTube")
-        }
-        try {
-            pendingFallbackResult = result
-            @Suppress("DEPRECATION")
-            activity.startActivityForResult(intent, REQUEST_SPEECH_FALLBACK_CODE)
-        } catch (e: Exception) {
-            pendingFallbackResult = null
-            result.error("SPEECH_UNAVAILABLE", e.message ?: "Speech recognition unavailable", null)
-        }
-    }
-
     fun onRequestPermissionsResult(
         requestCode: Int,
         grantResults: IntArray
@@ -384,20 +360,6 @@ class VoiceInputHelper(private val activity: Activity) {
         return true
     }
 
-    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQUEST_SPEECH_FALLBACK_CODE) return false
-        val pending = pendingFallbackResult ?: return true
-        pendingFallbackResult = null
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            pending.success("")
-            return true
-        }
-        val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        val best = matches?.firstOrNull()?.trim() ?: ""
-        pending.success(best)
-        return true
-    }
-
     fun dispose() {
         voiceKeyEnabled = false
         cancelRequested.set(true)
@@ -409,10 +371,6 @@ class VoiceInputHelper(private val activity: Activity) {
         pendingStartResult?.let {
             pendingStartResult = null
             it.error("CANCELLED", "Activity destroyed", null)
-        }
-        pendingFallbackResult?.let {
-            pendingFallbackResult = null
-            it.success("")
         }
         channel?.setMethodCallHandler(null)
         channel = null

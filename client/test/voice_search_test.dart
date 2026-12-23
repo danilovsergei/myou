@@ -26,12 +26,10 @@ class _FakeVoicePlatformBridge implements VoicePlatformBridge {
   int startCalls = 0;
   int stopCalls = 0;
   int cancelCalls = 0;
-  int fallbackCalls = 0;
 
   Future<void> Function()? onStart;
   Future<void> Function()? onStop;
   Future<void> Function()? onCancel;
-  Future<String> Function()? onFallback;
 
   @override
   Future<void> startRecording() async {
@@ -55,15 +53,6 @@ class _FakeVoicePlatformBridge implements VoicePlatformBridge {
     if (onCancel != null) {
       await onCancel!();
     }
-  }
-
-  @override
-  Future<String> recognizeSpeechFallback() async {
-    fallbackCalls++;
-    if (onFallback != null) {
-      return onFallback!();
-    }
-    return '';
   }
 
   @override
@@ -221,85 +210,148 @@ void main() {
       bridge.onRecordingComplete?.call(_sampleWav());
       final result = await future;
       expect(result.text, 'flutter tutorials');
-      expect(result.usedFallback, isFalse);
       expect(result.cancelled, isFalse);
       expect(service.state, VoiceInputState.idle);
-      expect(bridge.fallbackCalls, 0);
       expect(states, containsAllInOrder([VoiceInputState.listening, VoiceInputState.transcribing, VoiceInputState.idle]));
     });
 
-    test('falls back to Android RecognizerIntent on 503, 429, and network errors', () async {
+    test('throws GEMINI_NOT_CONFIGURED on HTTP 503 and 404 without fallback', () async {
       for (final err in [
         const ProxyHttpException(503, 'unconfigured'),
-        const ProxyHttpException(429, 'rate limited'),
-        Exception('socket closed'),
+        const ProxyHttpException(404, 'not found'),
       ]) {
         final proxy = _FakeVoiceProxyClient()..onTranscribe = (_, _) async => throw err;
-        final bridge = _FakeVoicePlatformBridge()..onFallback = () async => 'fallback query';
+        final bridge = _FakeVoicePlatformBridge();
         final service = VoiceInputService(proxyClient: proxy, bridge: bridge);
 
         final future = service.captureSpeech();
         bridge.onRecordingComplete?.call(_sampleWav());
-        final result = await future;
-
-        expect(result.text, 'fallback query');
-        expect(result.usedFallback, isTrue);
-        expect(bridge.fallbackCalls, 1);
+        await expectLater(
+          future,
+          throwsA(
+            isA<VoiceInputException>()
+                .having((e) => e.code, 'code', VoiceInputService.geminiNotConfiguredCode)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  VoiceInputService.geminiNotConfiguredMessage,
+                ),
+          ),
+        );
         expect(service.state, VoiceInputState.idle);
         service.dispose();
       }
     });
 
-    test('skips recording and uses fallback immediately when voiceTranscribeAvailable is false', () async {
+    test('throws TRANSCRIBE_FAILED on HTTP 429 and network errors without fallback', () async {
+      for (final err in [
+        const ProxyHttpException(429, 'rate limited'),
+        Exception('socket closed'),
+      ]) {
+        final proxy = _FakeVoiceProxyClient()..onTranscribe = (_, _) async => throw err;
+        final bridge = _FakeVoicePlatformBridge();
+        final service = VoiceInputService(proxyClient: proxy, bridge: bridge);
+
+        final future = service.captureSpeech();
+        bridge.onRecordingComplete?.call(_sampleWav());
+        await expectLater(
+          future,
+          throwsA(
+            isA<VoiceInputException>()
+                .having((e) => e.code, 'code', 'TRANSCRIBE_FAILED')
+                .having(
+                  (e) => e.message,
+                  'message',
+                  contains(err is ProxyHttpException ? 'HTTP 429: rate limited' : 'socket closed'),
+                ),
+          ),
+        );
+        expect(service.state, VoiceInputState.idle);
+        service.dispose();
+      }
+    });
+
+    test('skips recording and throws GEMINI_NOT_CONFIGURED immediately when voiceTranscribeAvailable is false', () async {
       final proxy = _FakeVoiceProxyClient()..availableOverride = false;
-      final bridge = _FakeVoicePlatformBridge()..onFallback = () async => 'direct fallback';
+      final bridge = _FakeVoicePlatformBridge();
       final service = VoiceInputService(proxyClient: proxy, bridge: bridge);
       addTearDown(service.dispose);
 
-      final result = await service.captureSpeech();
-      expect(result.text, 'direct fallback');
-      expect(result.usedFallback, isTrue);
+      await expectLater(
+        () => service.captureSpeech(),
+        throwsA(
+          isA<VoiceInputException>()
+              .having((e) => e.code, 'code', VoiceInputService.geminiNotConfiguredCode)
+              .having(
+                (e) => e.message,
+                'message',
+                VoiceInputService.geminiNotConfiguredMessage,
+              ),
+        ),
+      );
       expect(bridge.startCalls, 0);
-      expect(bridge.fallbackCalls, 1);
+      expect(service.state, VoiceInputState.idle);
     });
 
-    test('falls back on AUDIO_RECORD_FAILED and MissingPluginException, but throws on PERMISSION_DENIED', () async {
+    test('throws VoiceInputException directly on AUDIO_RECORD_FAILED, MissingPluginException, onRecordingError, and PERMISSION_DENIED', () async {
       final proxy = _FakeVoiceProxyClient();
 
-      // AUDIO_RECORD_FAILED -> fallback
-      final bridge1 = _FakeVoicePlatformBridge();
-      bridge1.onFallback = () async => 'from android';
-      bridge1.onStart = () async {
-        throw PlatformException(code: 'AUDIO_RECORD_FAILED', message: 'busy');
-      };
+      // AUDIO_RECORD_FAILED
+      final bridge1 = _FakeVoicePlatformBridge()
+        ..onStart = () async {
+          throw PlatformException(code: 'AUDIO_RECORD_FAILED', message: 'busy');
+        };
       final svc1 = VoiceInputService(proxyClient: proxy, bridge: bridge1);
-      final res1 = await svc1.captureSpeech();
-      expect(res1.text, 'from android');
-      expect(res1.usedFallback, isTrue);
+      await expectLater(
+        () => svc1.captureSpeech(),
+        throwsA(
+          isA<VoiceInputException>()
+              .having((e) => e.code, 'code', 'AUDIO_RECORD_FAILED')
+              .having((e) => e.message, 'message', 'busy'),
+        ),
+      );
+      expect(svc1.state, VoiceInputState.idle);
       svc1.dispose();
 
-      // MissingPluginException -> fallback
-      final bridge2 = _FakeVoicePlatformBridge();
-      bridge2.onFallback = () async => 'from missing plugin';
-      bridge2.onStart = () async {
-        throw MissingPluginException('no impl');
-      };
+      // MissingPluginException -> VOICE_UNAVAILABLE
+      final bridge2 = _FakeVoicePlatformBridge()
+        ..onStart = () async {
+          throw MissingPluginException('no impl');
+        };
       final svc2 = VoiceInputService(proxyClient: proxy, bridge: bridge2);
-      final res2 = await svc2.captureSpeech();
-      expect(res2.text, 'from missing plugin');
-      expect(res2.usedFallback, isTrue);
+      await expectLater(
+        () => svc2.captureSpeech(),
+        throwsA(isA<VoiceInputException>().having((e) => e.code, 'code', 'VOICE_UNAVAILABLE')),
+      );
+      expect(svc2.state, VoiceInputState.idle);
       svc2.dispose();
 
-      // PERMISSION_DENIED -> throws VoiceInputException without fallback
-      final bridge3 = _FakeVoicePlatformBridge()
-        ..onStart = () async => throw PlatformException(code: 'PERMISSION_DENIED', message: 'Microphone denied');
+      // onRecordingError callback
+      final bridge3 = _FakeVoicePlatformBridge();
       final svc3 = VoiceInputService(proxyClient: proxy, bridge: bridge3);
+      final errFuture = svc3.captureSpeech();
+      bridge3.onRecordingError?.call('AUDIO_RECORD_FAILED', 'mic disconnected');
       await expectLater(
-        () => svc3.captureSpeech(),
+        errFuture,
+        throwsA(
+          isA<VoiceInputException>()
+              .having((e) => e.code, 'code', 'AUDIO_RECORD_FAILED')
+              .having((e) => e.message, 'message', 'mic disconnected'),
+        ),
+      );
+      expect(svc3.state, VoiceInputState.idle);
+      svc3.dispose();
+
+      // PERMISSION_DENIED
+      final bridge4 = _FakeVoicePlatformBridge()
+        ..onStart = () async => throw PlatformException(code: 'PERMISSION_DENIED', message: 'Microphone denied');
+      final svc4 = VoiceInputService(proxyClient: proxy, bridge: bridge4);
+      await expectLater(
+        () => svc4.captureSpeech(),
         throwsA(isA<VoiceInputException>().having((e) => e.code, 'code', 'PERMISSION_DENIED')),
       );
-      expect(bridge3.fallbackCalls, 0);
-      svc3.dispose();
+      expect(svc4.state, VoiceInputState.idle);
+      svc4.dispose();
     });
 
     test('cancel() during listening/transcribing cancels recording and ignores late completion', () async {
@@ -471,6 +523,34 @@ void main() {
       await tester.tap(find.byKey(const Key('search_voice_button')));
       await tester.pumpAndSettle();
       expect(find.textContaining('Microphone permission denied'), findsOneWidget);
+    });
+
+    testWidgets('shows server GEMINI_API_KEY notice SnackBar without recording when unconfigured',
+        (tester) async {
+      final proxy = _FakeVoiceProxyClient()..availableOverride = false;
+      final bridge = _FakeVoicePlatformBridge();
+      final voiceService = VoiceInputService(proxyClient: proxy, bridge: bridge);
+      addTearDown(voiceService.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SearchScreen(
+            proxyClient: proxy,
+            isTv: false,
+            onSelectVideo: (_) {},
+            voiceInputService: voiceService,
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('search_voice_button')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.startCalls, 0);
+      expect(
+        find.text('Voice search requires GEMINI_API_KEY to be configured on the proxy server.'),
+        findsOneWidget,
+      );
     });
   });
 }

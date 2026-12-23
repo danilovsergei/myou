@@ -10,12 +10,10 @@ enum VoiceInputState { idle, listening, transcribing }
 
 class VoiceInputResult {
   final String text;
-  final bool usedFallback;
   final bool cancelled;
 
   const VoiceInputResult({
     required this.text,
-    this.usedFallback = false,
     this.cancelled = false,
   });
 }
@@ -38,7 +36,6 @@ abstract class VoicePlatformBridge {
   Future<void> startRecording();
   Future<void> stopRecording();
   Future<void> cancelRecording();
-  Future<String> recognizeSpeechFallback();
   void dispose();
 }
 
@@ -147,12 +144,6 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
   }
 
   @override
-  Future<String> recognizeSpeechFallback() async {
-    final text = await _channel.invokeMethod<String>('recognizeSpeechFallback');
-    return text?.trim() ?? '';
-  }
-
-  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -172,11 +163,14 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
   }
 }
 
-/// Captures voice search queries via the proxy's Gemini transcription endpoint,
-/// automatically falling back to Android's built-in speech recognizer when
-/// Gemini is unconfigured, rate-limited, or unavailable.
+/// Captures voice search queries via the proxy's Gemini transcription endpoint.
+/// Surfaces explicit errors when `GEMINI_API_KEY` is not configured on the
+/// proxy server or when recording/transcription fails.
 class VoiceInputService extends ChangeNotifier {
   static const int _wavHeaderBytes = 44;
+  static const String geminiNotConfiguredCode = 'GEMINI_NOT_CONFIGURED';
+  static const String geminiNotConfiguredMessage =
+      'Voice search requires GEMINI_API_KEY to be configured on the proxy server.';
 
   final ProxyClient proxyClient;
   final VoicePlatformBridge _bridge;
@@ -237,8 +231,11 @@ class VoiceInputService extends ChangeNotifier {
 
     // Skip recording when the server already told us Gemini transcription is disabled.
     if (proxyClient.voiceTranscribeAvailable == false) {
-      LogService.instance.log('[VOICE] Gemini unavailable; using Android RecognizerIntent directly');
-      unawaited(_finishWithFallback(sessionId));
+      LogService.instance.log('[VOICE] Gemini API key is not configured on proxy server');
+      _completeError(
+        sessionId,
+        const VoiceInputException(geminiNotConfiguredCode, geminiNotConfiguredMessage),
+      );
       return completer.future;
     }
 
@@ -246,26 +243,35 @@ class VoiceInputService extends ChangeNotifier {
     try {
       await _bridge.startRecording();
     } on MissingPluginException catch (e) {
-      LogService.instance.log('[VOICE] Missing voice plugin ($e); falling back to Android speech');
+      LogService.instance.log('[VOICE] Missing voice plugin: $e');
       if (sessionId != _sessionId) return completer.future;
-      unawaited(_finishWithFallback(sessionId));
+      _completeError(
+        sessionId,
+        const VoiceInputException(
+          'VOICE_UNAVAILABLE',
+          'Voice recording is unavailable on this device.',
+        ),
+      );
     } on PlatformException catch (e) {
       if (sessionId != _sessionId) return completer.future;
-      if (e.code == 'PERMISSION_DENIED') {
-        _completeError(
-          sessionId,
-          VoiceInputException(e.code, e.message ?? 'Microphone permission denied.'),
-        );
-      } else {
-        LogService.instance.log(
-          '[VOICE] Native recording failed (${e.code}: ${e.message}); falling back to Android speech',
-        );
-        unawaited(_finishWithFallback(sessionId));
-      }
+      LogService.instance.log('[VOICE] Native recording failed (${e.code}: ${e.message})');
+      _completeError(
+        sessionId,
+        VoiceInputException(
+          e.code,
+          e.message ??
+              (e.code == 'PERMISSION_DENIED'
+                  ? 'Microphone permission denied.'
+                  : 'Microphone recording failed.'),
+        ),
+      );
     } catch (e) {
       if (sessionId != _sessionId) return completer.future;
-      LogService.instance.log('[VOICE] Failed to start recording ($e); falling back to Android speech');
-      unawaited(_finishWithFallback(sessionId));
+      LogService.instance.log('[VOICE] Failed to start recording: $e');
+      _completeError(
+        sessionId,
+        VoiceInputException('AUDIO_RECORD_FAILED', 'Failed to start recording: $e'),
+      );
     }
 
     return completer.future;
@@ -313,13 +319,8 @@ class VoiceInputService extends ChangeNotifier {
     if (_disposed || _activeCompleter == null || _activeCompleter!.isCompleted) return;
     if (_state != VoiceInputState.listening) return;
 
-    if (code == 'PERMISSION_DENIED') {
-      _completeError(sessionId, VoiceInputException(code, message));
-      return;
-    }
-
-    LogService.instance.log('[VOICE] Recording error ($code: $message); falling back to Android speech');
-    unawaited(_finishWithFallback(sessionId));
+    LogService.instance.log('[VOICE] Recording error ($code: $message)');
+    _completeError(sessionId, VoiceInputException(code, message));
   }
 
   Future<void> _transcribeWithGemini(int sessionId, Uint8List wavBytes) async {
@@ -327,39 +328,19 @@ class VoiceInputService extends ChangeNotifier {
     try {
       final text = await proxyClient.transcribeAudio(wavBytes);
       if (_disposed || sessionId != _sessionId) return;
-      _completeResult(sessionId, VoiceInputResult(text: text.trim(), usedFallback: false));
+      _completeResult(sessionId, VoiceInputResult(text: text.trim()));
     } catch (e) {
       if (_disposed || sessionId != _sessionId) return;
-      LogService.instance.log('[VOICE] Gemini transcription failed ($e); falling back to Android speech');
-      await _finishWithFallback(sessionId);
-    }
-  }
-
-  Future<void> _finishWithFallback(int sessionId) async {
-    if (_disposed || sessionId != _sessionId) return;
-    _setState(VoiceInputState.listening, level: 0.0);
-    try {
-      final text = await _bridge.recognizeSpeechFallback();
-      if (_disposed || sessionId != _sessionId) return;
-      _completeResult(sessionId, VoiceInputResult(text: text.trim(), usedFallback: true));
-    } on PlatformException catch (e) {
-      if (_disposed || sessionId != _sessionId) return;
-      _completeError(
-        sessionId,
-        VoiceInputException(e.code, e.message ?? 'Voice search is unavailable on this device.'),
-      );
-    } on MissingPluginException {
-      if (_disposed || sessionId != _sessionId) return;
-      _completeError(
-        sessionId,
-        const VoiceInputException(
-          'SPEECH_UNAVAILABLE',
-          'Voice search is unavailable on this device.',
-        ),
-      );
-    } catch (e) {
-      if (_disposed || sessionId != _sessionId) return;
-      _completeError(sessionId, VoiceInputException('SPEECH_FAILED', e.toString()));
+      if (e is ProxyHttpException && (e.statusCode == 503 || e.statusCode == 404)) {
+        LogService.instance.log('[VOICE] Gemini API key is not configured on proxy server ($e)');
+        _completeError(
+          sessionId,
+          const VoiceInputException(geminiNotConfiguredCode, geminiNotConfiguredMessage),
+        );
+        return;
+      }
+      LogService.instance.log('[VOICE] Gemini transcription failed: $e');
+      _completeError(sessionId, VoiceInputException('TRANSCRIBE_FAILED', 'Voice search failed: $e'));
     }
   }
 

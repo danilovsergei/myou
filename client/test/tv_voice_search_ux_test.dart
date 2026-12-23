@@ -54,9 +54,6 @@ class _FakeVoiceKeyBridge implements VoicePlatformBridge, VoiceKeyPlatformBridge
   }
 
   @override
-  Future<String> recognizeSpeechFallback() async => '';
-
-  @override
   void dispose() {
     onLevel = null;
     onRecordingComplete = null;

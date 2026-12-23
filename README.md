@@ -72,7 +72,7 @@ Covers Home recommendations (with `Not interested` and `Don't recommend channel`
 <details>
 <summary>Voice search uses Gemini seeded with your watched and subscribed channel names.</summary>
 
-When `GEMINI_API_KEY` is set on the proxy, Myou passes your watched and subscribed channel names as transcription vocabulary (hold OK on Google TV, or tap the mic button in Search on phones). Without a key, it falls back to Android speech recognition.
+When `GEMINI_API_KEY` is set on the proxy, Myou passes your watched and subscribed channel names as transcription vocabulary (hold OK on Google TV, or tap the mic button in Search on phones). If `GEMINI_API_KEY` is not configured on the proxy server, voice search displays a notice asking to configure it on the server.
 
 </details>
 
