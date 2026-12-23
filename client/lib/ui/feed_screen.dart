@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../models/video_models.dart';
 import '../services/app_settings_service.dart';
@@ -94,7 +96,7 @@ class FeedScreen extends StatefulWidget {
   State<FeedScreen> createState() => _FeedScreenState();
 }
 
-class _FeedScreenState extends State<FeedScreen> {
+class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   late final AppSettingsService _settingsService;
   late final AppUpdateService _updateService;
   FeedTab _activeTab = FeedTab.home;
@@ -110,6 +112,7 @@ class _FeedScreenState extends State<FeedScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _settingsService = widget.settingsService ?? AppSettingsService();
     if (widget.settingsService == null) {
       _settingsService.load();
@@ -117,6 +120,23 @@ class _FeedScreenState extends State<FeedScreen> {
     _updateService = widget.updateService ?? AppUpdateService();
     _loadTab(FeedTab.home);
     _checkForUpdatesSilent();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    if (!_hasContentFor(_activeTab) &&
+        _tabErrors.containsKey(_activeTab) &&
+        !_loadingTabs.contains(_activeTab)) {
+      unawaited(_loadTab(_activeTab, refresh: true));
+    }
   }
 
   Future<void> _checkForUpdatesSilent() async {
@@ -366,6 +386,7 @@ class _FeedScreenState extends State<FeedScreen> {
             icon: const Icon(Icons.settings_outlined, color: Colors.white),
           ),
           _buildActionIconButton(
+            buttonKey: const Key('feed_refresh_button'),
             tooltip: 'Refresh',
             onPressed: isLoading ? null : () => _loadTab(_activeTab, refresh: true),
             icon: const Icon(Icons.refresh, color: Colors.white),
@@ -480,6 +501,31 @@ class _FeedScreenState extends State<FeedScreen> {
     required VoidCallback? onPressed,
     required Widget icon,
   }) {
+    if (widget.isTv) {
+      return Tooltip(
+        message: tooltip,
+        excludeFromSemantics: true,
+        child: Semantics(
+          button: true,
+          enabled: onPressed != null,
+          label: tooltip,
+          child: TvFocusable(
+            key: buttonKey,
+            borderRadius: BorderRadius.circular(20),
+            focusedBackgroundColor: const Color(0xFF2A2A35),
+            focusedBorderColor: Colors.white,
+            margin: const EdgeInsets.symmetric(horizontal: 2),
+            padding: const EdgeInsets.all(8),
+            onTap: onPressed ?? () {},
+            child: Opacity(
+              opacity: onPressed == null ? 0.4 : 1.0,
+              child: icon,
+            ),
+          ),
+        ),
+      );
+    }
+
     return IconButton(
       key: buttonKey,
       tooltip: tooltip,
@@ -618,22 +664,69 @@ class _FeedScreenState extends State<FeedScreen> {
                 spacing: 12,
                 runSpacing: 12,
                 alignment: WrapAlignment.center,
-                children: [
-                  ElevatedButton.icon(
-                    onPressed: () => _loadTab(tab, refresh: true),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFFF0033),
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Retry'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _openSettings,
-                    icon: const Icon(Icons.settings),
-                    label: const Text('Server Settings'),
-                  ),
-                ],
+                children: widget.isTv
+                    ? [
+                        TvFocusable(
+                          key: const Key('feed_retry_button'),
+                          autoFocus: true,
+                          normalBackgroundColor: const Color(0xFFFF0033),
+                          focusedBackgroundColor: const Color(0xFFFF1A47),
+                          focusedBorderColor: Colors.white,
+                          borderRadius: BorderRadius.circular(24),
+                          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                          onTap: () => _loadTab(tab, refresh: true),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.refresh, color: Colors.white, size: 20),
+                              SizedBox(width: 8),
+                              Text(
+                                'Retry',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TvFocusable(
+                          key: const Key('feed_error_settings_button'),
+                          normalBackgroundColor: const Color(0xFF1A1A22),
+                          normalBorderColor: Colors.white24,
+                          focusedBackgroundColor: const Color(0xFF282834),
+                          focusedBorderColor: Colors.white,
+                          borderRadius: BorderRadius.circular(24),
+                          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                          onTap: _openSettings,
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.settings, color: Colors.white, size: 20),
+                              SizedBox(width: 8),
+                              Text(
+                                'Server Settings',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ]
+                    : [
+                        ElevatedButton.icon(
+                          key: const Key('feed_retry_button'),
+                          onPressed: () => _loadTab(tab, refresh: true),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFFF0033),
+                            foregroundColor: Colors.white,
+                          ),
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Retry'),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('feed_error_settings_button'),
+                          onPressed: _openSettings,
+                          icon: const Icon(Icons.settings),
+                          label: const Text('Server Settings'),
+                        ),
+                      ],
               ),
             ],
           ),

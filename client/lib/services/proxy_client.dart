@@ -219,38 +219,52 @@ class ProxyClient extends ChangeNotifier {
     Duration timeout = const Duration(seconds: 2),
   }) async {
     RawDatagramSocket? socket;
+    StreamSubscription<RawSocketEvent>? sub;
+    Timer? timer;
     try {
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       socket.broadcastEnabled = true;
-      socket.send(
-        utf8.encode('MYOU_PROXY_DISCOVERY_PING'),
-        InternetAddress('255.255.255.255'),
-        udpPort,
-      );
 
       final completer = Completer<String?>();
-      late final StreamSubscription<RawSocketEvent> sub;
-      sub = socket.listen((event) {
-        if (event != RawSocketEvent.read) return;
-        final dg = socket?.receive();
-        if (dg == null) return;
-        try {
-          final decoded = jsonDecode(utf8.decode(dg.data));
-          if (decoded is Map && decoded['service'] == 'myou-stream-proxy') {
-            final httpPort = (decoded['http_port'] as num?)?.toInt() ?? 8090;
-            final url = 'http://${dg.address.address}:$httpPort';
-            if (!completer.isCompleted) completer.complete(url);
-          }
-        } catch (_) {}
-      });
+      // Attach onError before send() so async socket errors (e.g. Android Doze EPERM)
+      // never escape to PlatformDispatcher as unhandled exceptions.
+      sub = socket.listen(
+        (event) {
+          if (event != RawSocketEvent.read) return;
+          final dg = socket?.receive();
+          if (dg == null) return;
+          try {
+            final decoded = jsonDecode(utf8.decode(dg.data));
+            if (decoded is Map && decoded['service'] == 'myou-stream-proxy') {
+              final httpPort = (decoded['http_port'] as num?)?.toInt() ?? 8090;
+              final url = 'http://${dg.address.address}:$httpPort';
+              if (!completer.isCompleted) completer.complete(url);
+            }
+          } catch (_) {}
+        },
+        onError: (Object error, StackTrace _) {
+          LogService.instance.log('[PROXY] discoverOnLan socket error: $error');
+          if (!completer.isCompleted) completer.complete(null);
+        },
+        cancelOnError: true,
+      );
 
-      final timer = Timer(timeout, () {
+      try {
+        socket.send(
+          utf8.encode('MYOU_PROXY_DISCOVERY_PING'),
+          InternetAddress('255.255.255.255'),
+          udpPort,
+        );
+      } catch (e) {
+        LogService.instance.log('[PROXY] discoverOnLan send failed: $e');
+        return null;
+      }
+
+      timer = Timer(timeout, () {
         if (!completer.isCompleted) completer.complete(null);
       });
 
       final discovered = await completer.future;
-      timer.cancel();
-      await sub.cancel();
 
       if (discovered != null) {
         LogService.instance.log('[PROXY] discoverOnLan found $discovered');
@@ -260,9 +274,12 @@ class ProxyClient extends ChangeNotifier {
         LogService.instance.log('[PROXY] discoverOnLan found no servers');
       }
       return discovered;
-    } catch (_) {
+    } catch (e) {
+      LogService.instance.log('[PROXY] discoverOnLan failed: $e');
       return null;
     } finally {
+      timer?.cancel();
+      await sub?.cancel();
       socket?.close();
     }
   }
