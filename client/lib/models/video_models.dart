@@ -346,6 +346,106 @@ class SearchResults {
   });
 }
 
+class WatchedChannelSummary {
+  final String channelId;
+  final String name;
+  final String avatarUrl;
+  final bool isSubscribed;
+  final int watchCount;
+  final DateTime? lastWatchedAt;
+  final bool hasNewVideos;
+  final int newVideoCount;
+  final DateTime? latestUploadAt;
+  final bool isPinned;
+
+  const WatchedChannelSummary({
+    this.channelId = '',
+    required this.name,
+    this.avatarUrl = '',
+    this.isSubscribed = false,
+    this.watchCount = 0,
+    this.lastWatchedAt,
+    this.hasNewVideos = false,
+    this.newVideoCount = 0,
+    this.latestUploadAt,
+    this.isPinned = false,
+  });
+
+  String get stableKey => channelId.isNotEmpty ? channelId : name;
+
+  WatchedChannelSummary copyWith({bool? isPinned}) => WatchedChannelSummary(
+        channelId: channelId,
+        name: name,
+        avatarUrl: avatarUrl,
+        isSubscribed: isSubscribed,
+        watchCount: watchCount,
+        lastWatchedAt: lastWatchedAt,
+        hasNewVideos: hasNewVideos,
+        newVideoCount: newVideoCount,
+        latestUploadAt: latestUploadAt,
+        isPinned: isPinned ?? this.isPinned,
+      );
+
+  factory WatchedChannelSummary.fromJson(Map<String, dynamic> json) {
+    final rawAvatar = (json['avatarUrl'] ?? '').toString().trim();
+    final avatarUrl = rawAvatar.startsWith('//') ? 'https:$rawAvatar' : rawAvatar;
+    final lastRaw = json['lastWatchedAt'];
+    final latestRaw = json['latestUploadAt'];
+    final rawNewCount = (json['newVideoCount'] as num?)?.toInt() ?? 0;
+    final newVideoCount = rawNewCount < 0 ? 0 : rawNewCount;
+    return WatchedChannelSummary(
+      channelId: (json['channelId'] ?? '').toString().trim(),
+      name: (json['name'] ?? '').toString().trim(),
+      avatarUrl: avatarUrl,
+      isSubscribed: json['isSubscribed'] == true,
+      watchCount: (json['watchCount'] as num?)?.toInt() ?? 0,
+      lastWatchedAt: lastRaw is String ? DateTime.tryParse(lastRaw) : null,
+      hasNewVideos: json['hasNewVideos'] == true && newVideoCount > 0,
+      newVideoCount: newVideoCount,
+      latestUploadAt: latestRaw is String ? DateTime.tryParse(latestRaw) : null,
+      isPinned: json['isPinned'] == true,
+    );
+  }
+}
+
+/// Computes the new channel list and ordered pinned IDs after a drag-and-drop reorder.
+/// Dragging an unpinned channel into the pinned top zone pins it; dragging a pinned
+/// channel below the pinned zone unpins it.
+({List<WatchedChannelSummary> channels, List<String> pinnedIds}) computeReorderedPinnedChannels(
+  List<WatchedChannelSummary> current,
+  int oldIndex,
+  int newIndex,
+) {
+  if (current.isEmpty || oldIndex < 0 || oldIndex >= current.length) {
+    return (
+      channels: current,
+      pinnedIds: current.where((c) => c.isPinned).map((c) => c.stableKey).toList(),
+    );
+  }
+  var targetIndex = newIndex;
+  if (targetIndex > oldIndex) {
+    targetIndex -= 1;
+  }
+  targetIndex = targetIndex.clamp(0, current.length - 1);
+  if (targetIndex == oldIndex) {
+    return (
+      channels: current,
+      pinnedIds: current.where((c) => c.isPinned).map((c) => c.stableKey).toList(),
+    );
+  }
+
+  final list = List<WatchedChannelSummary>.from(current);
+  final moved = list.removeAt(oldIndex);
+  final remainingPinnedCount = list.where((c) => c.isPinned).length;
+  final shouldPin = moved.isPinned
+      ? targetIndex <= remainingPinnedCount
+      : targetIndex < remainingPinnedCount || (remainingPinnedCount == 0 && targetIndex == 0);
+  list.insert(targetIndex, moved.copyWith(isPinned: shouldPin));
+
+  final pinnedIds = list.where((c) => c.isPinned).map((c) => c.stableKey).toList();
+  return (channels: list, pinnedIds: pinnedIds);
+}
+
 class PlaylistSummary {
   final String id;
   final String title;

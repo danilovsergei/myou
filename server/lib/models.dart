@@ -225,6 +225,10 @@ class ChannelSummary {
   final bool isSubscribed;
   final int watchCount;
   final DateTime? lastWatchedAt;
+  final bool hasNewVideos;
+  final int newVideoCount;
+  final DateTime? latestUploadAt;
+  final bool isPinned;
 
   const ChannelSummary({
     this.channelId = '',
@@ -233,6 +237,10 @@ class ChannelSummary {
     this.isSubscribed = false,
     this.watchCount = 0,
     this.lastWatchedAt,
+    this.hasNewVideos = false,
+    this.newVideoCount = 0,
+    this.latestUploadAt,
+    this.isPinned = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -242,6 +250,10 @@ class ChannelSummary {
         'isSubscribed': isSubscribed,
         'watchCount': watchCount,
         'lastWatchedAt': lastWatchedAt?.toUtc().toIso8601String(),
+        'hasNewVideos': hasNewVideos,
+        'newVideoCount': newVideoCount,
+        'latestUploadAt': latestUploadAt?.toUtc().toIso8601String(),
+        'isPinned': isPinned,
       };
 }
 

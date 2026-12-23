@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'channel_feed_checker.dart';
 import 'channel_stats_store.dart';
 import 'format_selector.dart';
 import 'log_uploader.dart';
@@ -50,6 +51,10 @@ class MyouProxyServer {
   static const int _voiceHistoryBackfillLimit = 1000;
   static const int _voiceHistoryIncrementalLimit = 100;
   static const int _voiceVocabularyMaxTerms = 500;
+  static const int _channelFeedCheckLimit = 60;
+  static const int _maxChannelHideBodyBytes = 4096;
+  static const int _maxChannelOrderBodyBytes = 16384;
+  static const int _maxPinnedChannels = 100;
   static const Set<String> _allowedTranscribeMimeTypes = {
     'audio/wav',
     'audio/x-wav',
@@ -88,6 +93,8 @@ class MyouProxyServer {
   final bool _ownsLogUploader;
   final VoiceTranscriber? _voiceTranscriber;
   final Duration _voiceContextRefreshInterval;
+  ChannelFeedChecker? _channelFeedChecker;
+  final bool _ownsChannelFeedChecker;
   final Duration transientRetryDelay;
   final Set<String> extraAllowedUpstreamHosts;
   final int streamChunkBytes;
@@ -135,6 +142,7 @@ class MyouProxyServer {
 
   Timer? _voiceContextRefreshTimer;
   Future<void>? _inFlightVoiceContextRefresh;
+  Future<void>? _inFlightChannelFeedRefresh;
   bool _stopped = false;
   late final ChannelStatsStore _channelStats;
   List<String> _voiceVocabulary = const [];
@@ -169,6 +177,7 @@ class MyouProxyServer {
     VoiceTranscriber? voiceTranscriber,
     Duration voiceContextRefreshInterval = const Duration(hours: 1),
     String? channelStatsPath,
+    ChannelFeedChecker? channelFeedChecker,
     Duration transientRetryDelay = const Duration(milliseconds: 1750),
     Set<String> extraAllowedUpstreamHosts = const {},
     int streamChunkBytes = 4 * 1024 * 1024,
@@ -181,6 +190,7 @@ class MyouProxyServer {
     final ownsRelated = relatedRunner == null && resolvedRunner is ProcessYtDlpRunner;
     final ownsReporter = watchProgressReporter == null &&
         (watchSessionExtractorOverride != null || resolvedRunner is ProcessYtDlpRunner);
+    final ownsFeedChecker = channelFeedChecker == null && ownsRelated;
     final server = MyouProxyServer._internal(
       httpPort: httpPort,
       udpPort: udpPort,
@@ -206,6 +216,8 @@ class MyouProxyServer {
       voiceTranscriber: voiceTranscriber,
       voiceContextRefreshInterval: voiceContextRefreshInterval,
       channelStatsPath: channelStatsPath,
+      channelFeedChecker: channelFeedChecker,
+      ownsChannelFeedChecker: ownsFeedChecker,
       transientRetryDelay: transientRetryDelay,
       extraAllowedUpstreamHosts: extraAllowedUpstreamHosts,
       streamChunkBytes: streamChunkBytes,
@@ -247,6 +259,9 @@ class MyouProxyServer {
       server._playlistVideosFetcher ??= (playlistId, {required int limit}) =>
           innertubeFetcher.fetchPlaylistVideos(playlistId, limit: limit);
     }
+    if (ownsFeedChecker) {
+      server._channelFeedChecker = ChannelFeedChecker(logger: server._log);
+    }
     if (ownsReporter) {
       final extractor = watchSessionExtractorOverride ??
           ProcessWatchSessionExtractor(
@@ -287,6 +302,8 @@ class MyouProxyServer {
     required VoiceTranscriber? voiceTranscriber,
     required Duration voiceContextRefreshInterval,
     required String? channelStatsPath,
+    required ChannelFeedChecker? channelFeedChecker,
+    required bool ownsChannelFeedChecker,
     required this.transientRetryDelay,
     required this.extraAllowedUpstreamHosts,
     required this.streamChunkBytes,
@@ -311,6 +328,8 @@ class MyouProxyServer {
         _ownsLogUploader = ownsLogUploader,
         _voiceTranscriber = voiceTranscriber,
         _voiceContextRefreshInterval = voiceContextRefreshInterval,
+        _channelFeedChecker = channelFeedChecker,
+        _ownsChannelFeedChecker = ownsChannelFeedChecker,
         _updateCatalog = updateCatalog {
     _channelStats = ChannelStatsStore(
       storagePath: channelStatsPath,
@@ -362,6 +381,9 @@ class MyouProxyServer {
     if (_ownsRelatedRunner && _relatedRunner is InnertubeRelatedVideosFetcher) {
       (_relatedRunner as InnertubeRelatedVideosFetcher).close();
     }
+    if (_ownsChannelFeedChecker) {
+      _channelFeedChecker?.close();
+    }
     await _httpServer?.close(force: true);
     _httpClient.close(force: true);
   }
@@ -379,19 +401,19 @@ class MyouProxyServer {
   bool _shouldRefreshVoiceContext() =>
       _isChannelTrackingActive && _hasAnyChannelStatsFetcher;
 
-  Future<void> refreshVoiceContext() {
+  Future<void> refreshVoiceContext({bool refreshChannelFeeds = true}) {
     if (_stopped) return Future.value();
     final existing = _inFlightVoiceContextRefresh;
     if (existing != null) return existing;
 
-    final future = _doRefreshVoiceContext().whenComplete(() {
+    final future = _doRefreshVoiceContext(refreshChannelFeeds: refreshChannelFeeds).whenComplete(() {
       _inFlightVoiceContextRefresh = null;
     });
     _inFlightVoiceContextRefresh = future;
     return future;
   }
 
-  Future<void> _doRefreshVoiceContext() async {
+  Future<void> _doRefreshVoiceContext({required bool refreshChannelFeeds}) async {
     final sw = Stopwatch()..start();
     final isBackfill = !_channelStats.historyBackfillCompleted;
     final historyLimit = isBackfill ? _voiceHistoryBackfillLimit : _voiceHistoryIncrementalLimit;
@@ -484,6 +506,61 @@ class MyouProxyServer {
       '${_voiceVocabulary.length} in voice vocab '
       '(backfill=$isBackfill, partial=${historyResult.isPartial}, historyFetched=${history.length}) '
       'in ${sw.elapsedMilliseconds}ms',
+    );
+    if (refreshChannelFeeds) {
+      try {
+        await _refreshChannelNewVideos();
+      } catch (e) {
+        _log('[CHANNEL_FEED] Refresh failed: $e');
+      }
+    }
+  }
+
+  Future<void> _refreshChannelNewVideos({bool forceRefresh = false}) {
+    final checker = _channelFeedChecker;
+    if (_stopped || checker == null) return Future.value();
+    final existing = _inFlightChannelFeedRefresh;
+    if (existing != null) return existing;
+
+    final future = _doRefreshChannelNewVideos(checker, forceRefresh: forceRefresh).whenComplete(() {
+      _inFlightChannelFeedRefresh = null;
+    });
+    _inFlightChannelFeedRefresh = future;
+    return future;
+  }
+
+  Future<void> _doRefreshChannelNewVideos(
+    ChannelFeedChecker checker, {
+    required bool forceRefresh,
+  }) async {
+    final sw = Stopwatch()..start();
+    final eligibleIds = _channelStats
+        .orderedChannels(
+          limit: _voiceSubscribedChannelsLimit,
+          prioritizeNew: true,
+          excludeHidden: true,
+        )
+        .where(
+          (c) =>
+              (c.isPinned || c.watchCount >= 2 || c.isSubscribed) &&
+              ChannelFeedChecker.isValidChannelId(c.channelId),
+        )
+        .take(_channelFeedCheckLimit)
+        .map((c) => c.channelId)
+        .toList();
+
+    if (eligibleIds.isEmpty) {
+      return;
+    }
+
+    final feeds = await checker.fetchLatestUploads(eligibleIds, forceRefresh: forceRefresh);
+    if (_stopped) return;
+    for (final entry in feeds.entries) {
+      _channelStats.recordRecentUploads(entry.key, entry.value);
+    }
+    _log(
+      '[CHANNEL_FEED] Checked ${eligibleIds.length} channels, '
+      'updated ${feeds.length} feeds (force=$forceRefresh) in ${sw.elapsedMilliseconds}ms',
     );
   }
 
@@ -598,6 +675,10 @@ class MyouProxyServer {
         );
       } else if (path == '/api/channels') {
         await _handleChannels(req);
+      } else if (path == '/api/channels/hide') {
+        await _handleHideChannel(req);
+      } else if (path == '/api/channels/order') {
+        await _handleChannelsOrder(req);
       } else if (path == '/api/playlists') {
         await _handlePlaylists(req);
       } else if (path.startsWith('/api/playlists/')) {
@@ -847,15 +928,102 @@ class MyouProxyServer {
     final forceRefresh = req.uri.queryParameters['refresh'] == '1';
 
     if ((forceRefresh || _channelStats.isEmpty) && _hasAnyChannelStatsFetcher) {
-      await refreshVoiceContext();
+      await refreshVoiceContext(refreshChannelFeeds: false);
+    }
+    if (_channelFeedChecker != null) {
+      await _refreshChannelNewVideos(forceRefresh: forceRefresh);
     }
 
-    final channels = _channelStats.orderedChannels(limit: limit);
+    final channels = _channelStats.orderedChannels(
+      limit: limit,
+      prioritizeNew: true,
+      excludeHidden: true,
+    );
     await _sendJson(req, HttpStatus.ok, {
       'channels': channels.map((c) => c.toJson()).toList(),
-      'total': _channelStats.length,
+      'total': _channelStats.visibleLength,
       'updatedAt': _channelStats.updatedAt?.toUtc().toIso8601String(),
     });
+  }
+
+  Future<Map<String, dynamic>?> _readPostJsonObject(HttpRequest req, int maxBytes) async {
+    if (req.method != 'POST') {
+      req.response.headers.set('Allow', 'POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'POST required'});
+      return null;
+    }
+    final bytes = <int>[];
+    await for (final chunk in req) {
+      bytes.addAll(chunk);
+      if (bytes.length > maxBytes) {
+        await _sendJson(req, HttpStatus.requestEntityTooLarge, {'error': 'request body too large'});
+        return null;
+      }
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, dynamic>) {
+        await _sendJson(req, HttpStatus.badRequest, {'error': 'JSON object required'});
+        return null;
+      }
+      return decoded;
+    } on FormatException catch (e) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'invalid JSON: ${e.message}'});
+      return null;
+    }
+  }
+
+  Future<void> _handleHideChannel(HttpRequest req) async {
+    final body = await _readPostJsonObject(req, _maxChannelHideBodyBytes);
+    if (body == null) return;
+
+    final rawId = body['channelId'];
+    final rawName = body['name'];
+    if ((rawId != null && rawId is! String) || (rawName != null && rawName is! String)) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'channelId and name must be strings'});
+      return;
+    }
+    final channelId = (rawId as String?)?.trim() ?? '';
+    final name = (rawName as String?)?.trim() ?? '';
+    if (channelId.isEmpty && name.isEmpty) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'channelId or name required'});
+      return;
+    }
+
+    final hidden = _channelStats.hideChannel(channelId: channelId, name: name);
+    if (!hidden) {
+      await _sendJson(req, HttpStatus.notFound, {'error': 'channel not found'});
+      return;
+    }
+    _channelStats.save();
+    _log('[CHANNELS] Hidden channel id="$channelId" name="$name"');
+    await _sendJson(req, HttpStatus.ok, {'status': 'ok'});
+  }
+
+  Future<void> _handleChannelsOrder(HttpRequest req) async {
+    final body = await _readPostJsonObject(req, _maxChannelOrderBodyBytes);
+    if (body == null) return;
+
+    final rawIds = body['pinnedChannelIds'];
+    if (rawIds is! List || rawIds.length > _maxPinnedChannels) {
+      await _sendJson(req, HttpStatus.badRequest, {
+        'error': 'pinnedChannelIds list required (max $_maxPinnedChannels)',
+      });
+      return;
+    }
+    final ids = <String>[];
+    for (final item in rawIds) {
+      if (item is! String) {
+        await _sendJson(req, HttpStatus.badRequest, {'error': 'pinnedChannelIds entries must be strings'});
+        return;
+      }
+      ids.add(item);
+    }
+
+    final pinnedCount = _channelStats.setPinnedChannels(ids);
+    _channelStats.save();
+    _log('[CHANNELS] Updated pinned order ($pinnedCount pinned)');
+    await _sendJson(req, HttpStatus.ok, {'status': 'ok', 'pinnedCount': pinnedCount});
   }
 
   Future<void> _handlePlaylists(HttpRequest req) async {
@@ -1224,6 +1392,12 @@ class MyouProxyServer {
     } on FormatException catch (e) {
       await _sendJson(req, HttpStatus.badRequest, {'error': e.message});
       return;
+    }
+
+    if (update.positionSec > 0 ||
+        update.event == WatchProgressEvent.start ||
+        update.event == WatchProgressEvent.ended) {
+      _channelStats.markVideoWatched(videoId);
     }
 
     await _sendJson(req, HttpStatus.accepted, {

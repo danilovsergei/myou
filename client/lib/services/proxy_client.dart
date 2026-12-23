@@ -355,6 +355,76 @@ class ProxyClient extends ChangeNotifier {
         refresh: refresh,
       );
 
+  Future<List<WatchedChannelSummary>> fetchWatchedChannels({
+    int limit = 100,
+    bool refresh = false,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/channels').replace(
+      queryParameters: {
+        'limit': '$limit',
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final sw = Stopwatch()..start();
+    final resp = await _getWithFreshSocketRetry(uri, label: 'fetchWatchedChannels');
+    if (resp.statusCode != 200) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] fetchWatchedChannels HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final list = (decoded['channels'] as List<dynamic>?) ?? const [];
+    final channels = list
+        .whereType<Map<String, dynamic>>()
+        .map(WatchedChannelSummary.fromJson)
+        .where((c) => c.name.isNotEmpty)
+        .toList();
+    LogService.instance.log(
+      '[PROXY] fetchWatchedChannels -> ${channels.length} channels in ${sw.elapsedMilliseconds}ms',
+    );
+    return channels;
+  }
+
+  /// Persistently hides a channel from the Channels tab via `POST /api/channels/hide`.
+  Future<void> hideWatchedChannel({
+    required String channelId,
+    required String name,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/channels/hide');
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({'channelId': channelId, 'name': name}),
+        )
+        .timeout(_initialRequestTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] hideWatchedChannel HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+  }
+
+  /// Saves the ordered list of pinned top channel keys via `POST /api/channels/order`.
+  Future<void> updatePinnedChannels(List<String> pinnedChannelIds) async {
+    final uri = Uri.parse('$_baseUrl/api/channels/order');
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({'pinnedChannelIds': pinnedChannelIds}),
+        )
+        .timeout(_initialRequestTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] updatePinnedChannels HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    _setConnected(true);
+  }
+
   Future<List<PlaylistSummary>> fetchPlaylists({
     int limit = 50,
     bool refresh = false,

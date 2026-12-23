@@ -6,6 +6,7 @@ import '../services/app_settings_service.dart';
 import '../services/app_update_service.dart';
 import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
+import 'channel_screen.dart';
 import 'diagnostics_screen.dart';
 import 'myou_app_icon.dart';
 import 'playlist_videos_screen.dart';
@@ -15,7 +16,7 @@ import 'tv_focusable.dart';
 import 'update_screen.dart';
 import 'video_thumbnail_card.dart';
 
-enum FeedTab { home, subscriptions, history, playlists }
+enum FeedTab { home, channels, subscriptions, history, playlists }
 
 class _FeedTabMeta {
   final FeedTab tab;
@@ -46,6 +47,15 @@ const List<_FeedTabMeta> _feedTabs = [
     activeIcon: Icons.home_rounded,
     errorTitle: 'Unable to load recommendations',
     emptyMessage: 'No recommended videos found.',
+  ),
+  _FeedTabMeta(
+    tab: FeedTab.channels,
+    key: Key('feed_tab_channels'),
+    label: 'Channels',
+    icon: Icons.people_outline_rounded,
+    activeIcon: Icons.people_rounded,
+    errorTitle: 'Unable to load channels',
+    emptyMessage: 'No watched channels yet.',
   ),
   _FeedTabMeta(
     tab: FeedTab.subscriptions,
@@ -101,6 +111,10 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   late final AppUpdateService _updateService;
   FeedTab _activeTab = FeedTab.home;
   final Map<FeedTab, List<RecommendedVideo>> _videoTabs = {};
+  List<WatchedChannelSummary> _channels = const [];
+  bool _channelsManageMode = false;
+  int _channelMutationSeq = 0;
+  Future<void> _channelsOrderQueue = Future<void>.value();
   List<PlaylistSummary> _playlists = const [];
   final Set<FeedTab> _loadedTabs = {};
   final Set<FeedTab> _loadingTabs = {};
@@ -155,32 +169,48 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   _FeedTabMeta _metaFor(FeedTab tab) => _feedTabs.firstWhere((m) => m.tab == tab);
 
   bool _hasContentFor(FeedTab tab) {
+    if (tab == FeedTab.channels) return _channels.isNotEmpty;
     if (tab == FeedTab.playlists) return _playlists.isNotEmpty;
     return (_videoTabs[tab] ?? const <RecommendedVideo>[]).isNotEmpty;
   }
 
   void _selectTab(FeedTab tab) {
     if (_activeTab != tab) {
-      setState(() => _activeTab = tab);
+      setState(() {
+        _activeTab = tab;
+        if (tab != FeedTab.channels) {
+          _channelsManageMode = false;
+        }
+      });
     }
     if (!_loadedTabs.contains(tab) && !_loadingTabs.contains(tab)) {
       _loadTab(tab);
     }
   }
 
-  Future<void> _loadTab(FeedTab tab, {bool refresh = false}) async {
+  Future<void> _loadTab(FeedTab tab, {bool refresh = false, bool silent = false}) async {
     final requestId = (_tabRequestId[tab] ?? 0) + 1;
     _tabRequestId[tab] = requestId;
     final generation = _serverGeneration;
     bool isStale() =>
         !mounted || _serverGeneration != generation || _tabRequestId[tab] != requestId;
 
-    setState(() {
-      _loadingTabs.add(tab);
-      _tabErrors.remove(tab);
-    });
+    if (!silent) {
+      setState(() {
+        _loadingTabs.add(tab);
+        _tabErrors.remove(tab);
+      });
+    }
     try {
-      if (tab == FeedTab.playlists) {
+      if (tab == FeedTab.channels) {
+        final items = await widget.proxyClient.fetchWatchedChannels(refresh: refresh);
+        if (isStale()) return;
+        setState(() {
+          _channels = items;
+          _loadedTabs.add(tab);
+          _loadingTabs.remove(tab);
+        });
+      } else if (tab == FeedTab.playlists) {
         final items = await widget.proxyClient.fetchPlaylists(refresh: refresh);
         if (isStale()) return;
         setState(() {
@@ -209,6 +239,7 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       }
     } catch (e) {
       if (!mounted || isStale()) return;
+      if (silent && _hasContentFor(tab)) return;
       final message = e.toString();
       setState(() {
         _tabErrors[tab] = message;
@@ -245,6 +276,8 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       setState(() {
         _updateInfo = null;
         _videoTabs.clear();
+        _channels = const [];
+        _channelsManageMode = false;
         _playlists = const [];
         _loadedTabs.clear();
         _loadingTabs.clear();
@@ -284,6 +317,25 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
   void _openVoiceSearch() {
     if (ModalRoute.of(context)?.isCurrent != true) return;
     _openSearch(autoStartVoice: true);
+  }
+
+  Future<void> _openChannel(WatchedChannelSummary channel) async {
+    if (channel.channelId.isEmpty) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChannelScreen(
+          channelId: channel.channelId,
+          initialChannelName: channel.name,
+          proxyClient: widget.proxyClient,
+          settingsService: _settingsService,
+          isTv: widget.isTv,
+          onSelectVideo: widget.onSelectVideo,
+        ),
+      ),
+    );
+    if (mounted) {
+      unawaited(_loadTab(FeedTab.channels, refresh: false, silent: true));
+    }
   }
 
   void _openPlaylist(PlaylistSummary playlist) {
@@ -632,6 +684,9 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
       );
     }
 
+    if (tab == FeedTab.channels) {
+      return _buildChannelsBody();
+    }
     if (tab == FeedTab.playlists) {
       return _buildPlaylistsBody();
     }
@@ -793,6 +848,544 @@ class _FeedScreenState extends State<FeedScreen> with WidgetsBindingObserver {
           ),
         );
       },
+    );
+  }
+
+  void _showChannelsActionError(String action, Object error) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text('Failed to $action: $error')),
+      );
+  }
+
+  Future<void> _hideChannel(WatchedChannelSummary channel) async {
+    final previous = _channels;
+    final generation = _serverGeneration;
+    final mutationSeq = ++_channelMutationSeq;
+    _tabRequestId[FeedTab.channels] = (_tabRequestId[FeedTab.channels] ?? 0) + 1;
+    setState(() {
+      _channels = _channels.where((c) => c.stableKey != channel.stableKey).toList();
+    });
+    try {
+      await widget.proxyClient.hideWatchedChannel(
+        channelId: channel.channelId,
+        name: channel.name,
+      );
+    } catch (e) {
+      if (!mounted || _serverGeneration != generation) return;
+      if (_channelMutationSeq == mutationSeq) {
+        setState(() => _channels = previous);
+      } else {
+        unawaited(_loadTab(FeedTab.channels, refresh: false, silent: true));
+      }
+      _showChannelsActionError('hide channel', e);
+    }
+  }
+
+  Future<bool> _confirmSwipeHideChannel(WatchedChannelSummary channel) async {
+    final generation = _serverGeneration;
+    _tabRequestId[FeedTab.channels] = (_tabRequestId[FeedTab.channels] ?? 0) + 1;
+    try {
+      await widget.proxyClient.hideWatchedChannel(
+        channelId: channel.channelId,
+        name: channel.name,
+      );
+      return mounted && _serverGeneration == generation;
+    } catch (e) {
+      if (mounted && _serverGeneration == generation) {
+        _showChannelsActionError('hide channel', e);
+      }
+      return false;
+    }
+  }
+
+  void _completeSwipeHideChannel(WatchedChannelSummary channel) {
+    ++_channelMutationSeq;
+    _tabRequestId[FeedTab.channels] = (_tabRequestId[FeedTab.channels] ?? 0) + 1;
+    setState(() {
+      _channels = _channels.where((c) => c.stableKey != channel.stableKey).toList();
+    });
+  }
+
+  Future<void> _applyPinnedOrder(
+    List<WatchedChannelSummary> optimistic,
+    List<String> pinnedIds,
+  ) {
+    final previous = _channels;
+    final generation = _serverGeneration;
+    final mutationSeq = ++_channelMutationSeq;
+    _tabRequestId[FeedTab.channels] = (_tabRequestId[FeedTab.channels] ?? 0) + 1;
+    setState(() => _channels = optimistic);
+
+    final next = _channelsOrderQueue.then((_) async {
+      if (!mounted || _serverGeneration != generation) return;
+      try {
+        await widget.proxyClient.updatePinnedChannels(pinnedIds);
+        if (mounted && _serverGeneration == generation && _channelMutationSeq == mutationSeq) {
+          unawaited(_loadTab(FeedTab.channels, refresh: false, silent: true));
+        }
+      } catch (e) {
+        if (!mounted || _serverGeneration != generation) return;
+        if (_channelMutationSeq == mutationSeq) {
+          setState(() => _channels = previous);
+        }
+        _showChannelsActionError('save channel order', e);
+      }
+    });
+    _channelsOrderQueue = next;
+    return next;
+  }
+
+  void _applyPinnedIds(List<String> nextPinnedIds) {
+    final nextSet = nextPinnedIds.toSet();
+    final byKey = {for (final c in _channels) c.stableKey: c};
+    final optimistic = [
+      for (final id in nextPinnedIds)
+        if (byKey.containsKey(id)) byKey[id]!.copyWith(isPinned: true),
+      for (final c in _channels)
+        if (!nextSet.contains(c.stableKey)) c.copyWith(isPinned: false),
+    ];
+    unawaited(_applyPinnedOrder(optimistic, nextPinnedIds));
+  }
+
+  void _onReorderPhoneChannel(int oldIndex, int newIndex) {
+    final result = computeReorderedPinnedChannels(_channels, oldIndex, newIndex);
+    if (identical(result.channels, _channels)) return;
+    unawaited(_applyPinnedOrder(result.channels, result.pinnedIds));
+  }
+
+  void _togglePinChannel(WatchedChannelSummary channel) {
+    final pinnedIds = _channels.where((c) => c.isPinned).map((c) => c.stableKey).toList();
+    final nextPinnedIds = channel.isPinned
+        ? pinnedIds.where((id) => id != channel.stableKey).toList()
+        : [...pinnedIds, channel.stableKey];
+    _applyPinnedIds(nextPinnedIds);
+  }
+
+  void _movePinnedChannel(WatchedChannelSummary channel, int delta) {
+    final pinnedIds = _channels.where((c) => c.isPinned).map((c) => c.stableKey).toList();
+    final idx = pinnedIds.indexOf(channel.stableKey);
+    if (idx < 0) return;
+    final target = idx + delta;
+    if (target < 0 || target >= pinnedIds.length) return;
+    final nextPinnedIds = List<String>.from(pinnedIds);
+    final moved = nextPinnedIds.removeAt(idx);
+    nextPinnedIds.insert(target, moved);
+    _applyPinnedIds(nextPinnedIds);
+  }
+
+  Widget _buildChannelsBody() {
+    if (widget.isTv) {
+      final tvPinnedIds = _channelsManageMode
+          ? _channels.where((c) => c.isPinned).map((c) => c.stableKey).toList()
+          : const <String>[];
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TvFocusable(
+                  key: const Key('tv_channels_manage_toggle'),
+                  borderRadius: BorderRadius.circular(20),
+                  normalBackgroundColor:
+                      _channelsManageMode ? const Color(0xFF281217) : const Color(0xFF1A1A22),
+                  normalBorderColor:
+                      _channelsManageMode ? const Color(0xFFFF0033) : Colors.white24,
+                  focusedBackgroundColor: const Color(0xFF2A2A35),
+                  focusedBorderColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  onTap: () => setState(() => _channelsManageMode = !_channelsManageMode),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _channelsManageMode ? Icons.check_rounded : Icons.tune_rounded,
+                        color: Colors.white,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        _channelsManageMode ? 'Done' : 'Manage',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: GridView.custom(
+              key: const Key('tv_channels_grid'),
+              padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                mainAxisSpacing: 16,
+                crossAxisSpacing: 16,
+                childAspectRatio: _channelsManageMode ? 1.75 : 2.4,
+              ),
+              childrenDelegate: SliverChildBuilderDelegate(
+                (context, index) {
+                  final channel = _channels[index];
+                  final borderColor = channel.hasNewVideos
+                      ? const Color(0xFFFF0033).withValues(alpha: 0.45)
+                      : (channel.isPinned ? Colors.amber.withValues(alpha: 0.55) : Colors.white12);
+                  final cardKey = channel.channelId.isNotEmpty
+                      ? Key('watched_channel_${channel.channelId}')
+                      : ValueKey('watched_channel_name_${channel.stableKey}');
+                  if (_channelsManageMode) {
+                    final pinIdx = tvPinnedIds.indexOf(channel.stableKey);
+                    final canMoveLeft = pinIdx > 0;
+                    final canMoveRight = pinIdx >= 0 && pinIdx < tvPinnedIds.length - 1;
+                    return Container(
+                      key: cardKey,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF18181E),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: borderColor),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _buildChannelCardContent(channel, isTv: true),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              _buildTvManageAction(
+                                actionKey: Key('tv_channel_pin_${channel.stableKey}'),
+                                icon: channel.isPinned
+                                    ? Icons.push_pin_rounded
+                                    : Icons.push_pin_outlined,
+                                color: channel.isPinned ? Colors.amber : Colors.white70,
+                                onTap: () => _togglePinChannel(channel),
+                              ),
+                              if (channel.isPinned) ...[
+                                const SizedBox(width: 6),
+                                Opacity(
+                                  opacity: canMoveLeft ? 1.0 : 0.35,
+                                  child: _buildTvManageAction(
+                                    actionKey: Key('tv_channel_move_up_${channel.stableKey}'),
+                                    icon: Icons.arrow_back_rounded,
+                                    color: Colors.white70,
+                                    onTap: canMoveLeft
+                                        ? () => _movePinnedChannel(channel, -1)
+                                        : () {},
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Opacity(
+                                  opacity: canMoveRight ? 1.0 : 0.35,
+                                  child: _buildTvManageAction(
+                                    actionKey: Key('tv_channel_move_down_${channel.stableKey}'),
+                                    icon: Icons.arrow_forward_rounded,
+                                    color: Colors.white70,
+                                    onTap: canMoveRight
+                                        ? () => _movePinnedChannel(channel, 1)
+                                        : () {},
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(width: 6),
+                              _buildTvManageAction(
+                                actionKey: Key('tv_channel_hide_${channel.stableKey}'),
+                                icon: Icons.visibility_off_outlined,
+                                color: const Color(0xFFFF8A9B),
+                                onTap: () => _hideChannel(channel),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+                  return TvFocusable(
+                    key: cardKey,
+                    autoFocus: index == 0,
+                    scaleFactor: 1.03,
+                    normalBackgroundColor: const Color(0xFF18181E),
+                    normalBorderColor: borderColor,
+                    focusedBackgroundColor: const Color(0xFF24242E),
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    onTap: () => _openChannel(channel),
+                    child: _buildChannelCardContent(channel, isTv: true),
+                  );
+                },
+                childCount: _channels.length,
+                findChildIndexCallback: (key) {
+                  for (var i = 0; i < _channels.length; i++) {
+                    final ch = _channels[i];
+                    final candidate = ch.channelId.isNotEmpty
+                        ? Key('watched_channel_${ch.channelId}')
+                        : ValueKey('watched_channel_name_${ch.stableKey}');
+                    if (candidate == key) return i;
+                  }
+                  return null;
+                },
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return RefreshIndicator(
+      color: const Color(0xFFFF0033),
+      onRefresh: () => _loadTab(FeedTab.channels, refresh: true),
+      child: ReorderableListView.builder(
+        key: const Key('phone_channels_list'),
+        buildDefaultDragHandles: false,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        itemCount: _channels.length,
+        onReorder: _onReorderPhoneChannel,
+        itemBuilder: (context, index) {
+          final channel = _channels[index];
+          final borderColor = channel.hasNewVideos
+              ? const Color(0xFFFF0033).withValues(alpha: 0.45)
+              : (channel.isPinned ? Colors.amber.withValues(alpha: 0.55) : Colors.white12);
+          return Padding(
+            key: ValueKey('channel_item_${channel.stableKey}'),
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Dismissible(
+              key: ValueKey('channel_dismiss_${channel.stableKey}'),
+              direction: DismissDirection.endToStart,
+              background: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF8B1D1D),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                alignment: Alignment.centerRight,
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.visibility_off_outlined, color: Colors.white, size: 20),
+                    SizedBox(width: 6),
+                    Text(
+                      'Hide',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+              ),
+              confirmDismiss: (_) => _confirmSwipeHideChannel(channel),
+              onDismissed: (_) => _completeSwipeHideChannel(channel),
+              child: Material(
+                color: const Color(0xFF18181E),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(color: borderColor),
+                ),
+                child: InkWell(
+                  key: channel.channelId.isNotEmpty
+                      ? Key('watched_channel_${channel.channelId}')
+                      : null,
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: channel.channelId.isNotEmpty ? () => _openChannel(channel) : null,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                    child: _buildChannelCardContent(channel, isTv: false, index: index),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildTvManageAction({
+    required Key actionKey,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return TvFocusable(
+      key: actionKey,
+      borderRadius: BorderRadius.circular(8),
+      normalBackgroundColor: const Color(0xFF24242E),
+      normalBorderColor: Colors.white12,
+      focusedBackgroundColor: const Color(0xFF353545),
+      focusedBorderColor: Colors.white,
+      padding: const EdgeInsets.all(6),
+      onTap: onTap,
+      child: Icon(icon, color: color, size: 18),
+    );
+  }
+
+  Widget _buildChannelCardContent(
+    WatchedChannelSummary channel, {
+    required bool isTv,
+    int? index,
+  }) {
+    final avatarSize = isTv ? 50.0 : 42.0;
+    final subtitleParts = <String>[
+      if (channel.watchCount > 0) '${channel.watchCount} watched',
+      if (channel.isSubscribed) 'Subscribed',
+    ];
+    final subtitle = subtitleParts.join(' • ');
+    final badgeText = channel.newVideoCount > 1 ? '${channel.newVideoCount} NEW' : 'NEW';
+
+    return Row(
+      children: [
+        if (!isTv && index != null)
+          ReorderableDragStartListener(
+            key: Key('channel_drag_${channel.stableKey}'),
+            index: index,
+            child: const Padding(
+              padding: EdgeInsets.only(right: 6),
+              child: Icon(Icons.drag_handle_rounded, color: Colors.white38, size: 20),
+            ),
+          ),
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            ClipOval(
+              child: SizedBox(
+                width: avatarSize,
+                height: avatarSize,
+                child: channel.avatarUrl.isNotEmpty
+                    ? Image.network(
+                        channel.avatarUrl,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => _channelMonogram(channel.name, avatarSize),
+                      )
+                    : _channelMonogram(channel.name, avatarSize),
+              ),
+            ),
+            if (channel.hasNewVideos)
+              Positioned(
+                right: -1,
+                top: -1,
+                child: Container(
+                  width: 12,
+                  height: 12,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFF0033),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: const Color(0xFF18181E), width: 2),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        SizedBox(width: isTv ? 12 : 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  if (channel.isPinned) ...[
+                    if (!isTv)
+                      InkWell(
+                        key: Key('channel_pin_${channel.stableKey}'),
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _togglePinChannel(channel),
+                        child: const Padding(
+                          padding: EdgeInsets.only(right: 4),
+                          child: Icon(Icons.push_pin_rounded, color: Colors.amber, size: 15),
+                        ),
+                      )
+                    else
+                      const Padding(
+                        padding: EdgeInsets.only(right: 4),
+                        child: Icon(Icons.push_pin_rounded, color: Colors.amber, size: 15),
+                      ),
+                  ],
+                  Expanded(
+                    child: Text(
+                      channel.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: isTv ? 16 : 14,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (subtitle.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (channel.hasNewVideos) ...[
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFF0033).withValues(alpha: 0.2),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFFFF0033).withValues(alpha: 0.7)),
+            ),
+            child: Text(
+              badgeText,
+              style: const TextStyle(
+                color: Color(0xFFFF8A9B),
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+        ],
+        if (!isTv)
+          IconButton(
+            key: Key('channel_hide_${channel.stableKey}'),
+            tooltip: 'Hide channel',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _hideChannel(channel),
+            icon: const Icon(Icons.visibility_off_outlined, color: Colors.white54, size: 18),
+          )
+        else if (channel.channelId.isNotEmpty && !_channelsManageMode) ...[
+          const SizedBox(width: 4),
+          const Icon(Icons.chevron_right_rounded, color: Colors.white38, size: 20),
+        ],
+      ],
+    );
+  }
+
+  Widget _channelMonogram(String name, double size) {
+    final trimmed = name.trim();
+    final initial = trimmed.isNotEmpty ? trimmed.characters.first.toUpperCase() : '?';
+    return Container(
+      width: size,
+      height: size,
+      color: const Color(0xFF2B2B36),
+      alignment: Alignment.center,
+      child: Text(
+        initial,
+        style: TextStyle(
+          color: Colors.white70,
+          fontWeight: FontWeight.w700,
+          fontSize: size * 0.42,
+        ),
+      ),
     );
   }
 

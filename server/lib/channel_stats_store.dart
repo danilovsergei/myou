@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'channel_feed_checker.dart';
 import 'models.dart';
 
 class _ChannelRecord {
@@ -13,6 +14,9 @@ class _ChannelRecord {
   DateTime? lastWatchedAt;
   int subscribedOrder;
   int passiveOrder;
+  bool isHidden;
+  int? pinnedOrder;
+  List<ChannelFeedVideo> recentUploads;
 
   _ChannelRecord({
     this.channelId = '',
@@ -22,15 +26,27 @@ class _ChannelRecord {
         watchCount = 0,
         lastWatchedAt = null,
         subscribedOrder = ChannelStatsStore._unsetOrder,
-        passiveOrder = 0;
+        passiveOrder = 0,
+        isHidden = false,
+        pinnedOrder = null,
+        recentUploads = const [];
 
-  ChannelSummary toSummary() => ChannelSummary(
+  ChannelSummary toSummary({
+    bool hasNewVideos = false,
+    int newVideoCount = 0,
+    DateTime? latestUploadAt,
+  }) =>
+      ChannelSummary(
         channelId: channelId,
         name: name,
         avatarUrl: avatarUrl,
         isSubscribed: isSubscribed,
         watchCount: watchCount,
         lastWatchedAt: lastWatchedAt,
+        hasNewVideos: hasNewVideos,
+        newVideoCount: newVideoCount,
+        latestUploadAt: latestUploadAt,
+        isPinned: pinnedOrder != null,
       );
 
   Map<String, dynamic> toJson() => {
@@ -42,6 +58,8 @@ class _ChannelRecord {
         'lastWatchedAt': lastWatchedAt?.toUtc().toIso8601String(),
         'subscribedOrder': subscribedOrder == ChannelStatsStore._unsetOrder ? null : subscribedOrder,
         'passiveOrder': passiveOrder,
+        'isHidden': isHidden,
+        'pinnedOrder': pinnedOrder,
       };
 }
 
@@ -50,6 +68,8 @@ class _ChannelRecord {
 class ChannelStatsStore {
   static const int maxSeenVideoIds = 3000;
   static const int maxPassiveChannels = 200;
+  static const int maxRecentlyWatchedVideoIds = 500;
+  static const Duration newVideoWindow = Duration(days: 7);
   static const int schemaVersion = 1;
   static const int _unsetOrder = 1 << 30;
   static final RegExp _whitespaceRegex = RegExp(r'\s+');
@@ -64,6 +84,7 @@ class ChannelStatsStore {
   final Map<String, _ChannelRecord> _byChannelId = {};
   final Map<String, _ChannelRecord> _byLowerName = {};
   final LinkedHashSet<String> _seenVideoIds = LinkedHashSet<String>();
+  final LinkedHashSet<String> _recentlyWatchedVideoIds = LinkedHashSet<String>();
   int _passiveOrderCounter = 0;
 
   ChannelStatsStore({
@@ -87,6 +108,7 @@ class ChannelStatsStore {
 
   bool get isEmpty => _records.isEmpty;
   int get length => _records.length;
+  int get visibleLength => _records.where((r) => !r.isHidden).length;
 
   /// Loads persisted channel stats from disk, starting empty if missing or corrupt.
   void load() {
@@ -107,6 +129,7 @@ class ChannelStatsStore {
       _byChannelId.clear();
       _byLowerName.clear();
       _seenVideoIds.clear();
+      _recentlyWatchedVideoIds.clear();
       _passiveOrderCounter = 0;
 
       historyBackfillCompleted = decoded['historyBackfillCompleted'] == true;
@@ -137,6 +160,11 @@ class ChannelStatsStore {
           final lastWatchedAt = lastRaw is String ? DateTime.tryParse(lastRaw) : null;
           final subOrder = (entry['subscribedOrder'] as num?)?.toInt() ?? _unsetOrder;
           final passiveOrder = (entry['passiveOrder'] as num?)?.toInt() ?? 0;
+          final isHidden = entry['isHidden'] == true;
+          final rawPinnedOrder = (entry['pinnedOrder'] as num?)?.toInt();
+          final pinnedOrder = (!isHidden && rawPinnedOrder != null && rawPinnedOrder >= 0)
+              ? rawPinnedOrder
+              : null;
           if (passiveOrder > _passiveOrderCounter) {
             _passiveOrderCounter = passiveOrder;
           }
@@ -160,14 +188,23 @@ class ChannelStatsStore {
           if (passiveOrder > record.passiveOrder) {
             record.passiveOrder = passiveOrder;
           }
+          record.isHidden = record.isHidden || isHidden;
+          if (record.isHidden) {
+            record.pinnedOrder = null;
+          } else if (pinnedOrder != null &&
+              (record.pinnedOrder == null || pinnedOrder < record.pinnedOrder!)) {
+            record.pinnedOrder = pinnedOrder;
+          }
         }
       }
+      _compactPinnedOrders();
       _evictPassiveOverflow();
     } catch (e) {
       _records.clear();
       _byChannelId.clear();
       _byLowerName.clear();
       _seenVideoIds.clear();
+      _recentlyWatchedVideoIds.clear();
       _passiveOrderCounter = 0;
       historyBackfillCompleted = false;
       updatedAt = null;
@@ -295,15 +332,156 @@ class ChannelStatsStore {
     _evictPassiveOverflow();
   }
 
-  /// Returns channels ordered for both `GET /api/channels` and Gemini voice search:
-  /// watchCount desc -> lastWatchedAt desc -> isSubscribed -> subscribedOrder asc /
-  /// passiveOrder desc -> lowercase name asc.
-  List<ChannelSummary> orderedChannels({int? limit}) {
-    final sorted = List<_ChannelRecord>.from(_records)..sort(_compareRecords);
-    final sliced = (limit != null && limit < sorted.length)
-        ? sorted.sublist(0, limit < 0 ? 0 : limit)
-        : sorted;
-    return List.unmodifiable(sliced.map((r) => r.toSummary()));
+  /// Returns whether [videoId] has been seen in `FEhistory` or reported via watch progress.
+  bool isVideoWatched(String videoId) {
+    final id = videoId.trim();
+    return id.isNotEmpty && (_seenVideoIds.contains(id) || _recentlyWatchedVideoIds.contains(id));
+  }
+
+  /// Marks [videoId] watched in memory so new-video badges clear immediately without
+  /// preventing the next `FEhistory` scan from incrementing the channel's watchCount.
+  bool markVideoWatched(String videoId) {
+    final id = videoId.trim();
+    if (id.isEmpty || _seenVideoIds.contains(id)) return false;
+    final existed = _recentlyWatchedVideoIds.remove(id);
+    _recentlyWatchedVideoIds.add(id);
+    if (_recentlyWatchedVideoIds.length > maxRecentlyWatchedVideoIds) {
+      _recentlyWatchedVideoIds.remove(_recentlyWatchedVideoIds.first);
+    }
+    return !existed;
+  }
+
+  /// Stores recent non-Short feed uploads for [channelId] in memory.
+  void recordRecentUploads(String channelId, List<ChannelFeedVideo> uploads) {
+    final record = _byChannelId[channelId.trim()];
+    if (record == null) return;
+    record.recentUploads = uploads.isEmpty ? const [] : List.unmodifiable(uploads);
+  }
+
+  /// Hides a channel from the Channels tab persistently (kept in voice search).
+  /// When [channelId] is provided, only exact ID matching is used so a missing ID
+  /// cannot accidentally hide a different channel sharing the same display name.
+  bool hideChannel({String channelId = '', String name = ''}) {
+    final id = channelId.trim();
+    final _ChannelRecord? record;
+    if (id.isNotEmpty) {
+      record = _byChannelId[id];
+    } else {
+      final trimmedName = _sanitizeName(name);
+      record = trimmedName != null ? _byLowerName[trimmedName.toLowerCase()] : null;
+    }
+    if (record == null) return false;
+    record.isHidden = true;
+    if (record.pinnedOrder != null) {
+      record.pinnedOrder = null;
+      _compactPinnedOrders();
+    }
+    return true;
+  }
+
+  /// Replaces the pinned top channels with [channelKeys] (channelId or name) in order.
+  /// Ignores unknown/hidden channels and duplicates; returns the number of pinned channels.
+  int setPinnedChannels(List<String> channelKeys) {
+    for (final record in _records) {
+      record.pinnedOrder = null;
+    }
+    var nextRank = 0;
+    for (final raw in channelKeys) {
+      final key = _sanitizeName(raw);
+      if (key == null) continue;
+      final record = _byChannelId[key] ?? _byLowerName[key.toLowerCase()];
+      if (record == null || record.isHidden || record.pinnedOrder != null) continue;
+      record.pinnedOrder = nextRank++;
+    }
+    return nextRank;
+  }
+
+  void _compactPinnedOrders() {
+    final pinned = _records.where((r) => !r.isHidden && r.pinnedOrder != null).toList()
+      ..sort((a, b) => a.pinnedOrder!.compareTo(b.pinnedOrder!));
+    for (var i = 0; i < pinned.length; i++) {
+      pinned[i].pinnedOrder = i;
+    }
+  }
+
+  /// Returns channels ordered by watch frequency (`prioritizeNew: false`, used by voice
+  /// search), or three-tier for the Channels tab (`prioritizeNew: true`):
+  /// Tier 0 pinned (exact manual order) -> Tier 1 eligible with NEW videos -> Tier 2 rest.
+  List<ChannelSummary> orderedChannels({
+    int? limit,
+    bool prioritizeNew = false,
+    bool excludeHidden = false,
+    DateTime? now,
+  }) {
+    final cutoff = (now ?? DateTime.now().toUtc()).subtract(newVideoWindow);
+    final entries = _records
+        .where((record) => !excludeHidden || !record.isHidden)
+        .map((record) {
+          final info = _computeNewVideos(record, cutoff);
+          final isPinned = record.pinnedOrder != null;
+          final int tier;
+          if (!prioritizeNew) {
+            tier = 0;
+          } else if (isPinned) {
+            tier = 0;
+          } else if (info.hasNew && (record.watchCount >= 2 || record.isSubscribed)) {
+            tier = 1;
+          } else {
+            tier = 2;
+          }
+          return (
+            record: record,
+            hasNew: info.hasNew,
+            newCount: info.count,
+            latestUploadAt: info.latest,
+            tier: tier,
+          );
+        })
+        .toList();
+
+    entries.sort((a, b) {
+      if (prioritizeNew) {
+        final tierCmp = a.tier.compareTo(b.tier);
+        if (tierCmp != 0) return tierCmp;
+        if (a.tier == 0) {
+          return a.record.pinnedOrder!.compareTo(b.record.pinnedOrder!);
+        }
+      }
+      return _compareRecords(a.record, b.record);
+    });
+
+    final sliced = (limit != null && limit < entries.length)
+        ? entries.sublist(0, limit < 0 ? 0 : limit)
+        : entries;
+    return List.unmodifiable(
+      sliced.map(
+        (e) => e.record.toSummary(
+          hasNewVideos: e.hasNew,
+          newVideoCount: e.newCount,
+          latestUploadAt: e.latestUploadAt,
+        ),
+      ),
+    );
+  }
+
+  ({bool hasNew, int count, DateTime? latest}) _computeNewVideos(
+    _ChannelRecord record,
+    DateTime cutoff,
+  ) {
+    if (record.recentUploads.isEmpty) {
+      return (hasNew: false, count: 0, latest: null);
+    }
+    final countedIds = <String>{};
+    DateTime? latest;
+    for (final upload in record.recentUploads) {
+      if (upload.publishedAt.isBefore(cutoff)) continue;
+      if (isVideoWatched(upload.videoId)) continue;
+      if (!countedIds.add(upload.videoId)) continue;
+      if (latest == null || upload.publishedAt.isAfter(latest)) {
+        latest = upload.publishedAt;
+      }
+    }
+    return (hasNew: countedIds.isNotEmpty, count: countedIds.length, latest: latest);
   }
 
   static int _compareRecords(_ChannelRecord a, _ChannelRecord b) {
@@ -413,6 +591,13 @@ class ChannelStatsStore {
     if (target.avatarUrl.isEmpty && source.avatarUrl.isNotEmpty) {
       target.avatarUrl = source.avatarUrl;
     }
+    target.isHidden = target.isHidden || source.isHidden;
+    if (target.isHidden) {
+      target.pinnedOrder = null;
+    } else if (source.pinnedOrder != null &&
+        (target.pinnedOrder == null || source.pinnedOrder! < target.pinnedOrder!)) {
+      target.pinnedOrder = source.pinnedOrder;
+    }
     _records.remove(source);
     final lower = source.name.toLowerCase();
     if (identical(_byLowerName[lower], source)) {
@@ -422,7 +607,7 @@ class ChannelStatsStore {
 
   void _evictPassiveOverflow() {
     final passiveOnly = _records
-        .where((r) => !r.isSubscribed && r.watchCount == 0)
+        .where((r) => !r.isSubscribed && r.watchCount == 0 && !r.isHidden && r.pinnedOrder == null)
         .toList()
       ..sort((a, b) => a.passiveOrder.compareTo(b.passiveOrder));
     final excess = passiveOnly.length - maxPassiveChannels;

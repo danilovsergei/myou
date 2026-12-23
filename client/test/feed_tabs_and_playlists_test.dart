@@ -372,7 +372,7 @@ void main() {
 
       final rail = find.byKey(const Key('tv_nav_rail'));
       expect(rail, findsOneWidget);
-      expect(find.descendant(of: rail, matching: find.byType(TvFocusable)), findsNWidgets(4));
+      expect(find.descendant(of: rail, matching: find.byType(TvFocusable)), findsNWidgets(5));
       expect(find.byKey(const Key('phone_bottom_nav')), findsNothing);
 
       await tester.tap(find.byKey(const Key('feed_tab_playlists')));
