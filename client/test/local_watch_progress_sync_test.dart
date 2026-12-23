@@ -678,7 +678,7 @@ void main() {
         ),
       );
       await tester.enterText(find.byKey(const Key('search_query_field')), 'sync');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();
       expect(_progressWidthFactor(tester, 'sync_vid'), closeTo(0.70, 0.001));
       await tester.tap(find.text('Sync Test Video'));

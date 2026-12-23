@@ -217,3 +217,67 @@ class PlaylistVideosData {
         'videos': videos.map((v) => v.toJson()).toList(),
       };
 }
+
+class ChannelSummary {
+  final String channelId;
+  final String name;
+  final String avatarUrl;
+  final bool isSubscribed;
+  final int watchCount;
+  final DateTime? lastWatchedAt;
+
+  const ChannelSummary({
+    this.channelId = '',
+    required this.name,
+    this.avatarUrl = '',
+    this.isSubscribed = false,
+    this.watchCount = 0,
+    this.lastWatchedAt,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'channelId': channelId,
+        'name': name,
+        'avatarUrl': avatarUrl,
+        'isSubscribed': isSubscribed,
+        'watchCount': watchCount,
+        'lastWatchedAt': lastWatchedAt?.toUtc().toIso8601String(),
+      };
+}
+
+class SearchChannel {
+  final String channelId;
+  final String name;
+  final String avatarUrl;
+  final String handle;
+  final int? subscriberCount;
+  final String description;
+
+  const SearchChannel({
+    required this.channelId,
+    required this.name,
+    this.avatarUrl = '',
+    this.handle = '',
+    this.subscriberCount,
+    this.description = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'channelId': channelId,
+        'name': name,
+        'avatarUrl': avatarUrl,
+        'handle': handle,
+        'subscriberCount': subscriberCount,
+        'description': description,
+      };
+}
+
+class SearchResultsData {
+  final List<SearchChannel> channels;
+  final List<RecommendedVideo> videos;
+
+  const SearchResultsData({
+    this.channels = const [],
+    this.videos = const [],
+  });
+}

@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -126,6 +127,7 @@ class MainActivity : FlutterActivity() {
 
     private var mediaChannel: MethodChannel? = null
     private var linksChannel: MethodChannel? = null
+    private var voiceInputHelper: VoiceInputHelper? = null
     private var pendingIncomingLink: String? = null
     private var initialLinkConsumed = false
     private var requestedNotificationPermission = false
@@ -345,6 +347,29 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val voiceCh = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, VoiceInputHelper.CHANNEL_NAME)
+        voiceInputHelper = VoiceInputHelper(this).also { it.attach(voiceCh) }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (voiceInputHelper?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (voiceInputHelper?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun handleHistoricalExitReasons(maxCount: Int, result: MethodChannel.Result) {
@@ -580,12 +605,21 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (voiceInputHelper?.handleVoiceKeyDown(keyCode, event?.repeatCount ?: 0) == true) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() {
         MediaPlaybackService.setCommandListener(null)
         mediaChannel?.setMethodCallHandler(null)
         mediaChannel = null
         linksChannel?.setMethodCallHandler(null)
         linksChannel = null
+        voiceInputHelper?.dispose()
+        voiceInputHelper = null
         super.onDestroy()
     }
 }

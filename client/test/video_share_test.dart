@@ -371,6 +371,8 @@ void main() {
           ),
         ),
       );
+      await tester.tap(find.byKey(const Key('search_query_button')));
+      await tester.pump();
       await tester.enterText(find.byType(TextField), 'oled');
       await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();

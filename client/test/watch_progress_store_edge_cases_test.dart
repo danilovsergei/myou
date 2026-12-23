@@ -136,7 +136,7 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: builder(proxy)));
       if (isSearch) {
         await tester.enterText(find.byKey(const Key('search_query_field')), 'refresh');
-        await tester.tap(find.byKey(const Key('search_submit_button')));
+        await tester.testTextInput.receiveAction(TextInputAction.search);
       }
       await tester.pumpAndSettle();
 

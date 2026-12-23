@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/video_models.dart';
 import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
+import 'search_screen.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 
@@ -77,6 +78,20 @@ class _PlaylistVideosScreenState extends State<PlaylistVideosScreen> {
     }
   }
 
+  void _openVoiceSearch() {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SearchScreen(
+          proxyClient: widget.proxyClient,
+          isTv: widget.isTv,
+          onSelectVideo: widget.onSelectVideo,
+          autoStartVoice: true,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final title = (_data?.title.isNotEmpty == true) ? _data!.title : widget.playlist.title;
@@ -86,7 +101,9 @@ class _PlaylistVideosScreenState extends State<PlaylistVideosScreen> {
             ? widget.playlist.videoCountText
             : widget.playlist.subtitle);
 
-    return Scaffold(
+    return TvLongPressActionScope(
+      onLongPress: widget.isTv ? _openVoiceSearch : null,
+      child: Scaffold(
       backgroundColor: const Color(0xFF0F0F0F),
       appBar: AppBar(
         backgroundColor: const Color(0xFF0F0F0F),
@@ -118,6 +135,7 @@ class _PlaylistVideosScreenState extends State<PlaylistVideosScreen> {
         ],
       ),
       body: _buildBody(),
+      ),
     );
   }
 

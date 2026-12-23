@@ -284,6 +284,68 @@ class ChannelVideosData {
   }
 }
 
+class SearchChannel {
+  final String channelId;
+  final String name;
+  final String avatarUrl;
+  final String handle;
+  final int? subscriberCount;
+  final String description;
+
+  const SearchChannel({
+    required this.channelId,
+    required this.name,
+    this.avatarUrl = '',
+    this.handle = '',
+    this.subscriberCount,
+    this.description = '',
+  });
+
+  factory SearchChannel.fromJson(Map<String, dynamic> json) {
+    final rawAvatar = (json['avatarUrl'] ?? '').toString().trim();
+    final avatarUrl = rawAvatar.startsWith('//') ? 'https:$rawAvatar' : rawAvatar;
+    return SearchChannel(
+      channelId: (json['channelId'] ?? '').toString().trim(),
+      name: (json['name'] ?? '').toString().trim(),
+      avatarUrl: avatarUrl,
+      handle: (json['handle'] ?? '').toString().trim(),
+      subscriberCount: (json['subscriberCount'] as num?)?.toInt(),
+      description: (json['description'] ?? '').toString().trim(),
+    );
+  }
+
+  static String _formatCompact(double value, String suffix) {
+    final formatted = value.toStringAsFixed(1);
+    final trimmed = formatted.endsWith('.0')
+        ? formatted.substring(0, formatted.length - 2)
+        : formatted;
+    return '$trimmed$suffix';
+  }
+
+  String get formattedSubscriberCount {
+    final count = subscriberCount;
+    if (count == null || count < 0) return '';
+    if (count == 1) return '1 subscriber';
+    if (count >= 999950) {
+      return '${_formatCompact(count / 1000000, 'M')} subscribers';
+    }
+    if (count >= 1000) {
+      return '${_formatCompact(count / 1000, 'K')} subscribers';
+    }
+    return '$count subscribers';
+  }
+}
+
+class SearchResults {
+  final List<SearchChannel> channels;
+  final List<RecommendedVideo> videos;
+
+  const SearchResults({
+    this.channels = const [],
+    this.videos = const [],
+  });
+}
+
 class PlaylistSummary {
   final String id;
   final String title;

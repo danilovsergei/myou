@@ -7,6 +7,7 @@ import '../services/app_settings_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
+import 'search_screen.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 
@@ -111,13 +112,29 @@ class _ChannelScreenState extends State<ChannelScreen> {
     );
   }
 
+  void _openVoiceSearch() {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SearchScreen(
+          proxyClient: widget.proxyClient,
+          isTv: widget.isTv,
+          onSelectVideo: _openVideo,
+          autoStartVoice: true,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final channelName = (_data?.channelName.isNotEmpty == true)
         ? _data!.channelName
         : (widget.initialChannelName.isNotEmpty ? widget.initialChannelName : widget.channelId);
 
-    return Scaffold(
+    return TvLongPressActionScope(
+      onLongPress: widget.isTv ? _openVoiceSearch : null,
+      child: Scaffold(
       backgroundColor: const Color(0xFF0F0F0F),
       appBar: AppBar(
         backgroundColor: const Color(0xFF0F0F0F),
@@ -142,6 +159,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
           const Divider(height: 1, color: Colors.white12),
           Expanded(child: _buildBody()),
         ],
+      ),
       ),
     );
   }

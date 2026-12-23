@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=__SERVER_DIR__
 Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/myou/proxy.env
 ExecStart="__SERVER_DIR__/start_server.sh" --port __PORT__ --udp-port __UDP_PORT__ --browser __BROWSER__
 Restart=always
 RestartSec=5

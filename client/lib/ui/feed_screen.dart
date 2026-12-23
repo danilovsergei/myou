@@ -248,16 +248,22 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
-  void _openSearch() {
+  void _openSearch({bool autoStartVoice = false}) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SearchScreen(
           proxyClient: widget.proxyClient,
           isTv: widget.isTv,
           onSelectVideo: widget.onSelectVideo,
+          autoStartVoice: autoStartVoice,
         ),
       ),
     );
+  }
+
+  void _openVoiceSearch() {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _openSearch(autoStartVoice: true);
   }
 
   void _openPlaylist(PlaylistSummary playlist) {
@@ -299,9 +305,11 @@ class _FeedScreenState extends State<FeedScreen> {
       ],
     );
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F0F0F),
-      appBar: AppBar(
+    return TvLongPressActionScope(
+      onLongPress: widget.isTv ? _openVoiceSearch : null,
+      child: Scaffold(
+        backgroundColor: const Color(0xFF0F0F0F),
+        appBar: AppBar(
         backgroundColor: const Color(0xFF0F0F0F),
         surfaceTintColor: Colors.transparent,
         titleSpacing: 12,
@@ -373,6 +381,7 @@ class _FeedScreenState extends State<FeedScreen> {
             )
           : content,
       bottomNavigationBar: widget.isTv ? null : _buildPhoneBottomBar(),
+      ),
     );
   }
 

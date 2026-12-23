@@ -4,11 +4,13 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'channel_stats_store.dart';
 import 'format_selector.dart';
 import 'log_uploader.dart';
 import 'models.dart';
 import 'related_videos_fetcher.dart';
 import 'update_catalog.dart';
+import 'voice_transcriber.dart';
 import 'watch_progress_reporter.dart';
 import 'ytdlp_runner.dart';
 
@@ -25,6 +27,10 @@ class _CachedEntry<T> {
 }
 
 typedef RecommendationsFetcher = Future<List<RecommendedVideo>> Function({required int limit});
+typedef HistoryWithStatusFetcher = Future<({List<RecommendedVideo> videos, bool isPartial})>
+    Function({required int limit});
+typedef SubscribedChannelsFetcher = Future<List<String>> Function({required int limit});
+typedef SubscribedChannelDetailsFetcher = Future<List<ChannelSummary>> Function({required int limit});
 typedef PlaylistsFetcher = Future<List<PlaylistSummary>> Function({required int limit});
 typedef PlaylistVideosFetcher = Future<PlaylistVideosData> Function(
   String playlistId, {
@@ -39,6 +45,22 @@ class MyouProxyServer {
   static const int _maxRelatedCacheEntries = 64;
   static const int _maxWatchProgressBodyBytes = 8192;
   static const int _maxLogUploadBodyBytes = 1024 * 1024;
+  static const int _maxTranscribeBodyBytes = 2 * 1024 * 1024;
+  static const int _voiceSubscribedChannelsLimit = 500;
+  static const int _voiceHistoryBackfillLimit = 1000;
+  static const int _voiceHistoryIncrementalLimit = 100;
+  static const int _voiceVocabularyMaxTerms = 500;
+  static const Set<String> _allowedTranscribeMimeTypes = {
+    'audio/wav',
+    'audio/x-wav',
+    'audio/wave',
+    'audio/mp4',
+    'audio/aac',
+    'audio/ogg',
+    'audio/webm',
+    'audio/flac',
+    'audio/mpeg',
+  };
   static const Duration _manifestTtl = Duration(hours: 5);
   static const Duration _liveManifestTtl = Duration(minutes: 15);
   static const Duration _freshStreamWindow = Duration(seconds: 15);
@@ -54,13 +76,18 @@ class MyouProxyServer {
   final bool _ownsRelatedRunner;
   RecommendationsFetcher? _recommendationsInnertubeFetcher;
   RecommendationsFetcher? _subscriptionsFetcher;
+  SubscribedChannelsFetcher? _subscribedChannelsFetcher;
+  SubscribedChannelDetailsFetcher? _subscribedChannelDetailsFetcher;
   RecommendationsFetcher? _historyFetcher;
+  HistoryWithStatusFetcher? _historyWithStatusFetcher;
   PlaylistsFetcher? _playlistsFetcher;
   PlaylistVideosFetcher? _playlistVideosFetcher;
   WatchProgressReporter? _watchProgressReporter;
   final bool _ownsWatchProgressReporter;
   final LogUploader _logUploader;
   final bool _ownsLogUploader;
+  final VoiceTranscriber? _voiceTranscriber;
+  final Duration _voiceContextRefreshInterval;
   final Duration transientRetryDelay;
   final Set<String> extraAllowedUpstreamHosts;
   final int streamChunkBytes;
@@ -73,7 +100,7 @@ class MyouProxyServer {
   RawDatagramSocket? _udpSocket;
   final HttpClient _httpClient = HttpClient()..idleTimeout = const Duration(seconds: 30);
   static final RegExp _videoIdRegex = RegExp(r'^[A-Za-z0-9_-]{3,32}$');
-  static final RegExp _channelIdRegex = RegExp(r'^(?:@|c:|user:)?(?!\.+$)[A-Za-z0-9._-]{2,64}$');
+  static final RegExp _channelIdRegex = FormatSelector.routeChannelIdRegex;
   static final RegExp _playlistIdRegex = RegExp(r'^(?!VL$)[A-Za-z0-9_-]{2,80}$');
 
   int _browseCacheEpoch = 0;
@@ -93,8 +120,8 @@ class MyouProxyServer {
   final Map<String, int> _playlistVideosEpoch = {};
   final Map<String, _CachedEntry<ChannelVideosData>> _channelVideosCache = {};
   final Map<String, Future<ChannelVideosData>> _inFlightChannelVideos = {};
-  final Map<String, _CachedEntry<List<RecommendedVideo>>> _searchCache = {};
-  final Map<String, Future<List<RecommendedVideo>>> _inFlightSearch = {};
+  final Map<String, _CachedEntry<SearchResultsData>> _searchCache = {};
+  final Map<String, Future<SearchResultsData>> _inFlightSearch = {};
   final Map<String, int> _searchEpoch = {};
   final Map<String, _CachedEntry<List<RecommendedVideo>>> _relatedCache = {};
   final Map<String, Future<List<RecommendedVideo>>> _inFlightRelated = {};
@@ -105,6 +132,12 @@ class MyouProxyServer {
   final Map<String, _CachedEntry<String>> _streamUrlCache = {};
   final Map<String, int> _streamContentLengthCache = {};
   final List<String> _logs = [];
+
+  Timer? _voiceContextRefreshTimer;
+  Future<void>? _inFlightVoiceContextRefresh;
+  bool _stopped = false;
+  late final ChannelStatsStore _channelStats;
+  List<String> _voiceVocabulary = const [];
 
   void _log(String msg) {
     final now = DateTime.now().toIso8601String().substring(11, 23);
@@ -124,6 +157,8 @@ class MyouProxyServer {
     RelatedVideosRunner? relatedRunner,
     RecommendationsFetcher? recommendationsInnertubeFetcher,
     RecommendationsFetcher? subscriptionsFetcher,
+    SubscribedChannelsFetcher? subscribedChannelsFetcher,
+    SubscribedChannelDetailsFetcher? subscribedChannelDetailsFetcher,
     RecommendationsFetcher? historyFetcher,
     PlaylistsFetcher? playlistsFetcher,
     PlaylistVideosFetcher? playlistVideosFetcher,
@@ -131,6 +166,9 @@ class MyouProxyServer {
     WatchSessionExtractor? watchSessionExtractorOverride,
     WatchPingTransport? watchPingTransportOverride,
     LogUploader? logUploader,
+    VoiceTranscriber? voiceTranscriber,
+    Duration voiceContextRefreshInterval = const Duration(hours: 1),
+    String? channelStatsPath,
     Duration transientRetryDelay = const Duration(milliseconds: 1750),
     Set<String> extraAllowedUpstreamHosts = const {},
     int streamChunkBytes = 4 * 1024 * 1024,
@@ -156,6 +194,8 @@ class MyouProxyServer {
       ownsRelatedRunner: ownsRelated,
       recommendationsInnertubeFetcher: recommendationsInnertubeFetcher,
       subscriptionsFetcher: subscriptionsFetcher,
+      subscribedChannelsFetcher: subscribedChannelsFetcher,
+      subscribedChannelDetailsFetcher: subscribedChannelDetailsFetcher,
       historyFetcher: historyFetcher,
       playlistsFetcher: playlistsFetcher,
       playlistVideosFetcher: playlistVideosFetcher,
@@ -163,6 +203,9 @@ class MyouProxyServer {
       ownsWatchProgressReporter: ownsReporter,
       logUploader: logUploader ?? DpasteLogUploader(),
       ownsLogUploader: logUploader == null,
+      voiceTranscriber: voiceTranscriber,
+      voiceContextRefreshInterval: voiceContextRefreshInterval,
+      channelStatsPath: channelStatsPath,
       transientRetryDelay: transientRetryDelay,
       extraAllowedUpstreamHosts: extraAllowedUpstreamHosts,
       streamChunkBytes: streamChunkBytes,
@@ -187,6 +230,16 @@ class MyouProxyServer {
       server._recommendationsInnertubeFetcher ??= innertubeFetcher.fetchRecommendations;
       server._subscriptionsFetcher ??= ({required int limit}) =>
           innertubeFetcher.fetchSubscriptions(limit: limit);
+      if (subscribedChannelsFetcher == null) {
+        server._subscribedChannelDetailsFetcher ??= ({required int limit}) =>
+            innertubeFetcher.fetchSubscribedChannelDetails(limit: limit);
+      }
+      server._subscribedChannelsFetcher ??= ({required int limit}) =>
+          innertubeFetcher.fetchSubscribedChannels(limit: limit);
+      if (historyFetcher == null) {
+        server._historyWithStatusFetcher ??= ({required int limit}) =>
+            innertubeFetcher.fetchHistoryWithStatus(limit: limit);
+      }
       server._historyFetcher ??= ({required int limit}) =>
           innertubeFetcher.fetchHistory(limit: limit);
       server._playlistsFetcher ??= ({required int limit}) =>
@@ -222,6 +275,8 @@ class MyouProxyServer {
     required bool ownsRelatedRunner,
     required RecommendationsFetcher? recommendationsInnertubeFetcher,
     required RecommendationsFetcher? subscriptionsFetcher,
+    required SubscribedChannelsFetcher? subscribedChannelsFetcher,
+    required SubscribedChannelDetailsFetcher? subscribedChannelDetailsFetcher,
     required RecommendationsFetcher? historyFetcher,
     required PlaylistsFetcher? playlistsFetcher,
     required PlaylistVideosFetcher? playlistVideosFetcher,
@@ -229,6 +284,9 @@ class MyouProxyServer {
     required bool ownsWatchProgressReporter,
     required LogUploader logUploader,
     required bool ownsLogUploader,
+    required VoiceTranscriber? voiceTranscriber,
+    required Duration voiceContextRefreshInterval,
+    required String? channelStatsPath,
     required this.transientRetryDelay,
     required this.extraAllowedUpstreamHosts,
     required this.streamChunkBytes,
@@ -242,6 +300,8 @@ class MyouProxyServer {
         _ownsRelatedRunner = ownsRelatedRunner,
         _recommendationsInnertubeFetcher = recommendationsInnertubeFetcher,
         _subscriptionsFetcher = subscriptionsFetcher,
+        _subscribedChannelsFetcher = subscribedChannelsFetcher,
+        _subscribedChannelDetailsFetcher = subscribedChannelDetailsFetcher,
         _historyFetcher = historyFetcher,
         _playlistsFetcher = playlistsFetcher,
         _playlistVideosFetcher = playlistVideosFetcher,
@@ -249,12 +309,22 @@ class MyouProxyServer {
         _ownsWatchProgressReporter = ownsWatchProgressReporter,
         _logUploader = logUploader,
         _ownsLogUploader = ownsLogUploader,
-        _updateCatalog = updateCatalog;
+        _voiceTranscriber = voiceTranscriber,
+        _voiceContextRefreshInterval = voiceContextRefreshInterval,
+        _updateCatalog = updateCatalog {
+    _channelStats = ChannelStatsStore(
+      storagePath: channelStatsPath,
+      logger: _log,
+    );
+  }
 
   int get boundHttpPort => _httpServer?.port ?? httpPort;
   int get boundUdpPort => _udpSocket?.port ?? udpPort;
 
   Future<void> start() async {
+    _stopped = false;
+    _channelStats.load();
+    _rebuildVoiceVocabulary();
     _httpServer = await HttpServer.bind(InternetAddress.anyIPv4, httpPort, shared: true);
     _httpServer!.listen(_handleHttpRequest);
     _log('[MYOU_SERVER] HTTP proxy listening on http://0.0.0.0:$boundHttpPort');
@@ -267,9 +337,21 @@ class MyouProxyServer {
     } catch (e) {
       _log('[MYOU_SERVER] Warning: failed to bind UDP discovery port $udpPort: $e');
     }
+
+    if (_shouldRefreshVoiceContext()) {
+      unawaited(refreshVoiceContext());
+      if (_voiceContextRefreshInterval > Duration.zero) {
+        _voiceContextRefreshTimer = Timer.periodic(_voiceContextRefreshInterval, (_) {
+          unawaited(refreshVoiceContext());
+        });
+      }
+    }
   }
 
   Future<void> stop() async {
+    _stopped = true;
+    _voiceContextRefreshTimer?.cancel();
+    _voiceContextRefreshTimer = null;
     _udpSocket?.close();
     if (_ownsWatchProgressReporter) {
       _watchProgressReporter?.close();
@@ -282,6 +364,156 @@ class MyouProxyServer {
     }
     await _httpServer?.close(force: true);
     _httpClient.close(force: true);
+  }
+
+  bool get _hasAnyChannelStatsFetcher =>
+      _subscribedChannelDetailsFetcher != null ||
+      _subscribedChannelsFetcher != null ||
+      _subscriptionsFetcher != null ||
+      _historyWithStatusFetcher != null ||
+      _historyFetcher != null;
+
+  bool get _isChannelTrackingActive =>
+      _isVoiceVocabularyActive || _channelStats.storagePath != null;
+
+  bool _shouldRefreshVoiceContext() =>
+      _isChannelTrackingActive && _hasAnyChannelStatsFetcher;
+
+  Future<void> refreshVoiceContext() {
+    if (_stopped) return Future.value();
+    final existing = _inFlightVoiceContextRefresh;
+    if (existing != null) return existing;
+
+    final future = _doRefreshVoiceContext().whenComplete(() {
+      _inFlightVoiceContextRefresh = null;
+    });
+    _inFlightVoiceContextRefresh = future;
+    return future;
+  }
+
+  Future<void> _doRefreshVoiceContext() async {
+    final sw = Stopwatch()..start();
+    final isBackfill = !_channelStats.historyBackfillCompleted;
+    final historyLimit = isBackfill ? _voiceHistoryBackfillLimit : _voiceHistoryIncrementalLimit;
+
+    Future<List<ChannelSummary>> fetchSubscribed() async {
+      final detailsFetcher = _subscribedChannelDetailsFetcher;
+      if (detailsFetcher != null) {
+        try {
+          final channels = await detailsFetcher(limit: _voiceSubscribedChannelsLimit);
+          if (channels.isNotEmpty) {
+            return channels;
+          }
+          _log('[VOICE_CTX] Subscribed channel details returned empty; trying fallback');
+        } catch (e) {
+          _log('[VOICE_CTX] Subscribed channel details fetch failed ($e); trying fallback');
+        }
+      }
+      final subChannelsFetcher = _subscribedChannelsFetcher;
+      if (subChannelsFetcher != null) {
+        try {
+          final names = await subChannelsFetcher(limit: _voiceSubscribedChannelsLimit);
+          if (names.isNotEmpty) {
+            return names.map((name) => ChannelSummary(name: name, isSubscribed: true)).toList();
+          }
+          _log('[VOICE_CTX] Subscribed channels returned empty; trying subscriptions feed fallback');
+        } catch (e) {
+          _log('[VOICE_CTX] Subscribed channels fetch failed ($e); trying subscriptions feed fallback');
+        }
+      }
+      final subsFetcher = _subscriptionsFetcher;
+      if (subsFetcher != null) {
+        try {
+          final videos = await subsFetcher(limit: _voiceHistoryIncrementalLimit);
+          return videos
+              .map((v) => ChannelSummary(channelId: v.channelId, name: v.channel, isSubscribed: true))
+              .toList();
+        } catch (e) {
+          _log('[VOICE_CTX] Subscriptions feed fallback failed ($e)');
+        }
+      }
+      return const [];
+    }
+
+    Future<({List<RecommendedVideo> videos, bool isPartial})> fetchHistory() async {
+      final statusFetcher = _historyWithStatusFetcher;
+      if (statusFetcher != null) {
+        try {
+          return await statusFetcher(limit: historyLimit);
+        } catch (e) {
+          _log('[VOICE_CTX] Watch history fetch failed ($e)');
+          return (videos: const <RecommendedVideo>[], isPartial: true);
+        }
+      }
+      final historyFetcher = _historyFetcher;
+      if (historyFetcher == null) {
+        return (videos: const <RecommendedVideo>[], isPartial: false);
+      }
+      try {
+        return (videos: await historyFetcher(limit: historyLimit), isPartial: false);
+      } catch (e) {
+        _log('[VOICE_CTX] Watch history fetch failed ($e)');
+        return (videos: const <RecommendedVideo>[], isPartial: true);
+      }
+    }
+
+    final results = await Future.wait([fetchSubscribed(), fetchHistory()]);
+    if (_stopped) return;
+
+    final subscribed = results[0] as List<ChannelSummary>;
+    final historyResult = results[1] as ({List<RecommendedVideo> videos, bool isPartial});
+    final history = historyResult.videos;
+    var changed = false;
+    if (subscribed.isNotEmpty) {
+      _channelStats.recordSubscribedChannels(subscribed);
+      changed = true;
+    }
+    if (history.isNotEmpty) {
+      _channelStats.recordWatchHistory(
+        history,
+        markBackfillCompleted: isBackfill && !historyResult.isPartial,
+      );
+      changed = true;
+    }
+    if (changed) {
+      _rebuildVoiceVocabulary();
+      _channelStats.save();
+    }
+    _log(
+      '[VOICE_CTX] Refreshed channels: ${_channelStats.length} tracked, '
+      '${_voiceVocabulary.length} in voice vocab '
+      '(backfill=$isBackfill, partial=${historyResult.isPartial}, historyFetched=${history.length}) '
+      'in ${sw.elapsedMilliseconds}ms',
+    );
+  }
+
+  bool get _isVoiceVocabularyActive {
+    final transcriber = _voiceTranscriber;
+    return transcriber is VocabularyAwareVoiceTranscriber && transcriber.isConfigured;
+  }
+
+  void _recordPassiveChannels(
+    Iterable<({String channelId, String name, String avatarUrl})> channels,
+  ) {
+    if (!_isChannelTrackingActive) return;
+    _channelStats.recordPassiveChannels(channels);
+    _rebuildVoiceVocabulary();
+  }
+
+  void _rebuildVoiceVocabulary() {
+    if (_channelStats.isEmpty) {
+      _voiceVocabulary = const [];
+      return;
+    }
+    final rankedNames = _channelStats
+        .orderedChannels(limit: _voiceVocabularyMaxTerms)
+        .map((c) => c.name);
+    _voiceVocabulary = List.unmodifiable(
+      GeminiVoiceTranscriber.sanitizeCustomVocabulary(
+        rankedNames,
+        maxTerms: _voiceVocabularyMaxTerms,
+      ),
+    );
   }
 
   void _invalidateRecommendationsCache() {
@@ -300,6 +532,8 @@ class MyouProxyServer {
         'http_port': boundHttpPort,
         'platform': Platform.operatingSystem,
         'has_updates': _updateCatalog.hasAnyApk(),
+        'voice_transcribe': _voiceTranscriber?.isConfigured ?? false,
+        'voice_vocabulary_count': _voiceVocabulary.length,
       };
 
   void _handleUdpPacket(RawSocketEvent event) {
@@ -362,6 +596,8 @@ class MyouProxyServer {
           epochs: _historyEpoch,
           trackGlobalInvalidation: true,
         );
+      } else if (path == '/api/channels') {
+        await _handleChannels(req);
       } else if (path == '/api/playlists') {
         await _handlePlaylists(req);
       } else if (path.startsWith('/api/playlists/')) {
@@ -380,6 +616,8 @@ class MyouProxyServer {
         }
       } else if (path == '/api/search') {
         await _handleSearch(req);
+      } else if (path == '/api/transcribe') {
+        await _handleTranscribe(req);
       } else if (path == '/api/updates/latest') {
         await _handleUpdatesLatest(req);
       } else if (path.startsWith('/download/')) {
@@ -473,6 +711,9 @@ class MyouProxyServer {
     final videos = await future;
     final entry = _CachedEntry(videos, _recommendationsTtl);
     _recommendationsCache[limit] = entry;
+    _recordPassiveChannels(
+      videos.map((v) => (channelId: v.channelId, name: v.channel, avatarUrl: '')),
+    );
     _log('[RECS] Fetched ${videos.length} recommendations (limit=$limit, refresh=$forceRefresh)');
 
     await _sendJson(req, HttpStatus.ok, {
@@ -579,6 +820,9 @@ class MyouProxyServer {
     );
     if (result == null) return;
     if (!result.cached) {
+      _recordPassiveChannels(
+        result.entry.value.map((v) => (channelId: v.channelId, name: v.channel, avatarUrl: '')),
+      );
       _log('[$label] Fetched ${result.entry.value.length} videos (limit=$limit, refresh=$forceRefresh)');
     }
 
@@ -586,6 +830,31 @@ class MyouProxyServer {
       'videos': result.entry.value.map((v) => v.toJson()).toList(),
       'fetchedAt': result.entry.createdAt.toUtc().toIso8601String(),
       'cached': result.cached,
+    });
+  }
+
+  Future<void> _handleChannels(HttpRequest req) async {
+    if (req.method != 'GET') {
+      req.response.headers.set('Allow', 'GET, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'GET required'});
+      return;
+    }
+
+    final parsedLimit = int.tryParse(req.uri.queryParameters['limit'] ?? '');
+    final limit = (parsedLimit != null && parsedLimit > 0 && parsedLimit <= _voiceSubscribedChannelsLimit)
+        ? parsedLimit
+        : 100;
+    final forceRefresh = req.uri.queryParameters['refresh'] == '1';
+
+    if ((forceRefresh || _channelStats.isEmpty) && _hasAnyChannelStatsFetcher) {
+      await refreshVoiceContext();
+    }
+
+    final channels = _channelStats.orderedChannels(limit: limit);
+    await _sendJson(req, HttpStatus.ok, {
+      'channels': channels.map((c) => c.toJson()).toList(),
+      'total': _channelStats.length,
+      'updatedAt': _channelStats.updatedAt?.toUtc().toIso8601String(),
     });
   }
 
@@ -715,7 +984,8 @@ class MyouProxyServer {
       if (cached != null && !cached.isExpired) {
         await _sendJson(req, HttpStatus.ok, {
           'query': query,
-          'videos': cached.value.map((v) => v.toJson()).toList(),
+          'channels': cached.value.channels.map((c) => c.toJson()).toList(),
+          'videos': cached.value.videos.map((v) => v.toJson()).toList(),
           'fetchedAt': cached.createdAt.toUtc().toIso8601String(),
           'cached': true,
         });
@@ -724,10 +994,15 @@ class MyouProxyServer {
     }
 
     var isCreator = false;
-    late final Future<List<RecommendedVideo>> future;
+    late final Future<SearchResultsData> future;
     future = _inFlightSearch.putIfAbsent(cacheKey, () {
       isCreator = true;
-      return searchRunner.searchVideos(query, limit: limit).whenComplete(() {
+      final Future<SearchResultsData> fetchFuture = searchRunner is RichSearchRunner
+          ? searchRunner.searchAll(query, limit: limit)
+          : searchRunner
+              .searchVideos(query, limit: limit)
+              .then((videos) => SearchResultsData(videos: videos));
+      return fetchFuture.whenComplete(() {
         if (identical(_inFlightSearch[cacheKey], future)) {
           _inFlightSearch.remove(cacheKey);
         }
@@ -737,8 +1012,8 @@ class MyouProxyServer {
         ? (_searchEpoch[cacheKey] = (_searchEpoch[cacheKey] ?? 0) + 1)
         : (_searchEpoch[cacheKey] ?? 0);
 
-    final videos = await future;
-    final entry = _CachedEntry(videos, _recommendationsTtl);
+    final results = await future;
+    final entry = _CachedEntry(results, _recommendationsTtl);
     // Avoid overwriting newer forceRefresh entries when an older in-flight search finishes late.
     if (isCreator && (_searchEpoch[cacheKey] ?? 0) == expectedEpoch) {
       if (_searchCache.length >= 32) {
@@ -748,12 +1023,16 @@ class MyouProxyServer {
         }
       }
       _searchCache[cacheKey] = entry;
-      _log('[SEARCH] "$query" -> ${videos.length} videos (limit=$limit, refresh=$forceRefresh)');
+      _log(
+        '[SEARCH] "$query" -> ${results.channels.length} channels, '
+        '${results.videos.length} videos (limit=$limit, refresh=$forceRefresh)',
+      );
     }
 
     await _sendJson(req, HttpStatus.ok, {
       'query': query,
-      'videos': videos.map((v) => v.toJson()).toList(),
+      'channels': results.channels.map((c) => c.toJson()).toList(),
+      'videos': results.videos.map((v) => v.toJson()).toList(),
       'fetchedAt': entry.createdAt.toUtc().toIso8601String(),
       'cached': false,
     });
@@ -803,6 +1082,9 @@ class MyouProxyServer {
       _channelVideosCache.removeWhere((_, v) => v.isExpired);
     }
     _channelVideosCache[cacheKey] = _CachedEntry(data, _recommendationsTtl);
+    _recordPassiveChannels([
+      (channelId: data.channelId, name: data.channelName, avatarUrl: data.avatarUrl),
+    ]);
     _log('[CHANNEL] $channelId -> ${data.videos.length} videos (limit=$limit, refresh=$forceRefresh)');
     await _sendJson(req, HttpStatus.ok, data.toJson());
   }
@@ -1666,6 +1948,91 @@ class MyouProxyServer {
       await _sendJson(req, HttpStatus.ok, {'url': url});
     } on LogUploadException catch (e) {
       _log('[LOGS_UPLOAD] Upload failed HTTP ${e.statusCode}: ${e.message}');
+      await _sendJson(req, e.statusCode, {'error': e.message});
+    }
+  }
+
+  Future<void> _handleTranscribe(HttpRequest req) async {
+    if (req.method != 'POST') {
+      req.response.headers.set('Allow', 'POST, OPTIONS');
+      await _sendJson(req, HttpStatus.methodNotAllowed, {'error': 'POST required'});
+      return;
+    }
+
+    final transcriber = _voiceTranscriber;
+    if (transcriber == null || !transcriber.isConfigured) {
+      await _sendJson(
+        req,
+        HttpStatus.serviceUnavailable,
+        {'error': 'Voice transcription is not configured on this server.'},
+      );
+      return;
+    }
+
+    final rawMime = req.headers.contentType?.mimeType.trim().toLowerCase() ?? '';
+    final mimeType = (rawMime.isEmpty || rawMime == 'application/octet-stream')
+        ? 'audio/wav'
+        : rawMime;
+    if (!_allowedTranscribeMimeTypes.contains(mimeType)) {
+      await _sendJson(
+        req,
+        HttpStatus.badRequest,
+        {'error': 'Unsupported audio content type: $mimeType'},
+      );
+      return;
+    }
+
+    if (req.contentLength > _maxTranscribeBodyBytes) {
+      await _sendJson(
+        req,
+        HttpStatus.requestEntityTooLarge,
+        {'error': 'Audio payload too large (max 2 MB)'},
+      );
+      return;
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in req) {
+      builder.add(chunk);
+      if (builder.length > _maxTranscribeBodyBytes) {
+        await _sendJson(
+          req,
+          HttpStatus.requestEntityTooLarge,
+          {'error': 'Audio payload too large (max 2 MB)'},
+        );
+        return;
+      }
+    }
+
+    final audioBytes = builder.takeBytes();
+    if (audioBytes.isEmpty) {
+      await _sendJson(req, HttpStatus.badRequest, {'error': 'Audio payload is empty'});
+      return;
+    }
+
+    final sw = Stopwatch()..start();
+    final vocabulary = _voiceVocabulary;
+    try {
+      final String text;
+      if (transcriber is VocabularyAwareVoiceTranscriber && vocabulary.isNotEmpty) {
+        text = await transcriber.transcribeWithVocabulary(
+          audioBytes,
+          mimeType: mimeType,
+          customVocabulary: vocabulary,
+        );
+      } else {
+        text = await transcriber.transcribe(audioBytes, mimeType: mimeType);
+      }
+      _log(
+        '[VOICE] Transcribed ${audioBytes.length} bytes ($mimeType, vocab=${vocabulary.length}) '
+        '-> ${text.length} chars in ${sw.elapsedMilliseconds}ms',
+      );
+      await _sendJson(req, HttpStatus.ok, {
+        'text': text,
+        'provider': transcriber.providerName,
+      });
+    } on VoiceTranscribeException catch (e) {
+      _log('[VOICE] Transcription error HTTP ${e.statusCode}: ${e.message}');
       await _sendJson(req, e.statusCode, {'error': e.message});
     }
   }

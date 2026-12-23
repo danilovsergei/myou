@@ -24,7 +24,12 @@ abstract interface class SearchVideosRunner {
   Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30});
 }
 
-class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVideosRunner {
+/// Optional interface for runners returning both channels and videos for search queries.
+abstract interface class RichSearchRunner implements SearchVideosRunner {
+  Future<SearchResultsData> searchAll(String query, {int limit = 30});
+}
+
+class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearchRunner {
   final String browser;
   final String? ytdlpOverride;
   final String? denoOverride;
@@ -272,10 +277,16 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
   }
 
   @override
-  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30}) {
+  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30}) async {
+    final results = await searchAll(query, limit: limit);
+    return results.videos;
+  }
+
+  @override
+  Future<SearchResultsData> searchAll(String query, {int limit = 30}) {
     final denoPath = _denoBinary();
     final trimmed = query.trim();
-    return _runWithCookieFallback<List<RecommendedVideo>>(
+    return _runWithCookieFallback<SearchResultsData>(
       commandTag: ['search', trimmed],
       label: 'search for "$trimmed"',
       cookielessArgs: buildSearchArgs(
@@ -289,7 +300,7 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
         denoPath: denoPath,
         browserForCookies: browser,
       ),
-      parser: _parseSearchResult,
+      parser: _parseRichSearchResult,
     );
   }
 
@@ -369,12 +380,12 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, SearchVide
     }
   }
 
-  static (List<RecommendedVideo>?, String?) _parseSearchResult(ProcessResult result) {
+  static (SearchResultsData?, String?) _parseRichSearchResult(ProcessResult result) {
     if (result.exitCode != 0) {
       final stderrText = (result.stderr as String? ?? '').trim();
       return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
     }
-    return (FormatSelector.parseRecommendationsNdjson(result.stdout as String? ?? ''), null);
+    return (FormatSelector.parseSearchNdjson(result.stdout as String? ?? ''), null);
   }
 
   static String _truncate(String value, {int max = 400}) {

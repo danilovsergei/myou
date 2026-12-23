@@ -38,7 +38,10 @@ class ProxyClient extends ChangeNotifier {
   late http.Client _httpClient;
   String _baseUrl;
   bool _isConnected = false;
+  bool? _voiceTranscribeAvailable;
   bool _disposed = false;
+  final Map<String, List<SearchChannel>> _lastSearchChannelsByQuery = {};
+  final Map<String, int> _searchSeqByQuery = {};
 
   ProxyClient({
     String? baseUrl,
@@ -72,6 +75,7 @@ class ProxyClient extends ChangeNotifier {
 
   String get baseUrl => _baseUrl;
   bool get isConnected => _isConnected;
+  bool? get voiceTranscribeAvailable => _voiceTranscribeAvailable;
 
   static String normalizeBaseUrl(String raw) {
     var trimmed = raw.trim();
@@ -98,6 +102,9 @@ class ProxyClient extends ChangeNotifier {
       if (normalized != _baseUrl) {
         _baseUrl = normalized;
         watchProgress.clear();
+        _voiceTranscribeAvailable = null;
+        _lastSearchChannelsByQuery.clear();
+        _searchSeqByQuery.clear();
         _resetHttpClient();
         notifyListeners();
       }
@@ -110,6 +117,9 @@ class ProxyClient extends ChangeNotifier {
     _baseUrl = normalized;
     if (changed) {
       watchProgress.clear();
+      _voiceTranscribeAvailable = null;
+      _lastSearchChannelsByQuery.clear();
+      _searchSeqByQuery.clear();
       _resetHttpClient();
     }
     final prefs = await SharedPreferences.getInstance();
@@ -186,6 +196,9 @@ class ProxyClient extends ChangeNotifier {
       if (resp.statusCode == 200) {
         final decoded = jsonDecode(resp.body);
         final ok = decoded is Map && decoded['status'] == 'ok';
+        if (decoded is Map && decoded['voice_transcribe'] is bool) {
+          _voiceTranscribeAvailable = decoded['voice_transcribe'] as bool;
+        }
         _setConnected(ok);
         LogService.instance.log('[PROXY] checkHealth($_baseUrl) -> $ok');
         return ok;
@@ -380,14 +393,26 @@ class ProxyClient extends ChangeNotifier {
     return data;
   }
 
-  /// Searches YouTube via the proxy server's `/api/search` endpoint.
-  Future<List<RecommendedVideo>> searchVideos(
+  /// Returns channels cached from the most recent [search] for [query].
+  /// Used by `SearchScreen` after `searchVideos` so existing test subclasses
+  /// overriding `searchVideos` stay backward-compatible without changes.
+  List<SearchChannel> channelsForSearch(String query) {
+    final key = query.trim().toLowerCase();
+    return _lastSearchChannelsByQuery[key] ?? const [];
+  }
+
+  /// Searches YouTube via `/api/search`, returning both clickable channels and videos.
+  Future<SearchResults> search(
     String query, {
     int limit = 30,
     bool refresh = false,
   }) async {
     final trimmed = query.trim();
-    if (trimmed.isEmpty) return const [];
+    if (trimmed.isEmpty) return const SearchResults();
+
+    final cacheKey = trimmed.toLowerCase();
+    final seq = (_searchSeqByQuery[cacheKey] ?? 0) + 1;
+    _searchSeqByQuery[cacheKey] = seq;
 
     final uri = Uri.parse('$_baseUrl/api/search').replace(
       queryParameters: {
@@ -397,19 +422,52 @@ class ProxyClient extends ChangeNotifier {
       },
     );
     final sw = Stopwatch()..start();
-    LogService.instance.log('[PROXY] searchVideos GET $uri');
-    final resp = await _getWithFreshSocketRetry(uri, label: 'searchVideos($trimmed)');
+    LogService.instance.log('[PROXY] search GET $uri');
+    final resp = await _getWithFreshSocketRetry(uri, label: 'search($trimmed)');
     if (resp.statusCode != 200) {
       final err = _extractError(resp.body);
-      LogService.instance.log('[PROXY] searchVideos($trimmed) HTTP ${resp.statusCode}: $err');
+      LogService.instance.log('[PROXY] search($trimmed) HTTP ${resp.statusCode}: $err');
       throw ProxyHttpException(resp.statusCode, err);
     }
     _setConnected(true);
-    final videos = _parseRecommendedVideos(resp.body);
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final rawChannels = (decoded['channels'] as List<dynamic>?) ?? const [];
+    final channels = rawChannels
+        .whereType<Map<String, dynamic>>()
+        .map(SearchChannel.fromJson)
+        .where((c) => c.channelId.isNotEmpty && c.name.isNotEmpty)
+        .toList();
+    final rawVideos = (decoded['videos'] as List<dynamic>?) ?? const [];
+    final videos = rawVideos
+        .whereType<Map<String, dynamic>>()
+        .map(RecommendedVideo.fromJson)
+        .toList();
+
+    // Prevent stale overlapping responses from clobbering a newer search for the same query.
+    if (_searchSeqByQuery[cacheKey] == seq) {
+      _lastSearchChannelsByQuery.remove(cacheKey);
+      _lastSearchChannelsByQuery[cacheKey] = List.unmodifiable(channels);
+      if (_lastSearchChannelsByQuery.length > 16) {
+        _lastSearchChannelsByQuery.remove(_lastSearchChannelsByQuery.keys.first);
+      }
+    }
+
     LogService.instance.log(
-      '[PROXY] searchVideos($trimmed) -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms',
+      '[PROXY] search($trimmed) -> ${channels.length} channels, '
+      '${videos.length} videos in ${sw.elapsedMilliseconds}ms',
     );
-    return videos;
+    return SearchResults(channels: channels, videos: videos);
+  }
+
+  /// Searches YouTube via the proxy server's `/api/search` endpoint (videos list).
+  /// Call [channelsForSearch] afterward to read any channel results returned for the query.
+  Future<List<RecommendedVideo>> searchVideos(
+    String query, {
+    int limit = 30,
+    bool refresh = false,
+  }) async {
+    final results = await search(query, limit: limit, refresh: refresh);
+    return results.videos;
   }
 
   List<RecommendedVideo> _parseRecommendedVideos(String body) {
@@ -494,6 +552,39 @@ class ProxyClient extends ChangeNotifier {
       '[PROXY] fetchRelatedVideos($videoId) -> ${videos.length} videos in ${sw.elapsedMilliseconds}ms',
     );
     return videos;
+  }
+
+  /// Transcribes a recorded voice-search clip via `POST /api/transcribe`.
+  Future<String> transcribeAudio(
+    Uint8List audioBytes, {
+    String mimeType = 'audio/wav',
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final uri = Uri.parse('$_baseUrl/api/transcribe');
+    final sw = Stopwatch()..start();
+    final resp = await _httpClient
+        .post(
+          uri,
+          headers: {'Content-Type': mimeType},
+          body: audioBytes,
+        )
+        .timeout(timeout);
+    if (resp.statusCode != 200) {
+      if (resp.statusCode == 503 || resp.statusCode == 404) {
+        _voiceTranscribeAvailable = false;
+      }
+      final err = _extractError(resp.body);
+      LogService.instance.log('[PROXY] transcribeAudio HTTP ${resp.statusCode}: $err');
+      throw ProxyHttpException(resp.statusCode, err);
+    }
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final text = (decoded['text'] as String?)?.trim() ?? '';
+    _voiceTranscribeAvailable = true;
+    _setConnected(true);
+    LogService.instance.log(
+      '[PROXY] transcribeAudio -> ${text.length} chars in ${sw.elapsedMilliseconds}ms',
+    );
+    return text;
   }
 
   /// Sends a best-effort watch-progress update without mutating connection state or throwing.

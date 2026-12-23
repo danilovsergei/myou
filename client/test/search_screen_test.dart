@@ -202,7 +202,7 @@ void main() {
       // Submitting a blank query is a no-op.
       final callsBefore = searchedQuery;
       searchedQuery = null;
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pump();
       expect(searchedQuery, isNull);
       expect(callsBefore, 'flutter animation');
@@ -234,11 +234,11 @@ void main() {
 
       // Race two queries: first completes AFTER second -> first must be ignored.
       await tester.enterText(find.byKey(const Key('search_query_field')), 'first query');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pump();
 
       await tester.enterText(find.byKey(const Key('search_query_field')), 'second query');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pump();
 
       secondCompleter.complete(const [
@@ -270,7 +270,7 @@ void main() {
 
       // Trigger error on a new query -> surfaces error & Retry leads to empty message.
       await tester.enterText(find.byKey(const Key('search_query_field')), 'no results query');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();
 
       expect(find.textContaining('Temporary proxy outage'), findsOneWidget);
@@ -313,7 +313,7 @@ void main() {
       );
 
       await tester.enterText(find.byKey(const Key('search_query_field')), 'keep results');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();
       expect(find.text('Loaded Video'), findsOneWidget);
 
@@ -356,8 +356,10 @@ void main() {
         ),
       );
 
+      await tester.tap(find.byKey(const Key('search_query_button')));
+      await tester.pump();
       await tester.enterText(find.byKey(const Key('search_query_field')), 'tv test');
-      await tester.tap(find.byKey(const Key('search_submit_button')));
+      await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);

@@ -513,6 +513,165 @@ class FormatSelector {
     return videos;
   }
 
+  /// Parses `yt-dlp --flat-playlist` search NDJSON into clickable channels and
+  /// playable videos (while skipping playlists and feed tabs).
+  static SearchResultsData parseSearchNdjson(String ndjson) {
+    final channels = <SearchChannel>[];
+    final videos = <RecommendedVideo>[];
+    final seenChannelIds = <String>{};
+    final seenHandles = <String>{};
+    final seenVideoIds = <String>{};
+
+    for (final rawLine in const LineSplitter().convert(ndjson)) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      dynamic decoded;
+      try {
+        decoded = jsonDecode(line);
+      } catch (_) {
+        continue;
+      }
+      if (decoded is! Map<String, dynamic>) continue;
+
+      final channel = _parseSearchChannelEntry(
+        decoded,
+        seenChannelIds: seenChannelIds,
+        seenHandles: seenHandles,
+      );
+      if (channel != null) {
+        channels.add(channel);
+        continue;
+      }
+
+      final video = _parseVideoEntry(decoded, seenIds: seenVideoIds);
+      if (video != null) {
+        videos.add(video);
+      }
+    }
+
+    return SearchResultsData(channels: channels, videos: videos);
+  }
+
+  static bool _isValidRouteChannelId(String candidate) =>
+      candidate.isNotEmpty && routeChannelIdRegex.hasMatch(candidate);
+
+  static SearchChannel? _parseSearchChannelEntry(
+    Map<String, dynamic> decoded, {
+    required Set<String> seenChannelIds,
+    required Set<String> seenHandles,
+  }) {
+    final type = (decoded['_type'] ?? '').toString().trim().toLowerCase();
+    final ieKey = (decoded['ie_key'] ?? '').toString().trim().toLowerCase();
+    if (type == 'playlist' || type == 'multi_video' || ieKey.contains('playlist')) {
+      return null;
+    }
+
+    final url = (decoded['url'] ?? '').toString().trim();
+    final lowerUrl = url.toLowerCase();
+    if (lowerUrl.contains('youtube.com/playlist') || lowerUrl.contains('youtube.com/feed/')) {
+      return null;
+    }
+
+    final rawId = (decoded['id'] ?? '').toString().trim();
+    final rawChannelId = (decoded['channel_id'] ?? '').toString().trim();
+    final rawUploaderId = (decoded['uploader_id'] ?? '').toString().trim();
+    final rawChannelUrl = (decoded['channel_url'] ?? '').toString().trim();
+
+    final isChannelUrl = lowerUrl.contains('youtube.com/channel/') ||
+        lowerUrl.contains('youtube.com/@') ||
+        lowerUrl.contains('youtube.com/c/') ||
+        lowerUrl.contains('youtube.com/user/');
+    final isChannelId = _channelIdRegex.hasMatch(rawId);
+    final isChannelTab = ieKey == 'youtubetab' &&
+        (rawChannelId.isNotEmpty || rawUploaderId.startsWith('@') || isChannelUrl);
+    if (!isChannelUrl && !isChannelId && !isChannelTab) {
+      return null;
+    }
+
+    String channelId = '';
+    for (final candidate in [
+      rawChannelId,
+      rawId,
+      rawUploaderId.startsWith('@') ? rawUploaderId : '',
+      _extractChannelIdFromUrl(rawChannelUrl) ?? '',
+      _extractChannelIdFromUrl(url) ?? '',
+    ]) {
+      if (_isValidRouteChannelId(candidate) &&
+          (_channelIdRegex.hasMatch(candidate) ||
+              candidate.startsWith('@') ||
+              candidate.startsWith('c:') ||
+              candidate.startsWith('user:'))) {
+        channelId = candidate;
+        break;
+      }
+    }
+    if (channelId.isEmpty) return null;
+
+    final name = _firstNonEmpty([
+      decoded['channel'],
+      decoded['uploader'],
+      decoded['title'],
+    ]);
+    if (name.isEmpty) return null;
+
+    final handle = rawUploaderId.startsWith('@') && _isValidRouteChannelId(rawUploaderId)
+        ? rawUploaderId
+        : (channelId.startsWith('@') ? channelId : '');
+    final lowerId = channelId.toLowerCase();
+    final lowerHandle = handle.toLowerCase();
+    if (seenChannelIds.contains(lowerId) ||
+        (lowerHandle.isNotEmpty &&
+            (seenHandles.contains(lowerHandle) || seenChannelIds.contains(lowerHandle)))) {
+      return null;
+    }
+    seenChannelIds.add(lowerId);
+    if (lowerHandle.isNotEmpty) {
+      seenHandles.add(lowerHandle);
+    }
+
+    final subscriberCount = (decoded['channel_follower_count'] as num?)?.toInt();
+    final description = (decoded['description'] ?? '').toString().trim();
+    final avatarUrl = _pickChannelAvatar(decoded['thumbnails']);
+
+    return SearchChannel(
+      channelId: channelId,
+      name: name,
+      avatarUrl: avatarUrl,
+      handle: handle,
+      subscriberCount: subscriberCount,
+      description: description,
+    );
+  }
+
+  static String? _extractChannelIdFromUrl(String rawUrl) {
+    if (rawUrl.isEmpty) return null;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return null;
+    final host = uri.host.toLowerCase();
+    if (host != 'youtube.com' && !host.endsWith('.youtube.com')) return null;
+    final segments = uri.pathSegments;
+    if (segments.isEmpty) return null;
+    if (segments.first.startsWith('@')) {
+      final candidate = segments.first.trim();
+      return _isValidRouteChannelId(candidate) ? candidate : null;
+    }
+    if (segments.length >= 2) {
+      final prefix = segments[0].toLowerCase();
+      final value = segments[1].trim();
+      if (value.isEmpty) return null;
+      final String? candidate = switch (prefix) {
+        'channel' => value,
+        'c' => 'c:$value',
+        'user' => 'user:$value',
+        _ => null,
+      };
+      if (candidate != null && _isValidRouteChannelId(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   static ChannelVideosData parseChannelVideosJson(
     String rawJson, {
     required String fallbackChannelId,
@@ -565,6 +724,36 @@ class FormatSelector {
     return fallback;
   }
 
+  static final RegExp _channelIdRegex = RegExp(r'^UC[A-Za-z0-9_-]{22}$');
+  /// Route-accepted channel IDs shared between search parsing and `/api/channel/<id>/videos`.
+  static final RegExp routeChannelIdRegex =
+      RegExp(r'^(?:@|c:|user:)?(?!\.+$)[A-Za-z0-9._-]{2,64}$');
+  static const List<String> _nonVideoUrlMarkers = [
+    'youtube.com/channel/',
+    'youtube.com/@',
+    'youtube.com/c/',
+    'youtube.com/user/',
+    'youtube.com/playlist',
+    'youtube.com/feed/',
+  ];
+
+  static bool _isNonVideoEntry(Map<String, dynamic> decoded, String id) {
+    final ieKey = (decoded['ie_key'] ?? '').toString().trim().toLowerCase();
+    if (ieKey == 'youtubetab' || ieKey.contains('playlist')) return true;
+
+    final type = (decoded['_type'] ?? '').toString().trim().toLowerCase();
+    if (type == 'playlist' || type == 'multi_video') return true;
+
+    final url = (decoded['url'] ?? '').toString().trim().toLowerCase();
+    if (url.isNotEmpty) {
+      for (final marker in _nonVideoUrlMarkers) {
+        if (url.contains(marker)) return true;
+      }
+    }
+
+    return _channelIdRegex.hasMatch(id);
+  }
+
   static RecommendedVideo? _parseVideoEntry(
     Map<String, dynamic> decoded, {
     required Set<String> seenIds,
@@ -573,7 +762,9 @@ class FormatSelector {
   }) {
     final id = (decoded['id'] ?? '').toString().trim();
     final title = (decoded['title'] ?? '').toString().trim();
-    if (id.isEmpty || title.isEmpty || !seenIds.add(id)) return null;
+    if (id.isEmpty || title.isEmpty || _isNonVideoEntry(decoded, id) || !seenIds.add(id)) {
+      return null;
+    }
 
     final channel = _firstNonEmpty(
       [decoded['channel'], decoded['uploader']],
@@ -610,12 +801,14 @@ class FormatSelector {
 
   static String _pickChannelAvatar(dynamic rawThumbnails) {
     if (rawThumbnails is! List) return '';
+    String normalize(String url) => url.startsWith('//') ? 'https:$url' : url;
     String bestSquareUrl = '';
     int bestWidth = -1;
     String firstNonBannerUrl = '';
     for (final item in rawThumbnails.whereType<Map>()) {
-      final url = (item['url'] ?? '').toString().trim();
-      if (url.isEmpty) continue;
+      final rawUrl = (item['url'] ?? '').toString().trim();
+      if (rawUrl.isEmpty) continue;
+      final url = normalize(rawUrl);
       final id = (item['id'] ?? '').toString().toLowerCase();
       if (id == 'avatar_uncropped') return url;
       if (id.contains('banner')) continue;

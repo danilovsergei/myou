@@ -524,6 +524,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     required String browseId,
     required String logTag,
     required int limit,
+    int maxLimit = 100,
+    int maxPages = _maxBrowseContinuationPages,
     required YouTubeCookieSnapshot cookies,
     String? referer,
     required ({List<T> items, String? continuationToken}) Function(
@@ -532,8 +534,9 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       required int limit,
     }) parsePage,
     required String Function(T item) idOf,
+    void Function()? onPartialPageError,
   }) async {
-    final safeLimit = limit < 1 ? 1 : (limit > 100 ? 100 : limit);
+    final safeLimit = limit < 1 ? 1 : (limit > maxLimit ? maxLimit : limit);
     final headers = _buildHeaders(referer: referer ?? '$_origin/', cookies: cookies);
 
     final seen = <String>{};
@@ -541,7 +544,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     final usedTokens = <String>{};
     String? continuationToken;
 
-    for (var page = 0; page <= _maxBrowseContinuationPages && out.length < safeLimit; page++) {
+    for (var page = 0; page <= maxPages && out.length < safeLimit; page++) {
       final Map<String, dynamic> decoded;
       try {
         decoded = await _postBrowsePage(
@@ -554,6 +557,7 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       } catch (e) {
         if (page > 0 && out.isNotEmpty) {
           logger?.call('[$logTag] Continuation page $page failed ($e); returning ${out.length} items');
+          onPartialPageError?.call();
           break;
         }
         rethrow;
@@ -585,6 +589,8 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
     required String browseId,
     required String logTag,
     required int limit,
+    int maxLimit = 100,
+    int maxPages = _maxBrowseContinuationPages,
     required YouTubeCookieSnapshot cookies,
     String? referer,
     required ({List<T> items, String? continuationToken}) Function(
@@ -593,16 +599,20 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
       required int limit,
     }) parsePage,
     required String Function(T item) idOf,
+    void Function()? onPartialPageError,
   }) async {
     try {
       return await _fetchBrowsePagesOnce<T>(
         browseId: browseId,
         logTag: logTag,
         limit: limit,
+        maxLimit: maxLimit,
+        maxPages: maxPages,
         cookies: cookies,
         referer: referer,
         parsePage: parsePage,
         idOf: idOf,
+        onPartialPageError: onPartialPageError,
       );
     } on _InnertubeAuthException catch (e) {
       final provider = cookieProvider;
@@ -615,10 +625,13 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
               browseId: browseId,
               logTag: logTag,
               limit: limit,
+              maxLimit: maxLimit,
+              maxPages: maxPages,
               cookies: refreshed,
               referer: referer,
               parsePage: parsePage,
               idOf: idOf,
+              onPartialPageError: onPartialPageError,
             );
           } on _InnertubeAuthException catch (retryErr) {
             _throwPublicAuthError(logTag, retryErr);
@@ -671,19 +684,150 @@ class InnertubeRelatedVideosFetcher implements RelatedVideosRunner {
   }
 
   /// Fetches authenticated Watch History via `FEhistory` (excludes Shorts).
-  Future<List<RecommendedVideo>> fetchHistory({int limit = 30}) async {
+  Future<List<RecommendedVideo>> fetchHistory({int limit = 30, int? maxPages}) async {
+    final result = await fetchHistoryWithStatus(limit: limit, maxPages: maxPages);
+    return result.videos;
+  }
+
+  /// Fetches authenticated Watch History along with whether continuation pagination
+  /// stopped early due to an error (`isPartial`).
+  Future<({List<RecommendedVideo> videos, bool isPartial})> fetchHistoryWithStatus({
+    int limit = 30,
+    int? maxPages,
+  }) async {
     final snapshot = await _requireCookies('History');
-    return _fetchBrowsePages<RecommendedVideo>(
+    final effectiveMaxLimit = limit > 100 ? (limit > 1000 ? 1000 : limit) : 100;
+    final effectiveMaxPages = maxPages ?? (limit > 100 ? 30 : _maxBrowseContinuationPages);
+    var isPartial = false;
+    final videos = await _fetchBrowsePages<RecommendedVideo>(
       browseId: 'FEhistory',
       logTag: 'HISTORY',
       limit: limit,
+      maxLimit: effectiveMaxLimit,
+      maxPages: effectiveMaxPages,
       cookies: snapshot,
       idOf: (v) => v.id,
+      onPartialPageError: () {
+        isPartial = true;
+      },
       parsePage: (data, {required page, required limit}) {
         final parsed = parseBrowseHistoryResponse(data, limit: limit);
         return (items: parsed.videos, continuationToken: parsed.continuationToken);
       },
     );
+    return (videos: videos, isPartial: isPartial);
+  }
+
+  /// Fetches subscribed channel display names via `FEchannels`.
+  Future<List<String>> fetchSubscribedChannels({int limit = 500}) async {
+    final details = await fetchSubscribedChannelDetails(limit: limit);
+    return details.map((c) => c.name).toList();
+  }
+
+  /// Fetches subscribed channel metadata (`channelId`, `name`, `avatarUrl`) via `FEchannels`.
+  Future<List<ChannelSummary>> fetchSubscribedChannelDetails({int limit = 500}) async {
+    final snapshot = await _requireCookies('Subscribed channels');
+    return _fetchBrowsePages<ChannelSummary>(
+      browseId: 'FEchannels',
+      logTag: 'SUB_CHANNELS',
+      limit: limit,
+      maxLimit: 500,
+      maxPages: 10,
+      cookies: snapshot,
+      referer: '$_origin/feed/channels',
+      idOf: (c) => c.channelId.isNotEmpty ? c.channelId : 'name:${c.name.toLowerCase()}',
+      parsePage: (data, {required page, required limit}) {
+        final parsed = parseBrowseSubscribedChannelDetailsResponse(data, limit: limit);
+        return (items: parsed.channels, continuationToken: parsed.continuationToken);
+      },
+    );
+  }
+
+  /// Parses subscribed channel names and continuation token from `FEchannels` JSON.
+  static ({List<String> channels, String? continuationToken})
+      parseBrowseSubscribedChannelsResponse(
+    Map<String, dynamic> data, {
+    int limit = 500,
+  }) {
+    final parsed = parseBrowseSubscribedChannelDetailsResponse(data, limit: limit);
+    return (
+      channels: parsed.channels.map((c) => c.name).toList(),
+      continuationToken: parsed.continuationToken,
+    );
+  }
+
+  /// Parses subscribed channel metadata and continuation token from `FEchannels` JSON.
+  /// Intentionally reads pagination tokens only from `continuationItemRenderer`
+  /// inside the list/shelf items (ignoring sort-chip tokens in `header.chipBarViewModel`).
+  static ({List<ChannelSummary> channels, String? continuationToken})
+      parseBrowseSubscribedChannelDetailsResponse(
+    Map<String, dynamic> data, {
+    int limit = 500,
+  }) {
+    final rawItems = _unwrapItemSections(_collectSelectedTabItems(data, gridMode: false));
+    final seenIds = <String>{};
+    final seenNames = <String>{};
+    final out = <ChannelSummary>[];
+    String? continuationToken;
+
+    void handleChannelEntry(Map<String, dynamic> entry) {
+      if (entry.containsKey('continuationItemRenderer')) {
+        final token = _extractContinuationToken(entry);
+        if (token != null) continuationToken ??= token;
+        return;
+      }
+      if (out.length >= limit) return;
+      final renderer = entry.containsKey('channelRenderer')
+          ? _asMap(entry['channelRenderer'])
+          : (entry.containsKey('gridChannelRenderer')
+              ? _asMap(entry['gridChannelRenderer'])
+              : const <String, dynamic>{});
+      if (renderer.isEmpty) return;
+      final name = _extractText(renderer['title']).trim();
+      if (name.isEmpty) return;
+      final channelId = (renderer['channelId'] ?? '').toString().trim();
+      final lowerName = name.toLowerCase();
+      if (channelId.isNotEmpty) {
+        if (!seenIds.add(channelId)) return;
+      } else if (!seenNames.add(lowerName)) {
+        return;
+      }
+      final avatarUrl = _pickLargestThumbnailOrEmpty(
+        _asList(_asMap(renderer['thumbnail'])['thumbnails']),
+      );
+      out.add(
+        ChannelSummary(
+          channelId: channelId,
+          name: name,
+          avatarUrl: avatarUrl,
+          isSubscribed: true,
+        ),
+      );
+    }
+
+    for (final raw in rawItems) {
+      final entry = _asMap(raw);
+      if (entry.containsKey('shelfRenderer')) {
+        final shelfContent = _asMap(_asMap(entry['shelfRenderer'])['content']);
+        final expandedItems = _asList(
+          _asMap(shelfContent['expandedShelfContentsRenderer'])['items'],
+        );
+        final gridItems = _asList(_asMap(shelfContent['gridRenderer'])['items']);
+        for (final child in [...expandedItems, ...gridItems]) {
+          handleChannelEntry(_asMap(child));
+        }
+        continue;
+      }
+      if (entry.containsKey('gridRenderer')) {
+        for (final child in _asList(_asMap(entry['gridRenderer'])['items'])) {
+          handleChannelEntry(_asMap(child));
+        }
+        continue;
+      }
+      handleChannelEntry(entry);
+    }
+
+    return (channels: out, continuationToken: continuationToken);
   }
 
   /// Fetches authenticated user playlists via `FEplaylist_aggregation`.
