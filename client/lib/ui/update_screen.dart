@@ -192,13 +192,13 @@ class _UpdateScreenState extends State<UpdateScreen> {
                         const LinearProgressIndicator(color: Color(0xFF0D7FF2)),
                         const SizedBox(height: 8),
                         Text(
-                          'Checking ${widget.proxyClient.baseUrl}...',
+                          'Checking GitHub Releases and ${widget.proxyClient.baseUrl}...',
                           style: TextStyle(color: Colors.grey[400], fontSize: 12),
                         ),
                       ] else if (info != null) ...[
                         const SizedBox(height: 16),
                         Text(
-                          'Latest Version on Stream Server',
+                          'Latest Version (${info.source})',
                           style: TextStyle(color: Colors.grey[400], fontSize: 12),
                         ),
                         const SizedBox(height: 4),

@@ -41,6 +41,8 @@ class AppUpdateInfo {
   final bool hasUpdate;
   final String downloadUrl;
   final String? notes;
+  final String source;
+  final String versionName;
 
   const AppUpdateInfo({
     required this.currentDetails,
@@ -52,6 +54,8 @@ class AppUpdateInfo {
     required this.hasUpdate,
     required this.downloadUrl,
     this.notes,
+    this.source = AppUpdateService.sourceProxy,
+    this.versionName = '',
   });
 }
 
@@ -59,8 +63,15 @@ class AppUpdateService {
   static const MethodChannel _deviceChannel = MethodChannel('myou/device');
   static const String compileGitCommit = String.fromEnvironment('GIT_COMMIT', defaultValue: '');
   static const String compileTimestamp = String.fromEnvironment('BUILD_TIMESTAMP', defaultValue: '');
+  static const String defaultGithubLatestReleaseUrl =
+      'https://api.github.com/repos/danilovsergei/myou/releases/latest';
+  static const String sourceGithub = 'GitHub Releases';
+  static const String sourceProxy = 'Stream Server';
+  static const int _proxyNewerSkewSeconds = 300;
+  static const int _sameVersionSkewSeconds = 3600;
 
   final http.Client? _injectedHttpClient;
+  final String _githubLatestReleaseUrl;
   final Future<AppVersionDetails> Function()? _versionDetailsProvider;
   final Future<Map<String, dynamic>> Function()? _deviceTargetProvider;
   final Future<String> Function()? _filesDirProvider;
@@ -70,6 +81,7 @@ class AppUpdateService {
 
   AppUpdateService({
     http.Client? httpClient,
+    String? githubLatestReleaseUrl,
     Future<AppVersionDetails> Function()? versionDetailsProvider,
     Future<Map<String, dynamic>> Function()? deviceTargetProvider,
     Future<String> Function()? filesDirProvider,
@@ -77,6 +89,7 @@ class AppUpdateService {
     Future<bool> Function()? canInstallProvider,
     Future<void> Function()? openInstallSettingsFn,
   })  : _injectedHttpClient = httpClient,
+        _githubLatestReleaseUrl = githubLatestReleaseUrl ?? defaultGithubLatestReleaseUrl,
         _versionDetailsProvider = versionDetailsProvider,
         _deviceTargetProvider = deviceTargetProvider,
         _filesDirProvider = filesDirProvider,
@@ -192,6 +205,93 @@ class AppUpdateService {
     final isTv = deviceTarget['isTv'] == true;
     final abi = (deviceTarget['abi'] ?? '').toString().trim();
 
+    final client = _injectedHttpClient ?? http.Client();
+    try {
+      final githubFuture = _fetchGithubUpdate(
+        client,
+        currentDetails,
+        isTv: isTv,
+        abi: abi,
+      );
+
+      Object? proxyError;
+      StackTrace? proxyStackTrace;
+      final proxyFuture = _fetchProxyUpdate(
+        client,
+        baseUrl,
+        currentDetails,
+        isTv: isTv,
+        abi: abi,
+      ).then<AppUpdateInfo?>((info) => info).catchError((Object e, StackTrace st) {
+        proxyError = e;
+        proxyStackTrace = st;
+        LogService.instance.log('[UPDATE] Proxy update check failed: $e');
+        return null;
+      });
+
+      final results = await Future.wait<AppUpdateInfo?>([githubFuture, proxyFuture]);
+      final githubInfo = results[0];
+      final proxyInfo = results[1];
+
+      final AppUpdateInfo selected;
+      if (githubInfo != null && proxyInfo != null) {
+        selected = selectPreferredUpdate(githubInfo, proxyInfo);
+      } else if (githubInfo != null) {
+        selected = githubInfo;
+      } else if (proxyInfo != null) {
+        selected = proxyInfo;
+      } else {
+        Error.throwWithStackTrace(proxyError!, proxyStackTrace!);
+      }
+
+      LogService.instance.log(
+        '[UPDATE] checkForUpdates($baseUrl) -> source=${selected.source}, current=${currentDetails.buildNumber}, latest=${selected.latestBuildNumber}, hasUpdate=${selected.hasUpdate}',
+      );
+      return selected;
+    } finally {
+      if (_injectedHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
+  Future<AppUpdateInfo?> _fetchGithubUpdate(
+    http.Client client,
+    AppVersionDetails currentDetails, {
+    required bool isTv,
+    required String abi,
+  }) async {
+    try {
+      final uri = Uri.parse(_githubLatestReleaseUrl);
+      final resp = await client.get(
+        uri,
+        headers: const {
+          'User-Agent': 'myou-client',
+          'Accept': 'application/vnd.github+json',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (resp.statusCode != 200) {
+        LogService.instance.log('[UPDATE] GitHub update check returned HTTP ${resp.statusCode}');
+        return null;
+      }
+
+      final decoded = jsonDecode(resp.body);
+      if (decoded is! Map<String, dynamic>) return null;
+      return parseGithubReleaseResponse(decoded, currentDetails, isTv: isTv, abi: abi);
+    } catch (e) {
+      LogService.instance.log('[UPDATE] GitHub update check failed: $e');
+      return null;
+    }
+  }
+
+  Future<AppUpdateInfo> _fetchProxyUpdate(
+    http.Client client,
+    String baseUrl,
+    AppVersionDetails currentDetails, {
+    required bool isTv,
+    required String abi,
+  }) async {
     final normalizedBase = ProxyClient.normalizeBaseUrl(baseUrl);
     final uri = Uri.parse('$normalizedBase/api/updates/latest').replace(
       queryParameters: {
@@ -200,31 +300,156 @@ class AppUpdateService {
       },
     );
 
-    final client = _injectedHttpClient ?? http.Client();
-    try {
-      final resp = await client.get(uri).timeout(const Duration(seconds: 10));
-      if (resp.statusCode != 200) {
-        String message = 'Update check failed';
-        try {
-          final decoded = jsonDecode(resp.body);
-          if (decoded is Map && decoded['error'] != null) {
-            message = decoded['error'].toString();
-          }
-        } catch (_) {}
-        throw ProxyHttpException(resp.statusCode, message);
-      }
+    final resp = await client.get(uri).timeout(const Duration(seconds: 10));
+    if (resp.statusCode != 200) {
+      String message = 'Update check failed';
+      try {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map && decoded['error'] != null) {
+          message = decoded['error'].toString();
+        }
+      } catch (_) {}
+      throw ProxyHttpException(resp.statusCode, message);
+    }
 
-      final data = jsonDecode(resp.body) as Map<String, dynamic>;
-      final info = parseUpdateResponse(data, currentDetails);
-      LogService.instance.log(
-        '[UPDATE] checkForUpdates($uri) -> current=${currentDetails.buildNumber}, latest=${info.latestBuildNumber}, hasUpdate=${info.hasUpdate}',
-      );
-      return info;
-    } finally {
-      if (_injectedHttpClient == null) {
-        client.close();
+    final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    return parseUpdateResponse(data, currentDetails);
+  }
+
+  static AppUpdateInfo selectPreferredUpdate(
+    AppUpdateInfo githubInfo,
+    AppUpdateInfo proxyInfo,
+  ) {
+    final ghBuild = int.tryParse(githubInfo.latestBuildNumber) ?? 0;
+    final proxyBuild = int.tryParse(proxyInfo.latestBuildNumber) ?? 0;
+
+    if (proxyInfo.hasUpdate &&
+        (!githubInfo.hasUpdate || proxyBuild > ghBuild + _proxyNewerSkewSeconds)) {
+      return proxyInfo;
+    }
+    if (githubInfo.hasUpdate) {
+      return githubInfo;
+    }
+    return proxyBuild > ghBuild + _proxyNewerSkewSeconds ? proxyInfo : githubInfo;
+  }
+
+  AppUpdateInfo? parseGithubReleaseResponse(
+    Map<String, dynamic> release,
+    AppVersionDetails currentDetails, {
+    required bool isTv,
+    required String abi,
+  }) {
+    final rawAssets = release['assets'];
+    if (rawAssets is! List) return null;
+
+    final asset = _selectGithubAsset(rawAssets, isTv: isTv, abi: abi);
+    if (asset == null) return null;
+
+    final rawTag = (release['tag_name'] ?? '').toString().trim();
+    final versionName = rawTag.replaceFirst(RegExp(r'^[vV]'), '');
+    final assetUpdatedAt = (asset['updated_at'] ?? '').toString().trim();
+    final publishedAt = (release['published_at'] ?? '').toString().trim();
+    final parsedDate =
+        DateTime.tryParse(assetUpdatedAt)?.toUtc() ?? DateTime.tryParse(publishedAt)?.toUtc();
+    if (parsedDate == null) return null;
+    final remoteBuildStr = (parsedDate.millisecondsSinceEpoch ~/ 1000).toString();
+
+    final apkName = (asset['name'] ?? 'myou-update.apk').toString();
+    final sizeBytes = (asset['size'] as num?)?.toInt() ?? 0;
+    final downloadUrl = (asset['browser_download_url'] ?? '').toString().trim();
+    final rawNotes = (release['body'] ?? '').toString().trim();
+    final notes = rawNotes.isNotEmpty ? rawNotes : null;
+
+    final hasUpdate = _isRemoteNewer(
+      currentVersion: currentDetails.versionName,
+      currentBuildStr: currentDetails.buildNumber,
+      remoteVersion: versionName,
+      remoteBuildStr: remoteBuildStr,
+      applySameVersionSkewGuard: true,
+    );
+
+    final formattedRemote = formatTimestamp(remoteBuildStr);
+    final displayVersion = versionName.isNotEmpty ? versionName : 'unknown';
+    final latestDisplay = formattedRemote.isNotEmpty
+        ? 'v$displayVersion (Built $formattedRemote)'
+        : 'v$displayVersion';
+
+    return AppUpdateInfo(
+      currentDetails: currentDetails,
+      latestVersionDisplay: latestDisplay,
+      latestBuildNumber: remoteBuildStr,
+      apkName: apkName,
+      sizeBytes: sizeBytes,
+      hasUpdate: hasUpdate,
+      downloadUrl: downloadUrl,
+      notes: notes,
+      source: sourceGithub,
+      versionName: versionName,
+    );
+  }
+
+  static Map<String, dynamic>? _selectGithubAsset(
+    List<dynamic> assets, {
+    required bool isTv,
+    required String abi,
+  }) {
+    final normalizedAbi = abi.trim().toLowerCase();
+    final List<String> candidates;
+    if (isTv) {
+      candidates = const ['myou-tv.apk'];
+    } else if (normalizedAbi == 'arm64-v8a') {
+      candidates = const ['myou-arm64.apk', 'myou-universal.apk'];
+    } else if (normalizedAbi.isEmpty) {
+      candidates = const ['myou-universal.apk', 'myou-arm64.apk'];
+    } else {
+      candidates = const ['myou-universal.apk'];
+    }
+
+    for (final candidate in candidates) {
+      for (final raw in assets) {
+        if (raw is! Map) continue;
+        final name = (raw['name'] ?? '').toString().trim().toLowerCase();
+        if (name != candidate) continue;
+        final url = (raw['browser_download_url'] ?? '').toString().trim();
+        if (_isValidGithubApkUrl(url)) {
+          return Map<String, dynamic>.from(raw);
+        }
       }
     }
+    return null;
+  }
+
+  static bool _isValidGithubApkUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https') return false;
+    if (uri.hasPort || uri.userInfo.isNotEmpty) return false;
+    final host = uri.host.toLowerCase();
+    if (host != 'github.com' && host != 'objects.githubusercontent.com') {
+      return false;
+    }
+    return uri.path.toLowerCase().endsWith('.apk');
+  }
+
+  static bool _isRemoteNewer({
+    required String currentVersion,
+    required String currentBuildStr,
+    required String remoteVersion,
+    required String remoteBuildStr,
+    bool applySameVersionSkewGuard = false,
+  }) {
+    final remoteBuildNum = int.tryParse(remoteBuildStr);
+    final currentBuildNum = int.tryParse(currentBuildStr);
+    if (remoteBuildNum != null && currentBuildNum != null) {
+      if (remoteBuildNum <= currentBuildNum) return false;
+      if (applySameVersionSkewGuard &&
+          remoteVersion.isNotEmpty &&
+          remoteVersion == currentVersion &&
+          (remoteBuildNum - currentBuildNum) <= _sameVersionSkewSeconds) {
+        return false;
+      }
+      return true;
+    }
+    return remoteBuildStr.isNotEmpty && remoteBuildStr != currentBuildStr;
   }
 
   AppUpdateInfo parseUpdateResponse(
@@ -239,14 +464,12 @@ class AppUpdateService {
     final downloadUrl = (data['download_url'] ?? '').toString();
     final notes = data['notes']?.toString();
 
-    final remoteBuildNum = int.tryParse(remoteBuildStr);
-    final currentBuildNum = int.tryParse(currentDetails.buildNumber);
-    final bool hasUpdate;
-    if (remoteBuildNum != null && currentBuildNum != null) {
-      hasUpdate = remoteBuildNum > currentBuildNum;
-    } else {
-      hasUpdate = remoteBuildStr.isNotEmpty && remoteBuildStr != currentDetails.buildNumber;
-    }
+    final hasUpdate = _isRemoteNewer(
+      currentVersion: currentDetails.versionName,
+      currentBuildStr: currentDetails.buildNumber,
+      remoteVersion: versionName,
+      remoteBuildStr: remoteBuildStr,
+    );
 
     final formattedRemote = formatTimestamp(remoteBuildStr);
     final commitPart = remoteCommit.isNotEmpty ? ' • #$remoteCommit' : '';
@@ -264,6 +487,8 @@ class AppUpdateService {
       hasUpdate: hasUpdate,
       downloadUrl: downloadUrl,
       notes: notes,
+      source: sourceProxy,
+      versionName: versionName,
     );
   }
 
@@ -285,7 +510,7 @@ class AppUpdateService {
       return;
     }
 
-    onProgress(0.0, 'Connecting to stream server...');
+    onProgress(0.0, 'Connecting to update server...');
     final client = _injectedHttpClient ?? http.Client();
     File? partFile;
     try {
