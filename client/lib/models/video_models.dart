@@ -437,10 +437,20 @@ class WatchedChannelSummary {
   final list = List<WatchedChannelSummary>.from(current);
   final moved = list.removeAt(oldIndex);
   final remainingPinnedCount = list.where((c) => c.isPinned).length;
-  final shouldPin = moved.isPinned
-      ? targetIndex <= remainingPinnedCount
-      : targetIndex < remainingPinnedCount || (remainingPinnedCount == 0 && targetIndex == 0);
-  list.insert(targetIndex, moved.copyWith(isPinned: shouldPin));
+  if (moved.isPinned) {
+    final staysPinned = targetIndex <= remainingPinnedCount;
+    list.insert(targetIndex, moved.copyWith(isPinned: staysPinned));
+  } else if (targetIndex < oldIndex) {
+    // Dragging an unpinned channel upward promotes it into the pinned zone so it
+    // stays where the user put it instead of reverting on the next refresh.
+    final insertIndex = targetIndex.clamp(0, remainingPinnedCount);
+    list.insert(insertIndex, moved.copyWith(isPinned: true));
+  } else {
+    return (
+      channels: current,
+      pinnedIds: current.where((c) => c.isPinned).map((c) => c.stableKey).toList(),
+    );
+  }
 
   final pinnedIds = list.where((c) => c.isPinned).map((c) => c.stableKey).toList();
   return (channels: list, pinnedIds: pinnedIds);
