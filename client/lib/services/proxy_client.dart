@@ -240,7 +240,9 @@ class ProxyClient extends ChangeNotifier {
               final url = 'http://${dg.address.address}:$httpPort';
               if (!completer.isCompleted) completer.complete(url);
             }
-          } catch (_) {}
+          } catch (_) {
+            // Ignore non-JSON or unrelated LAN UDP datagrams.
+          }
         },
         onError: (Object error, StackTrace _) {
           LogService.instance.log('[PROXY] discoverOnLan socket error: $error');
@@ -832,7 +834,9 @@ class ProxyClient extends ChangeNotifier {
       if (decoded is Map && decoded['error'] != null) {
         return decoded['error'].toString();
       }
-    } catch (_) {}
+    } catch (_) {
+      // Non-JSON HTTP error body; return raw body or generic message below.
+    }
     return body.isEmpty ? 'Request failed' : body;
   }
 

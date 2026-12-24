@@ -14,16 +14,19 @@ import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
 import '../services/video_share_service.dart';
 import '../services/youtube_link_parser.dart';
+import '../ui/app_theme.dart';
 import '../ui/channel_screen.dart';
 import '../ui/diagnostics_screen.dart';
-import '../ui/linkified_text.dart';
 import '../ui/playlist_videos_screen.dart';
 import '../ui/related_videos_widgets.dart';
-import '../ui/tv_focusable.dart';
 import '../ui/video_chapters_widgets.dart';
 import 'android_playback_pipeline.dart';
 import 'player_backend.dart';
+import 'player_dialogs.dart';
 import 'player_lifecycle_coordinator.dart';
+import 'player_overlay_widgets.dart';
+import 'player_portrait_details.dart';
+import 'player_top_bar.dart';
 import 'watch_progress_tracker.dart';
 
 const List<double> kPlaybackSpeedOptions = [
@@ -178,6 +181,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final FocusNode _chaptersButtonFocusNode = FocusNode(debugLabel: 'player_chapters_button');
   final FocusNode _audioTrackButtonFocusNode = FocusNode(debugLabel: 'player_audio_track_button');
   final FocusNode _speedButtonFocusNode = FocusNode(debugLabel: 'player_speed_button');
+  final FocusNode _qualityButtonFocusNode = FocusNode(debugLabel: 'player_quality_button');
   final FocusNode _playButtonFocusNode = FocusNode(debugLabel: 'player_play_pause');
   final FocusNode _progressFocusNode = FocusNode(debugLabel: 'player_progress_bar');
   final FocusNode _firstRelatedCardFocusNode = FocusNode(debugLabel: 'first_related_card');
@@ -484,7 +488,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       } else {
         WakelockPlus.disable();
       }
-    } catch (_) {}
+    } catch (_) {
+      // Best-effort wakelock toggle; may fail on unsupported hosts or tests.
+    }
   }
 
   Future<void> _triggerDirectSurfaceFallback({required String reason}) async {
@@ -1030,13 +1036,51 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Future<void> _selectQuality(VideoStreamOption option) async {
-    if (_selectedStream?.formatId == option.formatId) return;
+    if (_selectedStream?.formatId == option.formatId) {
+      if (mounted) _scheduleControlsAutoHide();
+      return;
+    }
     final currentPos = _position;
     await _loadAndPlay(overrideStream: option, startAt: currentPos);
   }
 
+  Future<void> _openTvQualityDialog() async {
+    if (_streams.length < 2 || _loading || _isExiting) return;
+    _controlsHideTimer?.cancel();
+    final selected = await showTvOptionDialog<VideoStreamOption>(
+      context: context,
+      dialogKey: const Key('tv_quality_dialog'),
+      title: 'Quality',
+      minWidth: 220,
+      maxWidth: 340,
+      itemVerticalPadding: 10,
+      items: _streams
+          .map(
+            (s) => TvOptionItem<VideoStreamOption>(
+              value: s,
+              label: '${s.height}p',
+              key: Key('tv_quality_item_${s.height}p'),
+              isActive: s.formatId == _selectedStream?.formatId,
+            ),
+          )
+          .toList(),
+    );
+    if (!mounted || _isExiting) return;
+    if (selected != null) {
+      await _selectQuality(selected);
+    }
+    if (mounted && !_isExiting) {
+      _qualityButtonFocusNode.requestFocus();
+      _scheduleControlsAutoHide();
+    }
+  }
+
   Future<void> _selectAudioTrack(AudioTrackOption track) async {
-    if (_loading || _isExiting || _selectedAudioTrack?.formatId == track.formatId) return;
+    if (_loading || _isExiting) return;
+    if (_selectedAudioTrack?.formatId == track.formatId) {
+      if (mounted) _scheduleControlsAutoHide();
+      return;
+    }
     final prevTrack = _selectedAudioTrack;
     final prevUrl = _audioUrl;
     LogService.instance.log(
@@ -1065,64 +1109,25 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _openTvAudioTrackDialog() async {
     if (_audioTracks.length < 2) return;
     _controlsHideTimer?.cancel();
-    final selected = await showDialog<AudioTrackOption>(
+    final selected = await showTvOptionDialog<AudioTrackOption>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E24),
-        title: const Text(
-          'Audio Track',
-          style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
-        ),
-        content: ConstrainedBox(
-          constraints: BoxConstraints(
-            minWidth: 280,
-            maxWidth: 420,
-            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: _audioTracks.map((track) {
-                final isActive = track.formatId == _selectedAudioTrack?.formatId;
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: TvFocusable(
-                    autoFocus: isActive,
-                    borderRadius: BorderRadius.circular(8),
-                    normalBackgroundColor: const Color(0xFF2A2A32),
-                    focusedBackgroundColor: const Color(0xFF0D7FF2),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                    onTap: () => Navigator.of(dialogContext).pop(track),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            track.displayLabel,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ),
-                        if (isActive)
-                          const Icon(Icons.check, color: Colors.white, size: 18),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
+      title: 'Audio Track',
+      itemVerticalPadding: 12,
+      items: _audioTracks
+          .map(
+            (track) => TvOptionItem<AudioTrackOption>(
+              value: track,
+              label: track.displayLabel,
+              isActive: track.formatId == _selectedAudioTrack?.formatId,
             ),
-          ),
-        ),
-      ),
+          )
+          .toList(),
     );
+    if (!mounted || _isExiting) return;
     if (selected != null) {
       await _selectAudioTrack(selected);
     }
-    if (mounted) {
+    if (mounted && !_isExiting) {
       _audioTrackButtonFocusNode.requestFocus();
       _scheduleControlsAutoHide();
     }
@@ -1163,62 +1168,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _openTvPlaybackSpeedDialog() async {
     if (_loading || _isExiting || _isLive) return;
     _controlsHideTimer?.cancel();
-    final selected = await showDialog<double>(
+    final selected = await showTvOptionDialog<double>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        key: const Key('tv_playback_speed_dialog'),
-        backgroundColor: const Color(0xFF1E1E24),
-        title: const Text(
-          'Playback Speed',
-          style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
-        ),
-        content: ConstrainedBox(
-          constraints: BoxConstraints(
-            minWidth: 240,
-            maxWidth: 360,
-            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: kPlaybackSpeedOptions.map((speed) {
-                final isActive = speed == _playbackSpeed;
-                final formatted = formatPlaybackSpeed(speed);
-                final label = _playbackSpeedMenuLabel(speed);
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: TvFocusable(
-                    key: Key('tv_speed_item_$formatted'),
-                    autoFocus: isActive,
-                    borderRadius: BorderRadius.circular(8),
-                    normalBackgroundColor: const Color(0xFF2A2A32),
-                    focusedBackgroundColor: const Color(0xFF0D7FF2),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    onTap: () => Navigator.of(dialogContext).pop(speed),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            label,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ),
-                        if (isActive) const Icon(Icons.check, color: Colors.white, size: 18),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-        ),
-      ),
+      dialogKey: const Key('tv_playback_speed_dialog'),
+      title: 'Playback Speed',
+      minWidth: 240,
+      maxWidth: 360,
+      itemVerticalPadding: 10,
+      items: kPlaybackSpeedOptions.map((speed) {
+        final formatted = formatPlaybackSpeed(speed);
+        return TvOptionItem<double>(
+          value: speed,
+          label: _playbackSpeedMenuLabel(speed),
+          key: Key('tv_speed_item_$formatted'),
+          isActive: speed == _playbackSpeed,
+        );
+      }).toList(),
     );
     if (!mounted || _isExiting) return;
     if (selected != null) {
@@ -1262,7 +1227,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final selected = await showModalBottomSheet<VideoChapter>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF18181F),
+      backgroundColor: AppColors.surfaceCard,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -1283,74 +1248,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_chapters.isEmpty || _loading || _error != null || _isExiting) return;
     _controlsHideTimer?.cancel();
     final activeIndex = VideoChapter.activeIndexAt(_chapters, _position);
-    final selected = await showDialog<VideoChapter>(
+    final selected = await showTvOptionDialog<VideoChapter>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        key: const Key('tv_chapters_dialog'),
-        backgroundColor: const Color(0xFF1E1E24),
-        title: Text(
-          'Chapters (${_chapters.length})',
-          style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
-        ),
-        content: ConstrainedBox(
-          constraints: BoxConstraints(
-            minWidth: 320,
-            maxWidth: 520,
-            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
+      dialogKey: const Key('tv_chapters_dialog'),
+      title: 'Chapters (${_chapters.length})',
+      minWidth: 320,
+      maxWidth: 520,
+      highlightActiveBackground: true,
+      items: [
+        for (int i = 0; i < _chapters.length; i++)
+          TvOptionItem<VideoChapter>(
+            value: _chapters[i],
+            leadingText: formatChapterTimestamp(_chapters[i].startSeconds),
+            label: _chapters[i].title,
+            key: Key('tv_chapter_item_$i'),
+            isActive: i == activeIndex,
+            autoFocus: i == activeIndex || (activeIndex == -1 && i == 0),
           ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (int i = 0; i < _chapters.length; i++)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: TvFocusable(
-                      key: Key('tv_chapter_item_$i'),
-                      autoFocus: i == activeIndex || (activeIndex == -1 && i == 0),
-                      borderRadius: BorderRadius.circular(8),
-                      normalBackgroundColor:
-                          i == activeIndex ? const Color(0x33FF0033) : const Color(0xFF2A2A32),
-                      focusedBackgroundColor: const Color(0xFF0D7FF2),
-                      focusedBorderColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                      onTap: () => Navigator.of(dialogContext).pop(_chapters[i]),
-                      child: Row(
-                        children: [
-                          Text(
-                            formatChapterTimestamp(_chapters[i].startSeconds),
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              _chapters[i].title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 15,
-                              ),
-                            ),
-                          ),
-                          if (i == activeIndex)
-                            const Icon(Icons.check, color: Colors.white, size: 18),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
+      ],
     );
     if (selected != null && mounted && !_isExiting) {
       await _seekToChapter(selected);
@@ -1394,13 +1309,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _setWakelock(false);
     try {
       await _lifecycleCoordinator.detachForExit();
-    } catch (_) {}
+    } catch (_) {
+      // Best-effort surface detach during player exit teardown.
+    }
     try {
       await _backend.stop();
-    } catch (_) {}
+    } catch (_) {
+      // Best-effort player stop during exit teardown.
+    }
     try {
       await _mediaBridge.stop();
-    } catch (_) {}
+    } catch (_) {
+      // Best-effort media notification teardown during exit.
+    }
   }
 
   Future<void> _handleExit() async {
@@ -1581,6 +1502,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _chaptersButtonFocusNode.dispose();
     _audioTrackButtonFocusNode.dispose();
     _speedButtonFocusNode.dispose();
+    _qualityButtonFocusNode.dispose();
     _playButtonFocusNode.dispose();
     _progressFocusNode.dispose();
     _firstRelatedCardFocusNode.dispose();
@@ -1664,7 +1586,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
       },
       child: Scaffold(
-        backgroundColor: isPortraitPhone ? const Color(0xFF0F0F0F) : Colors.black,
+        backgroundColor: isPortraitPhone ? AppColors.scaffoldBg : Colors.black,
         body: Focus(
           focusNode: _rootFocusNode,
           autofocus: widget.isTv,
@@ -1780,7 +1702,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (showLoadingCover) _buildLoadingThumbnailCover(),
         if (!showLoadingCover && _buffering && _error == null)
           const Center(
-            child: CircularProgressIndicator(color: Color(0xFFFF0033)),
+            child: CircularProgressIndicator(color: AppColors.brandRed),
           ),
         if (widget.settingsService != null)
           _buildDiagnosticsPill(compact: compact, controlsVisible: controlsVisible),
@@ -1807,383 +1729,57 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     required bool compact,
     required bool controlsVisible,
   }) {
-    final settings = widget.settingsService!;
-    return AnimatedBuilder(
-      animation: settings,
-      builder: (context, _) {
-        if (!settings.showPlayerDiagnostics || _error != null) {
-          return const SizedBox.shrink();
-        }
-        final videoHeight = _backend is DiagnosticsAwarePlayerBackend
-            ? (_backend as DiagnosticsAwarePlayerBackend).videoHeight
-            : null;
-        final h = (videoHeight != null && videoHeight > 0)
-            ? videoHeight
-            : _selectedStream?.height;
-        final badge = AndroidPlaybackPipeline.formatDiagnosticsBadge(
-          configuredPipeline: _effectiveAndroidPipeline,
-          hwdecCurrent: _activeHwdec,
-          currentVo: _activeVo,
-          videoCodec: _activeVideoCodec,
-          droppedFrames: _droppedFrames,
-          isAndroid: _isAndroid,
-        );
-        final topInset = compact
-            ? (controlsVisible ? 52.0 : 8.0)
-            : MediaQuery.paddingOf(context).top + (controlsVisible ? 64.0 : 16.0);
-        Text diagText(String text, Color color, {FontWeight weight = FontWeight.normal}) => Text(
-              text,
-              style: TextStyle(
-                color: color,
-                fontWeight: weight,
-                fontSize: 11,
-                fontFamily: 'monospace',
-              ),
-            );
-        final segments = <Widget>[
-          if (h != null && h > 0)
-            diagText('${h}p', Colors.white, weight: FontWeight.bold),
-          diagText(badge.codecLabel, Colors.white70, weight: FontWeight.bold),
-          diagText(
-            badge.decoderLabel,
-            badge.decoderLabel == 'SW' ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
-            weight: FontWeight.bold,
-          ),
-          diagText(badge.voLabel, Colors.grey[300]!),
-          diagText(badge.dropsLabel, Colors.grey[400]!),
-        ];
-        final children = <Widget>[];
-        for (var i = 0; i < segments.length; i++) {
-          if (i > 0) {
-            children.add(const SizedBox(width: 6));
-            children.add(Text('•', style: TextStyle(color: Colors.grey[500], fontSize: 11)));
-            children.add(const SizedBox(width: 6));
-          }
-          children.add(segments[i]);
-        }
-        return Positioned(
-          top: topInset,
-          left: compact ? 8 : 16,
-          right: compact ? 8 : 16,
-          child: IgnorePointer(
-            child: Align(
-              alignment: Alignment.topLeft,
-              child: Container(
-                key: const Key('player_diagnostics_pill'),
-                padding: EdgeInsets.symmetric(
-                  horizontal: compact ? 8 : 10,
-                  vertical: compact ? 4 : 5,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.72),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: Colors.white24),
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: children,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildPortraitLikePill() {
-    final isLiked = _likeInfo.status == VideoLikeStatus.like;
-    final isDisliked = _likeInfo.status == VideoLikeStatus.dislike;
-    final countText = _likeInfo.displayLikeCount;
-
-    return Row(
-      children: [
-        Container(
-          key: const Key('portrait_like_dislike_pill'),
-          decoration: BoxDecoration(
-            color: const Color(0xFF18181F),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Colors.white12),
-          ),
-          child: Material(
-            color: Colors.transparent,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Tooltip(
-                  message: isLiked ? 'Unlike' : 'Like',
-                  child: InkWell(
-                    key: const Key('portrait_like_button'),
-                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(20)),
-                    onTap: () => _toggleLikeStatus(VideoLikeStatus.like),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              isLiked ? Icons.thumb_up_rounded : Icons.thumb_up_outlined,
-                              color: Colors.white,
-                              size: 19,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              countText.isNotEmpty ? countText : 'Like',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Container(width: 1, height: 22, color: Colors.white12),
-                Tooltip(
-                  message: isDisliked ? 'Remove dislike' : 'Dislike',
-                  child: InkWell(
-                    key: const Key('portrait_dislike_button'),
-                    borderRadius: const BorderRadius.horizontal(right: Radius.circular(20)),
-                    onTap: () => _toggleLikeStatus(VideoLikeStatus.dislike),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                        child: Icon(
-                          isDisliked ? Icons.thumb_down_rounded : Icons.thumb_down_outlined,
-                          color: Colors.white,
-                          size: 19,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
+    final videoHeight = _backend is DiagnosticsAwarePlayerBackend
+        ? (_backend as DiagnosticsAwarePlayerBackend).videoHeight
+        : null;
+    final h = (videoHeight != null && videoHeight > 0)
+        ? videoHeight
+        : _selectedStream?.height;
+    return PlayerDiagnosticsPill(
+      settingsService: widget.settingsService!,
+      compact: compact,
+      controlsVisible: controlsVisible,
+      error: _error,
+      videoHeight: h,
+      configuredPipeline: _effectiveAndroidPipeline,
+      hwdecCurrent: _activeHwdec,
+      currentVo: _activeVo,
+      videoCodec: _activeVideoCodec,
+      droppedFrames: _droppedFrames,
+      isAndroid: _isAndroid,
     );
   }
 
   Widget _buildPortraitDetailsPanel() {
-    final formattedDate = formatUploadDate(_uploadDate);
-    final channelInitial = _channel.isNotEmpty ? _channel[0].toUpperCase() : 'C';
-    final canOpenChannel = _channelId.isNotEmpty;
     final activeChapterIndex = VideoChapter.activeIndexAt(
       _chapters,
       _dragSeekPosition ?? _tvPendingSeek ?? _position,
     );
-
-    return SingleChildScrollView(
-      key: const Key('portrait_video_details'),
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            _title,
-            key: const Key('portrait_video_title'),
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 17,
-              fontWeight: FontWeight.w700,
-              height: 1.3,
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: Material(
-                  color: const Color(0xFF18181F),
-                  borderRadius: BorderRadius.circular(10),
-                  child: InkWell(
-                    key: const Key('portrait_channel_button'),
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: canOpenChannel ? _openAuthorChannel : null,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            radius: 18,
-                            backgroundColor: const Color(0xFFFF0033),
-                            child: Text(
-                              channelInitial,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _channel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                if (canOpenChannel)
-                                  Text(
-                                    'View channel videos',
-                                    style: TextStyle(color: Colors.grey[400], fontSize: 12),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          if (canOpenChannel) ...[
-                            const Icon(Icons.video_library_outlined, color: Colors.white70, size: 20),
-                            const SizedBox(width: 4),
-                            const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Material(
-                color: const Color(0xFF18181F),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: const BorderSide(color: Colors.white12),
-                ),
-                child: IconButton(
-                  key: const Key('portrait_share_button'),
-                  onPressed: _handlePortraitShare,
-                  tooltip: 'Share',
-                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                  icon: const Icon(Icons.share_outlined, color: Colors.white, size: 20),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          _buildPortraitLikePill(),
-          const SizedBox(height: 14),
-          if (_chapters.isNotEmpty) ...[
-            PortraitChaptersSection(
-              chapters: _chapters,
-              activeIndex: activeChapterIndex,
-              onSelectChapter: _seekToChapter,
-            ),
-            const SizedBox(height: 14),
-          ],
-          Container(
-            key: const Key('portrait_description_card'),
-            width: double.infinity,
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: const Color(0xFF18181F),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white10),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (formattedDate.isNotEmpty) ...[
-                  Text(
-                    'Uploaded $formattedDate',
-                    key: const Key('portrait_upload_date'),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                if (_description.isNotEmpty)
-                  LinkifiedSelectableText(
-                    key: const Key('portrait_video_description'),
-                    text: _description,
-                    onTapLink: _handleDescriptionLinkTap,
-                    style: TextStyle(color: Colors.grey[300], fontSize: 13, height: 1.45),
-                  )
-                else
-                  SelectableText(
-                    _loading ? 'Loading description...' : 'No description available.',
-                    key: const Key('portrait_video_description'),
-                    style: TextStyle(color: Colors.grey[500], fontSize: 13, height: 1.45),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          PortraitRelatedVideosSection(
-            videos: _relatedVideos,
-            loading: _relatedLoading,
-            error: _relatedError,
-            onRetry: () => _loadRelatedVideos(refresh: true),
-            onSelectVideo: _openRelatedVideo,
-          ),
-        ],
-      ),
+    return PlayerPortraitDetailsPanel(
+      title: _title,
+      channel: _channel,
+      channelId: _channelId,
+      uploadDate: _uploadDate,
+      description: _description,
+      loading: _loading,
+      likeInfo: _likeInfo,
+      chapters: _chapters,
+      activeChapterIndex: activeChapterIndex,
+      relatedVideos: _relatedVideos,
+      relatedLoading: _relatedLoading,
+      relatedError: _relatedError,
+      onOpenAuthorChannel: _openAuthorChannel,
+      onShare: _handlePortraitShare,
+      onToggleLike: _toggleLikeStatus,
+      onSelectChapter: _seekToChapter,
+      onTapDescriptionLink: _handleDescriptionLinkTap,
+      onRetryRelated: () => _loadRelatedVideos(refresh: true),
+      onSelectRelatedVideo: _openRelatedVideo,
     );
   }
 
-  Widget _buildLoadingThumbnailCover() {
-    return Container(
-      key: const Key('player_loading_cover'),
-      color: Colors.black,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (widget.video.thumbnailUrl.isNotEmpty)
-            Image.network(
-              widget.video.thumbnailUrl,
-              key: const Key('player_loading_thumbnail'),
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
-          Container(color: Colors.black.withValues(alpha: 0.45)),
-          const Center(
-            child: CircularProgressIndicator(color: Color(0xFFFF0033)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildAudioTrackPillContent(AudioTrackOption track) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const Icon(Icons.audiotrack, color: Colors.white, size: 14),
-        if (track.shortCode.isNotEmpty) ...[
-          const SizedBox(width: 4),
-          Text(
-            track.shortCode,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ],
-      ],
-    );
-  }
+  Widget _buildLoadingThumbnailCover() =>
+      PlayerLoadingCover(thumbnailUrl: widget.video.thumbnailUrl);
 
   Widget _buildTopBar({required bool showLoadingCover, required bool compact}) {
     final showChaptersButton = widget.isTv && _chapters.isNotEmpty;
@@ -2191,365 +1787,54 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _selectedAudioTrack != null &&
         (_selectedStream == null || !_selectedStream!.hasAudio);
     final showSpeedPicker = !_isLive && !_loading && _selectedStream != null;
-    final tvTopNodes = <FocusNode>[
-      _backButtonFocusNode,
-      _logsButtonFocusNode,
-      if (showChaptersButton) _chaptersButtonFocusNode,
-      if (showAudioTrackPicker) _audioTrackButtonFocusNode,
-      if (showSpeedPicker) _speedButtonFocusNode,
-    ];
-    VoidCallback? tvFocusLeft(FocusNode node) {
-      final idx = tvTopNodes.indexOf(node);
-      if (idx <= 0) return null;
-      return () => tvTopNodes[idx - 1].requestFocus();
-    }
-    VoidCallback? tvFocusRight(FocusNode node) {
-      final idx = tvTopNodes.indexOf(node);
-      if (idx < 0 || idx >= tvTopNodes.length - 1) return null;
-      return () => tvTopNodes[idx + 1].requestFocus();
-    }
-    VoidCallback tvFocusDown() =>
-        () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus();
-
-    final isCustomSpeed = _playbackSpeed != kDefaultPlaybackSpeed;
-    final speedColor = isCustomSpeed ? const Color(0xFF38BDF8) : Colors.white;
-    final speedBorderColor = isCustomSpeed ? const Color(0xFF38BDF8) : Colors.white24;
-    final speedLabel = formatPlaybackSpeed(_playbackSpeed);
-    final speedPillContent = (!widget.isTv && compact)
-        ? Text(
-            speedLabel,
-            style: TextStyle(color: speedColor, fontSize: 12, fontWeight: FontWeight.bold),
-          )
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.speed_rounded, color: speedColor, size: 15),
-              const SizedBox(width: 4),
-              Text(
-                speedLabel,
-                style: TextStyle(color: speedColor, fontSize: 12, fontWeight: FontWeight.bold),
-              ),
-            ],
-          );
-
-    final pillPadding = EdgeInsets.symmetric(
-      horizontal: compact ? 8 : 10,
-      vertical: compact ? 5 : 6,
-    );
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Colors.black.withValues(alpha: 0.8),
-              Colors.transparent,
-            ],
-          ),
-        ),
-        padding: EdgeInsets.fromLTRB(
-          compact ? 4 : 12,
-          compact ? 4 : MediaQuery.paddingOf(context).top + 8,
-          compact ? 6 : 12,
-          compact ? 8 : 16,
-        ),
-        child: Row(
-          children: [
-            if (widget.isTv)
-              TvFocusable(
-                key: const Key('player_back_button'),
-                focusNode: _backButtonFocusNode,
-                onRight: tvFocusRight(_backButtonFocusNode),
-                onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(24),
-                focusedBorderColor: Colors.white,
-                padding: const EdgeInsets.all(8),
-                onTap: _handleExit,
-                child: const Icon(Icons.arrow_back, color: Colors.white),
-              )
-            else
-              IconButton(
-                key: const Key('player_back_button'),
-                onPressed: _handleExit,
-                visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
-                padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
-                icon: const Icon(Icons.arrow_back, color: Colors.white),
-                tooltip: 'Back to videos',
-              ),
-            SizedBox(width: compact ? 4 : 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    _title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  Text(
-                    _channel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: Colors.grey[300], fontSize: 12),
-                  ),
-                ],
-              ),
-            ),
-            if (widget.isTv)
-              TvFocusable(
-                key: const Key('player_logs_button'),
-                focusNode: _logsButtonFocusNode,
-                onLeft: tvFocusLeft(_logsButtonFocusNode),
-                onRight: tvFocusRight(_logsButtonFocusNode),
-                onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(24),
-                focusedBorderColor: Colors.white,
-                padding: const EdgeInsets.all(8),
-                onTap: _openDiagnostics,
-                child: const Icon(Icons.bug_report_outlined, color: Colors.white),
-              )
-            else
-              IconButton(
-                key: const Key('player_logs_button'),
-                onPressed: _openDiagnostics,
-                visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
-                padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
-                icon: const Icon(Icons.bug_report_outlined, color: Colors.white),
-                tooltip: 'Diagnostics & Logs',
-              ),
-            if (showChaptersButton) ...[
-              SizedBox(width: compact ? 4 : 6),
-              TvFocusable(
-                key: const Key('player_chapters_button'),
-                focusNode: _chaptersButtonFocusNode,
-                onLeft: tvFocusLeft(_chaptersButtonFocusNode),
-                onRight: tvFocusRight(_chaptersButtonFocusNode),
-                onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(16),
-                normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                normalBorderColor: Colors.white24,
-                focusedBorderColor: Colors.white,
-                padding: pillPadding,
-                onTap: _openTvChaptersDialog,
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.list_rounded, color: Colors.white, size: 15),
-                    SizedBox(width: 4),
-                    Text(
-                      'Chapters',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-            if (showAudioTrackPicker) ...[
-              SizedBox(width: compact ? 4 : 6),
-              if (widget.isTv)
-                TvFocusable(
-                  key: const Key('player_audio_track_button'),
-                  focusNode: _audioTrackButtonFocusNode,
-                  onLeft: tvFocusLeft(_audioTrackButtonFocusNode),
-                  onRight: tvFocusRight(_audioTrackButtonFocusNode),
-                  onDown: tvFocusDown(),
-                  borderRadius: BorderRadius.circular(16),
-                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                  normalBorderColor: Colors.white24,
-                  focusedBorderColor: Colors.white,
-                  padding: pillPadding,
-                  onTap: _openTvAudioTrackDialog,
-                  child: _buildAudioTrackPillContent(_selectedAudioTrack!),
-                )
-              else
-                PopupMenuButton<AudioTrackOption>(
-                  key: const Key('player_audio_track_button'),
-                  tooltip: 'Audio track',
-                  color: const Color(0xFF1E1E24),
-                  onSelected: _selectAudioTrack,
-                  itemBuilder: (_) => _audioTracks
-                      .map(
-                        (track) => PopupMenuItem<AudioTrackOption>(
-                          value: track,
-                          child: Text(
-                            track.displayLabel,
-                            style: TextStyle(
-                              color: track.formatId == _selectedAudioTrack?.formatId
-                                  ? const Color(0xFFFF0033)
-                                  : Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  child: Container(
-                    padding: pillPadding,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: _buildAudioTrackPillContent(_selectedAudioTrack!),
-                  ),
-                ),
-            ],
-            if (showSpeedPicker) ...[
-              SizedBox(width: compact ? 4 : 6),
-              if (widget.isTv)
-                TvFocusable(
-                  key: const Key('player_speed_button'),
-                  focusNode: _speedButtonFocusNode,
-                  onLeft: tvFocusLeft(_speedButtonFocusNode),
-                  onRight: tvFocusRight(_speedButtonFocusNode),
-                  onDown: tvFocusDown(),
-                  borderRadius: BorderRadius.circular(16),
-                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                  normalBorderColor: speedBorderColor,
-                  focusedBorderColor: Colors.white,
-                  padding: pillPadding,
-                  onTap: _openTvPlaybackSpeedDialog,
-                  child: speedPillContent,
-                )
-              else
-                PopupMenuButton<double>(
-                  key: const Key('player_speed_button'),
-                  tooltip: 'Playback speed',
-                  color: const Color(0xFF1E1E24),
-                  onOpened: () => _controlsHideTimer?.cancel(),
-                  onCanceled: _scheduleControlsAutoHide,
-                  onSelected: _selectPlaybackSpeed,
-                  itemBuilder: (_) => kPlaybackSpeedOptions
-                      .map(
-                        (speed) => PopupMenuItem<double>(
-                          value: speed,
-                          child: Text(
-                            _playbackSpeedMenuLabel(speed),
-                            style: TextStyle(
-                              color: speed == _playbackSpeed
-                                  ? const Color(0xFFFF0033)
-                                  : Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  child: Container(
-                    padding: pillPadding,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: speedBorderColor),
-                    ),
-                    child: speedPillContent,
-                  ),
-                ),
-            ],
-            if (_streams.length > 1 && _selectedStream != null) ...[
-              SizedBox(width: compact ? 4 : 6),
-              PopupMenuButton<VideoStreamOption>(
-                key: const Key('player_quality_button'),
-                color: const Color(0xFF1E1E24),
-                onSelected: _selectQuality,
-                itemBuilder: (_) => _streams
-                    .map(
-                      (s) => PopupMenuItem<VideoStreamOption>(
-                        value: s,
-                        child: Text(
-                          '${s.height}p',
-                          style: TextStyle(
-                            color: s.formatId == _selectedStream?.formatId
-                                ? const Color(0xFFFF0033)
-                                : Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    )
-                    .toList(),
-                child: Container(
-                  padding: pillPadding,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.6),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: Text(
-                    '${_selectedStream!.height}p',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
+    return PlayerTopBar(
+      isTv: widget.isTv,
+      compact: compact,
+      showLoadingCover: showLoadingCover,
+      title: _title,
+      channel: _channel,
+      showChaptersButton: showChaptersButton,
+      audioTracks: _audioTracks,
+      selectedAudioTrack: _selectedAudioTrack,
+      showAudioTrackPicker: showAudioTrackPicker,
+      showSpeedPicker: showSpeedPicker,
+      playbackSpeed: _playbackSpeed,
+      defaultPlaybackSpeed: kDefaultPlaybackSpeed,
+      speedOptions: kPlaybackSpeedOptions,
+      formatSpeed: formatPlaybackSpeed,
+      speedMenuLabel: _playbackSpeedMenuLabel,
+      streams: _streams,
+      selectedStream: _selectedStream,
+      backButtonFocusNode: _backButtonFocusNode,
+      logsButtonFocusNode: _logsButtonFocusNode,
+      chaptersButtonFocusNode: _chaptersButtonFocusNode,
+      audioTrackButtonFocusNode: _audioTrackButtonFocusNode,
+      speedButtonFocusNode: _speedButtonFocusNode,
+      qualityButtonFocusNode: _qualityButtonFocusNode,
+      playButtonFocusNode: _playButtonFocusNode,
+      progressFocusNode: _progressFocusNode,
+      onExit: _handleExit,
+      onOpenDiagnostics: _openDiagnostics,
+      onOpenTvChaptersDialog: _openTvChaptersDialog,
+      onOpenTvAudioTrackDialog: _openTvAudioTrackDialog,
+      onSelectAudioTrack: _selectAudioTrack,
+      onOpenTvSpeedDialog: _openTvPlaybackSpeedDialog,
+      onSelectSpeed: _selectPlaybackSpeed,
+      onOpenTvQualityDialog: _openTvQualityDialog,
+      onSelectQuality: _selectQuality,
+      onPauseAutoHide: () => _controlsHideTimer?.cancel(),
+      onResumeAutoHide: _scheduleControlsAutoHide,
     );
   }
 
-  Widget _buildCenterPlayButton() {
-    final icon = Icon(
-      _isPlaying ? Icons.pause : Icons.play_arrow,
-      color: Colors.white,
-      size: widget.isTv ? 46 : 38,
-    );
-
-    if (widget.isTv) {
-      return Center(
-        child: TvFocusable(
-          key: const Key('player_play_pause_button'),
-          focusNode: _playButtonFocusNode,
-          autoFocus: true,
-          onUp: () => _logsButtonFocusNode.requestFocus(),
-          onDown: () => _progressFocusNode.requestFocus(),
-          borderRadius: BorderRadius.circular(100),
-          normalBackgroundColor: Colors.black.withValues(alpha: 0.65),
-          normalBorderColor: Colors.white24,
-          focusedBackgroundColor: const Color(0xFF0D7FF2),
-          focusedBorderColor: Colors.white,
-          focusedBorderWidth: 3.0,
-          scaleFactor: 1.12,
-          padding: const EdgeInsets.all(18),
-          onTap: _togglePlayPause,
-          child: icon,
-        ),
+  Widget _buildCenterPlayButton() => PlayerCenterPlayButton(
+        isTv: widget.isTv,
+        isPlaying: _isPlaying,
+        playButtonFocusNode: _playButtonFocusNode,
+        logsButtonFocusNode: _logsButtonFocusNode,
+        progressFocusNode: _progressFocusNode,
+        onTogglePlayPause: _togglePlayPause,
       );
-    }
-
-    return Center(
-      child: Material(
-        color: Colors.black.withValues(alpha: 0.6),
-        shape: const CircleBorder(),
-        child: IconButton(
-          key: const Key('player_play_pause_button'),
-          onPressed: _togglePlayPause,
-          padding: const EdgeInsets.all(16),
-          icon: icon,
-        ),
-      ),
-    );
-  }
 
   Widget _buildBottomProgressBar({
     required Duration effectivePos,
@@ -2557,286 +1842,60 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     required bool showLoadingCover,
     required bool compact,
   }) {
-    final progress = (effectivePos.inMilliseconds / totalMs).clamp(0.0, 1.0);
     final canSeek = !_loading && _error == null;
-    final activeChapterIndex = VideoChapter.activeIndexAt(_chapters, effectivePos);
-    final activeChapter = activeChapterIndex >= 0 ? _chapters[activeChapterIndex] : null;
-    final chapterMarkerFractions = computeChapterMarkerFractions(
-      _chapters,
-      Duration(milliseconds: totalMs),
-    );
-    final showUpNextButton = !compact && _relatedVideos.isNotEmpty && !_showRelatedCarousel;
-
-    return Positioned(
-      left: 0,
-      right: 0,
-      bottom: 0,
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [
-              Colors.black.withValues(alpha: 0.88),
-              Colors.transparent,
-            ],
-          ),
-        ),
-        padding: EdgeInsets.fromLTRB(
-          widget.isTv ? 32 : 12,
-          compact ? 8 : 16,
-          widget.isTv ? 32 : 12,
-          compact ? 6 : MediaQuery.paddingOf(context).bottom + (widget.isTv ? 24 : 12),
-        ),
-        child: widget.isTv
-            ? TvFocusable(
-                key: const Key('tv_progress_bar_focusable'),
-                focusNode: _progressFocusNode,
-                onUp: () => (showLoadingCover ? _logsButtonFocusNode : _playButtonFocusNode).requestFocus(),
-                onDown: _relatedVideos.isNotEmpty ? _openRelatedCarousel : null,
-                onLeft: () => _tvSeekBy(-10),
-                onRight: () => _tvSeekBy(10),
-                onTap: _togglePlayPause,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                normalBackgroundColor: Colors.black.withValues(alpha: 0.45),
-                normalBorderColor: Colors.white12,
-                focusedBackgroundColor: Colors.black.withValues(alpha: 0.85),
-                focusedBorderColor: const Color(0xFF0D7FF2),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (activeChapter != null) ...[
-                      Text(
-                        '${formatChapterTimestamp(activeChapter.startSeconds)} • ${activeChapter.title}',
-                        key: const Key('tv_active_chapter_label'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                    ],
-                    ChapterProgressBar(
-                      progress: progress,
-                      markerFractions: chapterMarkerFractions,
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          _formatDuration(effectivePos),
-                          style: const TextStyle(color: Colors.white, fontSize: 13),
-                        ),
-                        Text(
-                          _formatDuration(_duration),
-                          style: TextStyle(color: Colors.grey[300], fontSize: 13),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              )
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_chapters.isNotEmpty || showUpNextButton)
-                    Padding(
-                      padding: EdgeInsets.only(bottom: compact ? 2 : 4),
-                      child: Row(
-                        children: [
-                          if (_chapters.isNotEmpty)
-                            Expanded(
-                              child: Align(
-                                alignment: Alignment.centerLeft,
-                                child: Material(
-                                  color: Colors.black.withValues(alpha: 0.65),
-                                  borderRadius: BorderRadius.circular(14),
-                                  child: InkWell(
-                                    key: const Key('player_chapter_chip'),
-                                    borderRadius: BorderRadius.circular(14),
-                                    onTap: canSeek ? _openChaptersSheet : null,
-                                    child: Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: compact ? 8 : 10,
-                                        vertical: compact ? 3 : 4,
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(
-                                            Icons.list_rounded,
-                                            color: Colors.white70,
-                                            size: 14,
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Flexible(
-                                            child: Text(
-                                              activeChapter?.title ?? 'Chapters (${_chapters.length})',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                color: Colors.white,
-                                                fontSize: compact ? 11 : 12,
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 2),
-                                          const Icon(
-                                            Icons.chevron_right_rounded,
-                                            color: Colors.white70,
-                                            size: 15,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            )
-                          else
-                            const Spacer(),
-                          if (_chapters.isNotEmpty && showUpNextButton)
-                            const SizedBox(width: 8),
-                          if (showUpNextButton)
-                            TextButton.icon(
-                              key: const Key('fullscreen_up_next_button'),
-                              onPressed: _openRelatedCarousel,
-                              style: TextButton.styleFrom(
-                                backgroundColor: Colors.black.withValues(alpha: 0.65),
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                minimumSize: Size.zero,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              icon: const Icon(Icons.keyboard_arrow_up_rounded, size: 18),
-                              label: const Text('Up next', style: TextStyle(fontSize: 12)),
-                            ),
-                        ],
-                      ),
-                    ),
-                  Row(
-                    children: [
-                      Text(
-                        _formatDuration(effectivePos),
-                        style: const TextStyle(color: Colors.white, fontSize: 12),
-                      ),
-                      Expanded(
-                        child: SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            activeTrackColor: const Color(0xFFFF0033),
-                            inactiveTrackColor: Colors.white24,
-                            thumbColor: const Color(0xFFFF0033),
-                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                            trackShape: ChapterSliderTrackShape(
-                              markerFractions: chapterMarkerFractions,
-                            ),
-                            trackHeight: 3,
-                          ),
-                          child: Slider(
-                            value: effectivePos.inMilliseconds.toDouble().clamp(0, totalMs.toDouble()),
-                            min: 0,
-                            max: totalMs.toDouble(),
-                            onChangeStart: !canSeek
-                                ? null
-                                : (v) {
-                                    _controlsHideTimer?.cancel();
-                                    _seekFromPosition = _position;
-                                    _watchTracker.onSeekStart();
-                                    setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                                  },
-                            onChanged: !canSeek
-                                ? null
-                                : (v) {
-                                    setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
-                                  },
-                            onChangeEnd: !canSeek
-                                ? null
-                                : (v) async {
-                                    if (_loading || _error != null || _isExiting) {
-                                      _cancelPendingSeek();
-                                      return;
-                                    }
-                                    final target = Duration(milliseconds: v.round());
-                                    final fromPos = _seekFromPosition ?? _position;
-                                    _seekFromPosition = null;
-                                    setState(() {
-                                      _position = target;
-                                      _dragSeekPosition = null;
-                                    });
-                                    await _backend.seek(target);
-                                    _watchTracker.onSeekCommit(fromPos, target);
-                                    _scheduleControlsAutoHide();
-                                  },
-                          ),
-                        ),
-                      ),
-                      Text(
-                        _formatDuration(_duration),
-                        style: TextStyle(color: Colors.grey[300], fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-      ),
+    return PlayerBottomProgressBar(
+      isTv: widget.isTv,
+      compact: compact,
+      showLoadingCover: showLoadingCover,
+      canSeek: canSeek,
+      effectivePos: effectivePos,
+      duration: _duration,
+      totalMs: totalMs,
+      chapters: _chapters,
+      hasRelatedVideos: _relatedVideos.isNotEmpty,
+      showRelatedCarousel: _showRelatedCarousel,
+      progressFocusNode: _progressFocusNode,
+      logsButtonFocusNode: _logsButtonFocusNode,
+      playButtonFocusNode: _playButtonFocusNode,
+      formatDuration: _formatDuration,
+      onTogglePlayPause: _togglePlayPause,
+      onTvSeekBy: _tvSeekBy,
+      onOpenRelatedCarousel: _openRelatedCarousel,
+      onOpenChaptersSheet: _openChaptersSheet,
+      onSeekStart: (v) {
+        _controlsHideTimer?.cancel();
+        _seekFromPosition = _position;
+        _watchTracker.onSeekStart();
+        setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+      },
+      onSeekChanged: (v) {
+        setState(() => _dragSeekPosition = Duration(milliseconds: v.round()));
+      },
+      onSeekEnd: (v) async {
+        if (_loading || _error != null || _isExiting) {
+          _cancelPendingSeek();
+          return;
+        }
+        final target = Duration(milliseconds: v.round());
+        final fromPos = _seekFromPosition ?? _position;
+        _seekFromPosition = null;
+        setState(() {
+          _position = target;
+          _dragSeekPosition = null;
+        });
+        await _backend.seek(target);
+        _watchTracker.onSeekCommit(fromPos, target);
+        _scheduleControlsAutoHide();
+      },
     );
   }
 
-  Widget _buildErrorOverlay({required bool compact}) {
-    return Container(
-      color: Colors.black,
-      padding: EdgeInsets.all(compact ? 12 : 24),
-      child: Center(
-        child: SingleChildScrollView(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.error_outline, color: const Color(0xFFFF5252), size: compact ? 32 : 44),
-                SizedBox(height: compact ? 8 : 12),
-                Text(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white70, fontSize: compact ? 12 : 14),
-                ),
-                SizedBox(height: compact ? 12 : 20),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    OutlinedButton(
-                      onPressed: _handleExit,
-                      child: const Text('Back'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _openDiagnostics,
-                      icon: const Icon(Icons.bug_report_outlined, size: 18),
-                      label: const Text('Logs'),
-                    ),
-                    ElevatedButton.icon(
-                      onPressed: () => _loadAndPlay(refresh: true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFFFF0033),
-                        foregroundColor: Colors.white,
-                      ),
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Retry'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildErrorOverlay({required bool compact}) => PlayerErrorOverlay(
+        isTv: widget.isTv,
+        compact: compact,
+        error: _error!,
+        onExit: _handleExit,
+        onOpenDiagnostics: _openDiagnostics,
+        onRetry: () => _loadAndPlay(refresh: true),
+      );
 }

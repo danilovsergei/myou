@@ -290,12 +290,22 @@ class FullscreenRelatedCarousel extends StatelessWidget {
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  IconButton(
-                    key: const Key('close_related_carousel_button'),
-                    onPressed: onDismiss,
-                    icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
-                    tooltip: 'Hide related videos',
-                  ),
+                  if (isTv)
+                    TvFocusable(
+                      key: const Key('close_related_carousel_button'),
+                      borderRadius: BorderRadius.circular(20),
+                      focusedBorderColor: Colors.white,
+                      padding: const EdgeInsets.all(6),
+                      onTap: onDismiss,
+                      child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
+                    )
+                  else
+                    IconButton(
+                      key: const Key('close_related_carousel_button'),
+                      onPressed: onDismiss,
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
+                      tooltip: 'Hide related videos',
+                    ),
                 ],
               ),
               const SizedBox(height: 6),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/app_update_service.dart';
 import '../services/proxy_client.dart';
+import 'app_theme.dart';
 import 'tv_focusable.dart';
 
 class UpdateScreen extends StatefulWidget {
@@ -108,17 +109,44 @@ class _UpdateScreenState extends State<UpdateScreen> {
     final hasUpdate = info?.hasUpdate ?? false;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0F0F0F),
+      backgroundColor: AppColors.scaffoldBg,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0F0F0F),
+        backgroundColor: AppColors.scaffoldBg,
         surfaceTintColor: Colors.transparent,
         title: const Text('App Updates', style: TextStyle(color: Colors.white)),
         actions: [
-          IconButton(
-            tooltip: 'Check Again',
-            onPressed: (_checking || _installing) ? null : _checkNow,
-            icon: const Icon(Icons.refresh, color: Colors.white),
-          ),
+          if (widget.isTv)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Tooltip(
+                message: 'Check Again',
+                excludeFromSemantics: true,
+                child: Semantics(
+                  button: true,
+                  enabled: !_checking && !_installing,
+                  label: 'Check Again',
+                  child: TvFocusable(
+                    key: const Key('update_refresh_button'),
+                    borderRadius: BorderRadius.circular(24),
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.all(8),
+                    onTap: () {
+                      if (!_checking && !_installing) _checkNow();
+                    },
+                    child: Opacity(
+                      opacity: (_checking || _installing) ? 0.4 : 1.0,
+                      child: const Icon(Icons.refresh, color: Colors.white),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else
+            IconButton(
+              tooltip: 'Check Again',
+              onPressed: (_checking || _installing) ? null : _checkNow,
+              icon: const Icon(Icons.refresh, color: Colors.white),
+            ),
         ],
       ),
       body: Center(
@@ -294,7 +322,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: const Color(0xFF18181F),
+        color: AppColors.surfaceCard,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: borderColor, width: 1.5),
       ),

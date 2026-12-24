@@ -85,7 +85,9 @@ class UpdateCatalog {
             return true;
           }
         }
-      } catch (_) {}
+      } catch (e) {
+        stderr.writeln('[UPDATE_CATALOG] Failed to scan $dir for APKs: $e');
+      }
     }
     return false;
   }
@@ -186,7 +188,9 @@ class UpdateCatalog {
           final parsedVer = stamp['version_name']?.toString().trim();
           if (parsedVer != null && parsedVer.isNotEmpty) versionName = parsedVer;
           gitCommit = (stamp['git_commit'] ?? '').toString().trim();
-        } catch (_) {}
+        } catch (e) {
+          stderr.writeln('[UPDATE_CATALOG] Corrupt version sidecar for $name in $dir: $e');
+        }
       }
 
       return ApkCandidate(

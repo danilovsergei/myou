@@ -126,7 +126,9 @@ class AppUpdateService {
       if (info.buildNumber.isNotEmpty && info.buildNumber != '1') {
         buildNumber = info.buildNumber;
       }
-    } catch (_) {}
+    } catch (e) {
+      LogService.instance.log('[UPDATE] PackageInfo.fromPlatform failed: $e');
+    }
 
     return AppVersionDetails(
       versionName: versionName,
@@ -148,7 +150,9 @@ class AppUpdateService {
       if (res is Map) {
         return Map<String, dynamic>.from(res);
       }
-    } catch (_) {}
+    } catch (e) {
+      LogService.instance.log('[UPDATE] getDeviceUpdateTarget failed: $e');
+    }
     return const {'isTv': false, 'abi': ''};
   }
 
@@ -308,7 +312,9 @@ class AppUpdateService {
         if (decoded is Map && decoded['error'] != null) {
           message = decoded['error'].toString();
         }
-      } catch (_) {}
+      } catch (_) {
+        // Non-JSON error body; keep generic fallback message alongside HTTP status code.
+      }
       throw ProxyHttpException(resp.statusCode, message);
     }
 
@@ -534,7 +540,9 @@ class AppUpdateService {
       if (partFile.existsSync()) {
         try {
           partFile.deleteSync();
-        } catch (_) {}
+        } catch (_) {
+          // Best-effort cleanup of stale partial download before retry.
+        }
       }
 
       int receivedBytes = 0;
@@ -561,14 +569,18 @@ class AppUpdateService {
         if (!closedCleanly) {
           try {
             await sink.close();
-          } catch (_) {}
+          } catch (_) {
+            // Best-effort sink close during error unwinding.
+          }
         }
       }
 
       if (targetFile.existsSync()) {
         try {
           targetFile.deleteSync();
-        } catch (_) {}
+        } catch (_) {
+          // Best-effort removal of previous APK before atomic rename.
+        }
       }
       await partFile.rename(targetFile.path);
       partFile = null;
@@ -590,7 +602,9 @@ class AppUpdateService {
       if (partFile != null && partFile.existsSync()) {
         try {
           partFile.deleteSync();
-        } catch (_) {}
+        } catch (_) {
+          // Best-effort cleanup of incomplete download on error.
+        }
       }
       rethrow;
     } finally {

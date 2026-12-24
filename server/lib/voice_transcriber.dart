@@ -370,7 +370,9 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
           return 'Gemini API error (HTTP $statusCode): ${msg.trim()}';
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      // Non-JSON upstream error body; fall back to HTTP status code message.
+    }
     return 'Gemini API error (HTTP $statusCode)';
   }
 

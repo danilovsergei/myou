@@ -13,6 +13,7 @@ import 'services/log_service.dart';
 import 'services/media_service_bridge.dart';
 import 'services/proxy_client.dart';
 import 'services/youtube_link_parser.dart';
+import 'ui/app_theme.dart';
 import 'ui/channel_screen.dart';
 import 'ui/feed_screen.dart';
 import 'ui/playlist_videos_screen.dart';
@@ -216,10 +217,10 @@ class _MyouAppState extends State<MyouApp> {
       scaffoldMessengerKey: _scaffoldMessengerKey,
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0F0F0F),
+        scaffoldBackgroundColor: AppColors.scaffoldBg,
         colorScheme: const ColorScheme.dark(
-          primary: Color(0xFFFF0033),
-          secondary: Color(0xFF0D7FF2),
+          primary: AppColors.brandRed,
+          secondary: AppColors.tvFocusBlue,
         ),
       ),
       home: FeedScreen(

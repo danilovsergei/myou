@@ -6,6 +6,7 @@ import '../player/player_screen.dart';
 import '../services/app_settings_service.dart';
 import '../services/media_service_bridge.dart';
 import '../services/proxy_client.dart';
+import 'app_theme.dart';
 import '../services/video_share_service.dart';
 import 'search_screen.dart';
 import 'tv_focusable.dart';
@@ -294,9 +295,9 @@ class _ChannelScreenState extends State<ChannelScreen> {
     return TvLongPressActionScope(
       onLongPress: widget.isTv ? _openVoiceSearch : null,
       child: Scaffold(
-      backgroundColor: const Color(0xFF0F0F0F),
+      backgroundColor: AppColors.scaffoldBg,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0F0F0F),
+        backgroundColor: AppColors.scaffoldBg,
         surfaceTintColor: Colors.transparent,
         title: Text(
           channelName,
@@ -305,11 +306,38 @@ class _ChannelScreenState extends State<ChannelScreen> {
           style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
         ),
         actions: [
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: _loading ? null : () => _loadVideos(refresh: true),
-            icon: const Icon(Icons.refresh, color: Colors.white),
-          ),
+          if (widget.isTv)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Tooltip(
+                message: 'Refresh',
+                excludeFromSemantics: true,
+                child: Semantics(
+                  button: true,
+                  enabled: !_loading,
+                  label: 'Refresh',
+                  child: TvFocusable(
+                    key: const Key('channel_refresh_button'),
+                    borderRadius: BorderRadius.circular(24),
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.all(8),
+                    onTap: () {
+                      if (!_loading) _loadVideos(refresh: true);
+                    },
+                    child: Opacity(
+                      opacity: _loading ? 0.4 : 1.0,
+                      child: const Icon(Icons.refresh, color: Colors.white),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else
+            IconButton(
+              tooltip: 'Refresh',
+              onPressed: _loading ? null : () => _loadVideos(refresh: true),
+              icon: const Icon(Icons.refresh, color: Colors.white),
+            ),
         ],
       ),
       body: Column(
@@ -484,15 +512,35 @@ class _ChannelScreenState extends State<ChannelScreen> {
                   style: TextStyle(color: Colors.grey[300], fontSize: 13),
                 ),
                 const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: () => _loadVideos(refresh: true),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFFFF0033),
-                    foregroundColor: Colors.white,
+                if (widget.isTv)
+                  TvFocusable(
+                    key: const Key('channel_retry_button'),
+                    autoFocus: true,
+                    borderRadius: BorderRadius.circular(20),
+                    normalBackgroundColor: AppColors.brandRed,
+                    focusedBackgroundColor: AppColors.brandRed,
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                    onTap: () => _loadVideos(refresh: true),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.refresh, color: Colors.white, size: 18),
+                        SizedBox(width: 6),
+                        Text('Retry', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                  )
+                else
+                  ElevatedButton.icon(
+                    onPressed: () => _loadVideos(refresh: true),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.brandRed,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
                   ),
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Retry'),
-                ),
               ],
             ),
           ),

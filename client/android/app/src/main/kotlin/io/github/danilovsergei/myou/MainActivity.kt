@@ -394,7 +394,9 @@ class MainActivity : FlutterActivity() {
                                     traceSnippet = String(buf, 0, total, Charsets.UTF_8).trim()
                                 }
                             }
-                        } catch (_: Throwable) {}
+                        } catch (e: Throwable) {
+                            Log.w("MainActivity", "Failed to read ANR exit trace: ${e.message}")
+                        }
                     }
                     entries.add(
                         mapOf(

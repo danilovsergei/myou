@@ -269,7 +269,9 @@ print(json.dumps({
               return parts[1];
             }
           }
-        } catch (_) {}
+        } catch (e) {
+          stderr.writeln('[WATCH_PROGRESS] Failed to inspect shebang in $ytdlpPath: $e');
+        }
       }
     }
     return 'python3';

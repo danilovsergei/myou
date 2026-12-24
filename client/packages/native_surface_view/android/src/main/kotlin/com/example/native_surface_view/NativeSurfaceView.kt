@@ -72,7 +72,9 @@ class NativeSurfacePlatformView(
         if (refToRelease == 0L) {
             try {
                 channel.invokeMethod("onSurfaceDestroyed", null)
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                // Best-effort teardown notification; channel may already be detached.
+            }
             return
         }
 

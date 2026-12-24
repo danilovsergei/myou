@@ -81,7 +81,9 @@ class _NativeSurfaceViewState extends State<NativeSurfaceView> {
       final dynamic raw = await _channel?.invokeMethod('getWid');
       if (!mounted) return;
       _notifyCreatedIfNew(raw);
-    } catch (_) {}
+    } catch (_) {
+      // Native view may already be disposed before getWid completes.
+    }
   }
 
   @override

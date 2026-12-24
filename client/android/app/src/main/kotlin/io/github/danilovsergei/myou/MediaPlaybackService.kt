@@ -283,7 +283,9 @@ class MediaPlaybackService : Service() {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            // Best-effort wake lock release during service teardown.
+        }
     }
 
     private fun requestAudioFocus() {

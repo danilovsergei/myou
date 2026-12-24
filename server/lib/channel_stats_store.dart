@@ -233,7 +233,9 @@ class ChannelStatsStore {
     } catch (e) {
       try {
         if (tmpFile.existsSync()) tmpFile.deleteSync();
-      } catch (_) {}
+      } catch (_) {
+        // Best-effort temp file cleanup inside outer catch that already logs.
+      }
       _logger('[VOICE_CTX] Failed to save channel stats to $path ($e)');
     }
   }

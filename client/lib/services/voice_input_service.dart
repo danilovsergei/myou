@@ -376,7 +376,9 @@ class VoiceInputService extends ChangeNotifier {
     }
     try {
       unawaited(_bridge.cancelRecording());
-    } catch (_) {}
+    } catch (_) {
+      // Best-effort cancellation during dispose().
+    }
     final bridge = _bridge;
     if (bridge is VoiceKeyPlatformBridge) {
       final keyBridge = bridge as VoiceKeyPlatformBridge;

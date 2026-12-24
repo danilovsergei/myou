@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'log_service.dart';
+
 class MediaServiceBridge {
   static const MethodChannel _channel = MethodChannel('myou/media_service');
   static Future<dynamic> Function(MethodCall)? _activeHandler;
@@ -38,14 +40,18 @@ class MediaServiceBridge {
         'channel': channel,
         'isPlaying': isPlaying,
       });
-    } catch (_) {}
+    } catch (e) {
+      LogService.instance.log('[MEDIA_SERVICE] startOrUpdate failed: $e');
+    }
   }
 
   Future<void> stop() async {
     if (!_enabled) return;
     try {
       await _channel.invokeMethod('stop');
-    } catch (_) {}
+    } catch (e) {
+      LogService.instance.log('[MEDIA_SERVICE] stop failed: $e');
+    }
   }
 
   void emitCommandForTest(String command) {

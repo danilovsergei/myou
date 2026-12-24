@@ -91,7 +91,9 @@ class LogService extends ChangeNotifier {
       try {
         final path = await _deviceChannel.invokeMethod<String>('getFilesDir');
         if (path != null && path.isNotEmpty) return path;
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[LOG_SERVICE] getFilesDir failed; using temp dir: $e');
+      }
     }
     return '${Directory.systemTemp.path}/myou_logs';
   }
@@ -233,7 +235,9 @@ class LogService extends ChangeNotifier {
         }
         _currentSessionBytes = await file.length();
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[LOG_SERVICE] Failed to flush disk logs: $e');
+    }
   }
 
   Future<void> flushDiskLogs() async {
@@ -407,7 +411,10 @@ class LogService extends ChangeNotifier {
           buffer.writeln(crashText);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      buffer.writeln();
+      buffer.writeln('[LOG_SERVICE] Failed to read $lastCrashFileName: $e');
+    }
 
     try {
       final prevFile = _previousSessionFile;
@@ -421,7 +428,10 @@ class LogService extends ChangeNotifier {
           buffer.writeln(prevText);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      buffer.writeln();
+      buffer.writeln('[LOG_SERVICE] Failed to read $previousSessionFileName: $e');
+    }
 
     buffer.writeln();
     buffer.writeln('==================================================');

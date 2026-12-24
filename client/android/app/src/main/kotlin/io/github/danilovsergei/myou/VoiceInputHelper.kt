@@ -75,7 +75,9 @@ class VoiceInputHelper(private val activity: Activity) {
                 stopRequested.set(true)
                 try {
                     activeRecorder?.stop()
-                } catch (_: Throwable) {}
+                } catch (_: Throwable) {
+                    // Best-effort recorder stop during cancellation.
+                }
                 pendingStartResult?.let {
                     pendingStartResult = null
                     it.success(null)
@@ -116,7 +118,9 @@ class VoiceInputHelper(private val activity: Activity) {
             if (cancelRequested.get()) {
                 try {
                     prevThread.join(CANCEL_JOIN_TIMEOUT_MS)
-                } catch (_: InterruptedException) {}
+                } catch (_: InterruptedException) {
+                    // Best-effort wait for cancelled capture thread.
+                }
             }
             if (prevThread.isAlive) {
                 result.error("AUDIO_RECORD_FAILED", "Recording is already in progress", null)
@@ -282,10 +286,14 @@ class VoiceInputHelper(private val activity: Activity) {
             }
             try {
                 recorder.stop()
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+                // Best-effort stop during capture teardown.
+            }
             try {
                 recorder.release()
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+                // Best-effort release during capture teardown.
+            }
         }
 
         if (cancelRequested.get() || sessionId != sessionSeq.get()) {
@@ -367,7 +375,9 @@ class VoiceInputHelper(private val activity: Activity) {
         sessionSeq.incrementAndGet()
         try {
             activeRecorder?.stop()
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+            // Best-effort stop during Activity destroy.
+        }
         pendingStartResult?.let {
             pendingStartResult = null
             it.error("CANCELLED", "Activity destroyed", null)
