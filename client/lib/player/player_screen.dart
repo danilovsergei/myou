@@ -26,6 +26,32 @@ import 'player_backend.dart';
 import 'player_lifecycle_coordinator.dart';
 import 'watch_progress_tracker.dart';
 
+const List<double> kPlaybackSpeedOptions = [
+  0.25,
+  0.5,
+  0.75,
+  1.0,
+  1.25,
+  1.5,
+  1.75,
+  2.0,
+  2.5,
+  3.0,
+];
+const double kDefaultPlaybackSpeed = 1.0;
+
+String formatPlaybackSpeed(double speed) {
+  if (speed == speed.roundToDouble()) {
+    return '${speed.toInt()}x';
+  }
+  return '${speed.toStringAsFixed(2).replaceFirst(RegExp(r'0+$'), '')}x';
+}
+
+String _playbackSpeedMenuLabel(double speed) {
+  final formatted = formatPlaybackSpeed(speed);
+  return speed == kDefaultPlaybackSpeed ? '$formatted (Normal)' : formatted;
+}
+
 class PlayerScreen extends StatefulWidget {
   final RecommendedVideo video;
   final ProxyClient proxyClient;
@@ -112,6 +138,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   int _likeMutationSeq = 0;
   Future<void> _likeActionQueue = Future<void>.value();
   VideoStreamOption? _selectedStream;
+  double _playbackSpeed = kDefaultPlaybackSpeed;
+  int _speedMutationSeq = 0;
   String _audioUrl = '';
   late String _title;
   late String _channel;
@@ -149,6 +177,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final FocusNode _logsButtonFocusNode = FocusNode(debugLabel: 'player_logs_button');
   final FocusNode _chaptersButtonFocusNode = FocusNode(debugLabel: 'player_chapters_button');
   final FocusNode _audioTrackButtonFocusNode = FocusNode(debugLabel: 'player_audio_track_button');
+  final FocusNode _speedButtonFocusNode = FocusNode(debugLabel: 'player_speed_button');
   final FocusNode _playButtonFocusNode = FocusNode(debugLabel: 'player_play_pause');
   final FocusNode _progressFocusNode = FocusNode(debugLabel: 'player_progress_bar');
   final FocusNode _firstRelatedCardFocusNode = FocusNode(debugLabel: 'first_related_card');
@@ -816,6 +845,20 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
         _isLive = resolved.isLive;
         _watchTracker.updateIsLive(resolved.isLive);
+        if (resolved.isLive && _playbackSpeed != kDefaultPlaybackSpeed) {
+          final prevSpeed = _playbackSpeed;
+          _playbackSpeed = kDefaultPlaybackSpeed;
+          try {
+            await _applyBackendSpeed(kDefaultPlaybackSpeed);
+          } catch (e) {
+            LogService.instance.log('[MYOU_PLAYER] Failed to reset speed on live stream: $e');
+            if (mounted && prevSpeed != kDefaultPlaybackSpeed) {
+              // Keep UI at 1x on live streams since the speed picker is hidden.
+              _playbackSpeed = kDefaultPlaybackSpeed;
+            }
+          }
+          if (_shouldAbortLoad(gen)) return;
+        }
         if (resolved.title.isNotEmpty) _title = resolved.title;
         if (resolved.channel.isNotEmpty) _channel = resolved.channel;
         if (resolved.channelId.isNotEmpty) _channelId = resolved.channelId;
@@ -853,6 +896,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
       if (!chosen.hasAudio && _audioUrl.isNotEmpty) {
         await _backend.setExternalAudio(_audioUrl);
+        if (_shouldAbortLoad(gen)) return;
+      }
+
+      if (!_isLive && _playbackSpeed != kDefaultPlaybackSpeed) {
+        try {
+          await _applyBackendSpeed(_playbackSpeed);
+        } catch (e) {
+          LogService.instance.log(
+            '[MYOU_PLAYER] Failed to reapply playback speed ${formatPlaybackSpeed(_playbackSpeed)}: $e',
+          );
+          _playbackSpeed = kDefaultPlaybackSpeed;
+        }
         if (_shouldAbortLoad(gen)) return;
       }
 
@@ -1069,6 +1124,108 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (mounted) {
       _audioTrackButtonFocusNode.requestFocus();
+      _scheduleControlsAutoHide();
+    }
+  }
+
+  Future<void> _applyBackendSpeed(double speed) {
+    final backend = _backend;
+    if (backend is PlaybackSpeedAwarePlayerBackend) {
+      return (backend as PlaybackSpeedAwarePlayerBackend).setPlaybackSpeed(speed);
+    }
+    return backend.setProperty('speed', speed.toString());
+  }
+
+  Future<void> _selectPlaybackSpeed(double speed) async {
+    if (_loading || _isExiting || _isLive) return;
+    if (_playbackSpeed == speed) {
+      _scheduleControlsAutoHide();
+      return;
+    }
+    final prevSpeed = _playbackSpeed;
+    final seq = ++_speedMutationSeq;
+    final label = formatPlaybackSpeed(speed);
+    LogService.instance.log('[MYOU_PLAYER] Playback speed set to $label');
+    setState(() => _playbackSpeed = speed);
+    try {
+      await _applyBackendSpeed(speed);
+    } catch (e) {
+      LogService.instance.log('[MYOU_PLAYER] Failed to set playback speed $label: $e');
+      if (mounted && seq == _speedMutationSeq) {
+        setState(() => _playbackSpeed = prevSpeed);
+      }
+    }
+    if (mounted) {
+      _scheduleControlsAutoHide();
+    }
+  }
+
+  Future<void> _openTvPlaybackSpeedDialog() async {
+    if (_loading || _isExiting || _isLive) return;
+    _controlsHideTimer?.cancel();
+    final selected = await showDialog<double>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('tv_playback_speed_dialog'),
+        backgroundColor: const Color(0xFF1E1E24),
+        title: const Text(
+          'Playback Speed',
+          style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600),
+        ),
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: 240,
+            maxWidth: 360,
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.65,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: kPlaybackSpeedOptions.map((speed) {
+                final isActive = speed == _playbackSpeed;
+                final formatted = formatPlaybackSpeed(speed);
+                final label = _playbackSpeedMenuLabel(speed);
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: TvFocusable(
+                    key: Key('tv_speed_item_$formatted'),
+                    autoFocus: isActive,
+                    borderRadius: BorderRadius.circular(8),
+                    normalBackgroundColor: const Color(0xFF2A2A32),
+                    focusedBackgroundColor: const Color(0xFF0D7FF2),
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    onTap: () => Navigator.of(dialogContext).pop(speed),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            label,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 15,
+                            ),
+                          ),
+                        ),
+                        if (isActive) const Icon(Icons.check, color: Colors.white, size: 18),
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || _isExiting) return;
+    if (selected != null) {
+      await _selectPlaybackSpeed(selected);
+    }
+    if (mounted && !_isExiting) {
+      _speedButtonFocusNode.requestFocus();
       _scheduleControlsAutoHide();
     }
   }
@@ -1423,6 +1580,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _logsButtonFocusNode.dispose();
     _chaptersButtonFocusNode.dispose();
     _audioTrackButtonFocusNode.dispose();
+    _speedButtonFocusNode.dispose();
     _playButtonFocusNode.dispose();
     _progressFocusNode.dispose();
     _firstRelatedCardFocusNode.dispose();
@@ -2032,6 +2190,48 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final showAudioTrackPicker = _audioTracks.length > 1 &&
         _selectedAudioTrack != null &&
         (_selectedStream == null || !_selectedStream!.hasAudio);
+    final showSpeedPicker = !_isLive && !_loading && _selectedStream != null;
+    final tvTopNodes = <FocusNode>[
+      _backButtonFocusNode,
+      _logsButtonFocusNode,
+      if (showChaptersButton) _chaptersButtonFocusNode,
+      if (showAudioTrackPicker) _audioTrackButtonFocusNode,
+      if (showSpeedPicker) _speedButtonFocusNode,
+    ];
+    VoidCallback? tvFocusLeft(FocusNode node) {
+      final idx = tvTopNodes.indexOf(node);
+      if (idx <= 0) return null;
+      return () => tvTopNodes[idx - 1].requestFocus();
+    }
+    VoidCallback? tvFocusRight(FocusNode node) {
+      final idx = tvTopNodes.indexOf(node);
+      if (idx < 0 || idx >= tvTopNodes.length - 1) return null;
+      return () => tvTopNodes[idx + 1].requestFocus();
+    }
+    VoidCallback tvFocusDown() =>
+        () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus();
+
+    final isCustomSpeed = _playbackSpeed != kDefaultPlaybackSpeed;
+    final speedColor = isCustomSpeed ? const Color(0xFF38BDF8) : Colors.white;
+    final speedBorderColor = isCustomSpeed ? const Color(0xFF38BDF8) : Colors.white24;
+    final speedLabel = formatPlaybackSpeed(_playbackSpeed);
+    final speedPillContent = (!widget.isTv && compact)
+        ? Text(
+            speedLabel,
+            style: TextStyle(color: speedColor, fontSize: 12, fontWeight: FontWeight.bold),
+          )
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.speed_rounded, color: speedColor, size: 15),
+              const SizedBox(width: 4),
+              Text(
+                speedLabel,
+                style: TextStyle(color: speedColor, fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+            ],
+          );
+
     final pillPadding = EdgeInsets.symmetric(
       horizontal: compact ? 8 : 10,
       vertical: compact ? 5 : 6,
@@ -2063,8 +2263,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               TvFocusable(
                 key: const Key('player_back_button'),
                 focusNode: _backButtonFocusNode,
-                onRight: () => _logsButtonFocusNode.requestFocus(),
-                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                onRight: tvFocusRight(_backButtonFocusNode),
+                onDown: tvFocusDown(),
                 borderRadius: BorderRadius.circular(24),
                 focusedBorderColor: Colors.white,
                 padding: const EdgeInsets.all(8),
@@ -2110,11 +2310,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               TvFocusable(
                 key: const Key('player_logs_button'),
                 focusNode: _logsButtonFocusNode,
-                onLeft: () => _backButtonFocusNode.requestFocus(),
-                onRight: showChaptersButton
-                    ? () => _chaptersButtonFocusNode.requestFocus()
-                    : (showAudioTrackPicker ? () => _audioTrackButtonFocusNode.requestFocus() : null),
-                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                onLeft: tvFocusLeft(_logsButtonFocusNode),
+                onRight: tvFocusRight(_logsButtonFocusNode),
+                onDown: tvFocusDown(),
                 borderRadius: BorderRadius.circular(24),
                 focusedBorderColor: Colors.white,
                 padding: const EdgeInsets.all(8),
@@ -2136,11 +2334,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               TvFocusable(
                 key: const Key('player_chapters_button'),
                 focusNode: _chaptersButtonFocusNode,
-                onLeft: () => _logsButtonFocusNode.requestFocus(),
-                onRight: showAudioTrackPicker
-                    ? () => _audioTrackButtonFocusNode.requestFocus()
-                    : null,
-                onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                onLeft: tvFocusLeft(_chaptersButtonFocusNode),
+                onRight: tvFocusRight(_chaptersButtonFocusNode),
+                onDown: tvFocusDown(),
                 borderRadius: BorderRadius.circular(16),
                 normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
                 normalBorderColor: Colors.white24,
@@ -2170,10 +2366,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 TvFocusable(
                   key: const Key('player_audio_track_button'),
                   focusNode: _audioTrackButtonFocusNode,
-                  onLeft: showChaptersButton
-                      ? () => _chaptersButtonFocusNode.requestFocus()
-                      : () => _logsButtonFocusNode.requestFocus(),
-                  onDown: () => (showLoadingCover ? _progressFocusNode : _playButtonFocusNode).requestFocus(),
+                  onLeft: tvFocusLeft(_audioTrackButtonFocusNode),
+                  onRight: tvFocusRight(_audioTrackButtonFocusNode),
+                  onDown: tvFocusDown(),
                   borderRadius: BorderRadius.circular(16),
                   normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
                   normalBorderColor: Colors.white24,
@@ -2212,6 +2407,58 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                       border: Border.all(color: Colors.white24),
                     ),
                     child: _buildAudioTrackPillContent(_selectedAudioTrack!),
+                  ),
+                ),
+            ],
+            if (showSpeedPicker) ...[
+              SizedBox(width: compact ? 4 : 6),
+              if (widget.isTv)
+                TvFocusable(
+                  key: const Key('player_speed_button'),
+                  focusNode: _speedButtonFocusNode,
+                  onLeft: tvFocusLeft(_speedButtonFocusNode),
+                  onRight: tvFocusRight(_speedButtonFocusNode),
+                  onDown: tvFocusDown(),
+                  borderRadius: BorderRadius.circular(16),
+                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
+                  normalBorderColor: speedBorderColor,
+                  focusedBorderColor: Colors.white,
+                  padding: pillPadding,
+                  onTap: _openTvPlaybackSpeedDialog,
+                  child: speedPillContent,
+                )
+              else
+                PopupMenuButton<double>(
+                  key: const Key('player_speed_button'),
+                  tooltip: 'Playback speed',
+                  color: const Color(0xFF1E1E24),
+                  onOpened: () => _controlsHideTimer?.cancel(),
+                  onCanceled: _scheduleControlsAutoHide,
+                  onSelected: _selectPlaybackSpeed,
+                  itemBuilder: (_) => kPlaybackSpeedOptions
+                      .map(
+                        (speed) => PopupMenuItem<double>(
+                          value: speed,
+                          child: Text(
+                            _playbackSpeedMenuLabel(speed),
+                            style: TextStyle(
+                              color: speed == _playbackSpeed
+                                  ? const Color(0xFFFF0033)
+                                  : Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  child: Container(
+                    padding: pillPadding,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: speedBorderColor),
+                    ),
+                    child: speedPillContent,
                   ),
                 ),
             ],

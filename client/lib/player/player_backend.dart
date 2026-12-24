@@ -71,10 +71,21 @@ abstract interface class DiagnosticsAwarePlayerBackend {
   void setAndroidHwdec(String hwdec);
 }
 
+/// Optional interface for backends that apply playback speed and propagate errors
+/// (unlike [PlayerBackend.setProperty], which logs and swallows exceptions in
+/// [MediaKitPlayerBackend]).
+abstract interface class PlaybackSpeedAwarePlayerBackend {
+  Future<void> setPlaybackSpeed(double speed);
+}
+
 enum VideoTrackWaitResult { ready, aborted, error, timedOut }
 
 class MediaKitPlayerBackend
-    implements PlayerBackend, FirstFrameAwarePlayerBackend, DiagnosticsAwarePlayerBackend {
+    implements
+        PlayerBackend,
+        FirstFrameAwarePlayerBackend,
+        DiagnosticsAwarePlayerBackend,
+        PlaybackSpeedAwarePlayerBackend {
   late final Player _player;
   VideoController? _videoController;
   final List<StreamSubscription<dynamic>> _logSubs = [];
@@ -441,6 +452,9 @@ class MediaKitPlayerBackend
     LogService.instance.log('[MYOU_PLAYER] mpv playOrPause()');
     return _player.playOrPause();
   }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) => _player.setRate(speed);
 
   @override
   Future<void> seek(Duration position) {

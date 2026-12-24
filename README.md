@@ -36,7 +36,7 @@ Myou selects the APK matching your device ABI or TV target (`myou-arm64.apk`, `m
 <details>
 <summary>Video plays directly through <code>libmpv</code> v0.41 with zero-copy Android rendering and background audio on phones.</summary>
 
-Android uses `mediacodec_embed` by default and falls back to `gpu` and `mediacodec-copy` if a device fails direct surface playback. It also prefers original-language audio tracks over auto-dubs, supports separate Wi-Fi and cellular max resolution caps, and puts chapter markers on the progress bar (plus a collapsible Chapters list on portrait phones, a bottom sheet in landscape, and a Chapters dialog on TV).
+Android uses `mediacodec_embed` by default and falls back to `gpu` and `mediacodec-copy` if a device fails direct surface playback. It also prefers original-language audio tracks over auto-dubs, supports separate Wi-Fi and cellular max resolution caps and playback speed (`0.25x` to `3x`), and puts chapter markers on the progress bar (plus a collapsible Chapters list on portrait phones, a bottom sheet in landscape, and a Chapters dialog on TV).
 
 <p>
   <img src="docs/screenshots/phone-player.png" alt="Phone portrait player" width="240" />
