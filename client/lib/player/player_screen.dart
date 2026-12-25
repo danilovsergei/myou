@@ -23,6 +23,7 @@ import 'player_dialogs.dart';
 import 'player_overlay_widgets.dart';
 import 'player_portrait_details.dart';
 import 'player_state.dart';
+import 'player_subtitle_widgets.dart';
 import 'player_top_bar.dart';
 
 export 'player_state.dart'
@@ -238,6 +239,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _openTvPicker(PlayerTvPicker picker) => switch (picker) {
     PlayerTvPicker.chapters => _openTvChaptersDialog(),
     PlayerTvPicker.audioTrack => _openTvAudioTrackDialog(),
+    PlayerTvPicker.subtitles => _openTvSubtitlesDialog(),
     PlayerTvPicker.speed => _openTvPlaybackSpeedDialog(),
     PlayerTvPicker.quality => _openTvQualityDialog(),
   };
@@ -291,6 +293,39 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       ),
       onSelected: _controller.session.selectAudioTrack,
     );
+  }
+
+  Future<void> _openTvSubtitlesDialog() async {
+    if (_controller.isExiting || !_controller.subtitles.hasSubtitles) return;
+    _controller.pauseControlsAutoHide();
+    final choice = await showPlayerTvSubtitlesDialog(
+      context,
+      primaryTracks: _controller.subtitles.primaryTracks,
+      translatedTracks: _controller.subtitles.translatedTracks,
+      selectedTrack: _controller.subtitles.selectedTrack,
+    );
+    if (!mounted || _controller.isExiting) return;
+    switch (choice) {
+      case SubtitleOffChoice():
+        await _controller.subtitles.selectTrack(null);
+      case SubtitleTrackChoice(:final track):
+        await _controller.subtitles.selectTrack(track);
+      case SubtitleOpenTranslateChoice():
+        final translated = await showPlayerTvAutoTranslateDialog(
+          context,
+          translatedTracks: _controller.subtitles.translatedTracks,
+          selectedTrack: _controller.subtitles.selectedTrack,
+        );
+        if (translated != null && mounted && !_controller.isExiting) {
+          await _controller.subtitles.selectTrack(translated);
+        }
+      case null:
+        break;
+    }
+    if (mounted && !_controller.isExiting) {
+      _focusNodes.subtitles.requestFocus();
+      _controller.scheduleControlsAutoHide();
+    }
   }
 
   Future<void> _openTvPlaybackSpeedDialog() async {
@@ -669,6 +704,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               ),
             ),
           ),
+        ),
+        PlayerSubtitleOverlay(
+          controller: _controller,
+          compact: compact,
+          controlsVisible: controlsVisible,
+          hidden: !compact && _showRelatedCarousel,
         ),
         if (showLoadingCover) PlayerLoadingCover(thumbnailUrl: widget.video.thumbnailUrl),
         if (!showLoadingCover && _controller.buffering && _controller.session.error == null)

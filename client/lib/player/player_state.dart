@@ -68,6 +68,7 @@ class PlayerFocusNodes {
   final FocusNode logs = FocusNode(debugLabel: 'player_logs_button');
   final FocusNode chapters = FocusNode(debugLabel: 'player_chapters_button');
   final FocusNode audioTrack = FocusNode(debugLabel: 'player_audio_track_button');
+  final FocusNode subtitles = FocusNode(debugLabel: 'player_subtitles_button');
   final FocusNode speed = FocusNode(debugLabel: 'player_speed_button');
   final FocusNode quality = FocusNode(debugLabel: 'player_quality_button');
   final FocusNode play = FocusNode(debugLabel: 'player_play_pause');
@@ -80,6 +81,7 @@ class PlayerFocusNodes {
     logs.dispose();
     chapters.dispose();
     audioTrack.dispose();
+    subtitles.dispose();
     speed.dispose();
     quality.dispose();
     play.dispose();

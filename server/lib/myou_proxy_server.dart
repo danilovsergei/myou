@@ -15,6 +15,7 @@ import 'routes/ops_routes.dart';
 import 'routes/server_route_context.dart';
 import 'routes/video_routes.dart';
 import 'stream_proxy_handler.dart';
+import 'subtitle_service.dart';
 import 'update_catalog.dart';
 import 'voice_context_coordinator.dart';
 import 'voice_transcriber.dart';
@@ -60,6 +61,7 @@ class MyouProxyServer {
   late final ChannelStatsStore _channelStats;
   late final VoiceContextCoordinator _voiceContext;
   late final StreamProxyHandler _streamProxy;
+  late final SubtitleService _subtitleService;
   late final ServerRouteContext _routeCtx;
   late final BrowseRoutes _browseRoutes;
   late final ChannelRoutes _channelRoutes;
@@ -142,14 +144,16 @@ class MyouProxyServer {
     var watchReporter = deps.watchProgressReporter;
     VoiceHistoryFetcher? voiceHistoryFetcher;
     VoiceSubscribedChannelDetailsFetcher? voiceSubscribedDetailsFetcher;
+    ProcessYouTubeCookieProvider? cookieProvider;
 
     if (enableLiveIntegrations) {
+      cookieProvider = ProcessYouTubeCookieProvider(
+        browser: defaultBrowser,
+        ytdlpPath: defaultYtdlpPath,
+        logger: _log,
+      );
       final innertube = InnertubeClient(
-        cookieProvider: ProcessYouTubeCookieProvider(
-          browser: defaultBrowser,
-          ytdlpPath: defaultYtdlpPath,
-          logger: _log,
-        ),
+        cookieProvider: cookieProvider,
         logger: _log,
       );
       _closers.add(innertube.close);
@@ -237,6 +241,8 @@ class MyouProxyServer {
       sendJson: _routeCtx.sendJson,
       baseUrlFor: _baseUrlFor,
     );
+    _subtitleService = SubtitleService(cookieProvider: cookieProvider, log: _log);
+    _closers.add(_subtitleService.close);
     _browseRoutes = BrowseRoutes(
       ctx: _routeCtx,
       runner: runner,
@@ -255,6 +261,7 @@ class MyouProxyServer {
     _videoRoutes = VideoRoutes(
       ctx: _routeCtx,
       streamProxy: _streamProxy,
+      subtitleService: _subtitleService,
       channelStats: _channelStats,
       relatedRunner: related,
       likeRunner: videoLike,
@@ -440,7 +447,7 @@ class MyouProxyServer {
       if (path == '/hls_proxy' && req.uri.queryParameters.containsKey('u')) {
         loggedQuery = '?u=[redacted]';
       } else if (req.uri.hasQuery) {
-        const safeLogQueryKeys = {'limit', 'refresh', 'itag', 'format', 'target', 'abi'};
+        const safeLogQueryKeys = {'limit', 'refresh', 'itag', 'format', 'target', 'abi', 'id'};
         final safeParams = req.uri.queryParametersAll.entries.expand((e) {
           final encodedKey = Uri.encodeQueryComponent(e.key);
           return safeLogQueryKeys.contains(e.key)
@@ -493,6 +500,9 @@ class MyouProxyServer {
       return;
     } else if (path.startsWith('/api/resolve/')) {
       await _videoRoutes.handleResolve(req, path.substring('/api/resolve/'.length).trim());
+      return;
+    } else if (path.startsWith('/api/subtitles/')) {
+      await _videoRoutes.handleSubtitles(req, path.substring('/api/subtitles/'.length).trim());
       return;
     } else if (path.startsWith('/api/related/')) {
       await _videoRoutes.handleRelatedVideos(req, path.substring('/api/related/'.length).trim());

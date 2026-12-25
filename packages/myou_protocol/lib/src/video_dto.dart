@@ -1,3 +1,5 @@
+import 'subtitle_dto.dart';
+
 class RecommendedVideo {
   final String id;
   final String title;
@@ -252,6 +254,7 @@ class ResolvedStreamData {
   final List<VideoStreamOption> videoStreams;
   final String audioUrl;
   final List<AudioTrackOption> audioTracks;
+  final List<SubtitleTrackOption> subtitleTracks;
   final List<VideoChapter> chapters;
 
   const ResolvedStreamData({
@@ -266,6 +269,7 @@ class ResolvedStreamData {
     required this.videoStreams,
     required this.audioUrl,
     this.audioTracks = const [],
+    this.subtitleTracks = const [],
     this.chapters = const [],
   });
 
@@ -281,6 +285,7 @@ class ResolvedStreamData {
         'videoStreams': videoStreams.map((s) => s.toJson()).toList(),
         'audioUrl': audioUrl,
         'audioTracks': audioTracks.map((a) => a.toJson()).toList(),
+        'subtitleTracks': subtitleTracks.map((s) => s.toJson()).toList(),
         'chapters': chapters.map((c) => c.toJson()).toList(),
       };
 
@@ -289,6 +294,8 @@ class ResolvedStreamData {
         json['videoStreams'] is List ? json['videoStreams'] as List<dynamic> : const [];
     final rawAudioTracks =
         json['audioTracks'] is List ? json['audioTracks'] as List<dynamic> : const [];
+    final rawSubtitleTracks =
+        json['subtitleTracks'] is List ? json['subtitleTracks'] as List<dynamic> : const [];
     final rawChapters = json['chapters'] is List ? json['chapters'] as List<dynamic> : const [];
     final parsedChapters = rawChapters
         .whereType<Map<String, dynamic>>()
@@ -318,6 +325,10 @@ class ResolvedStreamData {
       audioUrl: (json['audioUrl'] ?? '').toString(),
       audioTracks:
           rawAudioTracks.whereType<Map<String, dynamic>>().map(AudioTrackOption.fromJson).toList(),
+      subtitleTracks: rawSubtitleTracks
+          .whereType<Map<String, dynamic>>()
+          .map(SubtitleTrackOption.fromJson)
+          .toList(),
       chapters: dedupedChapters,
     );
   }

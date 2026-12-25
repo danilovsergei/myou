@@ -4,6 +4,7 @@ import 'package:myou_protocol/myou_protocol.dart';
 
 import 'audio_track_selector.dart';
 import 'media_format_utils.dart';
+import 'subtitle_service.dart';
 
 /// Selects optimal video/audio formats and parses recommendation NDJSON from yt-dlp.
 class FormatSelector {
@@ -124,6 +125,11 @@ class FormatSelector {
       durationSeconds: durationSeconds,
       isLive: isLive,
     );
+    final subtitleTracks = SubtitleService.extractSubtitleTracks(
+      videoId: videoId,
+      manifest: manifest,
+      baseUrl: baseUrl,
+    );
 
     return ResolvedStreamData(
       youtubeId: videoId,
@@ -137,6 +143,7 @@ class FormatSelector {
       videoStreams: videoStreams,
       audioUrl: audioUrl,
       audioTracks: audioTracks,
+      subtitleTracks: subtitleTracks,
       chapters: chapters,
     );
   }

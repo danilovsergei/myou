@@ -166,6 +166,17 @@ class EpochTtlCache<K, V> {
     }
   }
 
+  void invalidateWhere(bool Function(K key) test) {
+    final matching = <K>{
+      ..._entries.keys.where(test),
+      ..._inFlight.keys.where(test),
+      ..._activeFetches.keys.where(test),
+    };
+    for (final key in matching) {
+      invalidateKey(key);
+    }
+  }
+
   void invalidateAll() {
     _globalEpoch++;
     _entries.clear();

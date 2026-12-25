@@ -15,6 +15,8 @@ class AppSettingsService extends ChangeNotifier {
   static const String _wifiMaxVideoHeightKey = 'myou_max_video_height';
   static const String _cellularMaxVideoHeightKey = 'myou_cellular_max_video_height';
   static const String _showPlayerDiagnosticsKey = 'myou_show_player_diagnostics';
+  static const String _subtitlesEnabledKey = 'myou_subtitles_enabled';
+  static const String _subtitleLanguageKey = 'myou_subtitle_language';
   static const List<int?> resolutionOptions = [null, 2160, 1440, 1080, 720, 480, 360];
 
   int? _wifiMaxVideoHeight;
@@ -23,11 +25,16 @@ class AppSettingsService extends ChangeNotifier {
   int? _confirmedCellularMaxVideoHeight;
   bool _showPlayerDiagnostics;
   bool _confirmedShowPlayerDiagnostics;
+  bool _subtitlesEnabled = false;
+  bool _confirmedSubtitlesEnabled = false;
+  String? _preferredSubtitleLanguage;
+  String? _confirmedPreferredSubtitleLanguage;
   bool _disposed = false;
   Future<void> _prefsWriteQueue = Future<void>.value();
   int _wifiSeq = 0;
   int _cellularSeq = 0;
   int _diagnosticsSeq = 0;
+  int _subtitleSeq = 0;
   final Future<NetworkTransport> Function() _networkTransportDetector;
 
   AppSettingsService({
@@ -52,6 +59,12 @@ class AppSettingsService extends ChangeNotifier {
   /// Whether to show the live decoder/pipeline diagnostics badge over the video player.
   bool get showPlayerDiagnostics => _showPlayerDiagnostics;
 
+  /// Whether subtitles should automatically turn on for new videos when available.
+  bool get subtitlesEnabled => _subtitlesEnabled;
+
+  /// Remembered preferred subtitle language code (preserved even when turned off).
+  String? get preferredSubtitleLanguage => _preferredSubtitleLanguage;
+
   static String labelForMaxHeight(int? height) {
     if (height == null) return 'Best available';
     if (height == 2160) return '2160p (4K)';
@@ -64,6 +77,7 @@ class AppSettingsService extends ChangeNotifier {
     final startWifiSeq = _wifiSeq;
     final startCellularSeq = _cellularSeq;
     final startDiagnosticsSeq = _diagnosticsSeq;
+    final startSubtitleSeq = _subtitleSeq;
     try {
       await _prefsWriteQueue;
       if (_disposed) return;
@@ -101,6 +115,25 @@ class AppSettingsService extends ChangeNotifier {
             _showPlayerDiagnostics = stored;
             changed = true;
           }
+        }
+      }
+      if (_subtitleSeq == startSubtitleSeq && prefs.containsKey(_subtitlesEnabledKey)) {
+        final stored = prefs.getBool(_subtitlesEnabledKey);
+        if (stored != null) {
+          _confirmedSubtitlesEnabled = stored;
+          if (stored != _subtitlesEnabled) {
+            _subtitlesEnabled = stored;
+            changed = true;
+          }
+        }
+      }
+      if (_subtitleSeq == startSubtitleSeq && prefs.containsKey(_subtitleLanguageKey)) {
+        final stored = prefs.getString(_subtitleLanguageKey)?.trim();
+        final normalized = (stored != null && stored.isNotEmpty) ? stored : null;
+        _confirmedPreferredSubtitleLanguage = normalized;
+        if (normalized != _preferredSubtitleLanguage) {
+          _preferredSubtitleLanguage = normalized;
+          changed = true;
         }
       }
       if (changed && !_disposed) notifyListeners();
@@ -178,6 +211,37 @@ class AppSettingsService extends ChangeNotifier {
       onSuccess: () => _confirmedShowPlayerDiagnostics = enabled,
       isLatest: () => _diagnosticsSeq == seq,
       rollback: () => _showPlayerDiagnostics = _confirmedShowPlayerDiagnostics,
+    );
+  }
+
+  Future<void> setSubtitlePreference({required bool enabled, String? language}) async {
+    if (_disposed) return;
+    final normalizedLang = (language != null && language.trim().isNotEmpty)
+        ? language.trim()
+        : _preferredSubtitleLanguage;
+    final seq = ++_subtitleSeq;
+    _subtitlesEnabled = enabled;
+    _preferredSubtitleLanguage = normalizedLang;
+    notifyListeners();
+    await _enqueuePrefWrite(
+      label: 'subtitlesEnabled=$enabled, preferredSubtitleLanguage=${normalizedLang ?? "none"}',
+      write: (prefs) async {
+        final savedEnabled = await prefs.setBool(_subtitlesEnabledKey, enabled);
+        if (!savedEnabled) return false;
+        if (normalizedLang != null) {
+          return prefs.setString(_subtitleLanguageKey, normalizedLang);
+        }
+        return true;
+      },
+      onSuccess: () {
+        _confirmedSubtitlesEnabled = enabled;
+        _confirmedPreferredSubtitleLanguage = normalizedLang;
+      },
+      isLatest: () => _subtitleSeq == seq,
+      rollback: () {
+        _subtitlesEnabled = _confirmedSubtitlesEnabled;
+        _preferredSubtitleLanguage = _confirmedPreferredSubtitleLanguage;
+      },
     );
   }
 

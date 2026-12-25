@@ -8,6 +8,7 @@ import '../http_client_utils.dart';
 import '../format_selector.dart';
 import '../innertube_client.dart';
 import '../stream_proxy_handler.dart';
+import '../subtitle_service.dart';
 import '../watch_progress_reporter.dart';
 import 'server_route_context.dart';
 
@@ -19,6 +20,7 @@ class VideoRoutes {
 
   final ServerRouteContext ctx;
   final StreamProxyHandler streamProxy;
+  final SubtitleService subtitleService;
   final ChannelStatsStore channelStats;
   final RelatedVideosRunner? relatedRunner;
   final VideoLikeRunner? likeRunner;
@@ -28,6 +30,7 @@ class VideoRoutes {
   const VideoRoutes({
     required this.ctx,
     required this.streamProxy,
+    required this.subtitleService,
     required this.channelStats,
     required this.relatedRunner,
     required this.likeRunner,
@@ -47,6 +50,7 @@ class VideoRoutes {
 
     if (req.uri.queryParameters['refresh'] == '1') {
       streamProxy.evictVideoCache(videoId);
+      subtitleService.evictVideo(videoId);
     }
 
     final manifest = await ctx.runUpstream<Map<String, dynamic>>(
@@ -71,9 +75,61 @@ class VideoRoutes {
     ctx.log(
       '[RESOLVE] $videoId -> ${resolved.videoStreams.length} streams '
       '(top=$top, extAudio=${resolved.audioUrl.isNotEmpty}, '
-      'audioTracks=${resolved.audioTracks.length}, defaultAudio=$defaultAudio, isLive=${resolved.isLive})',
+      'audioTracks=${resolved.audioTracks.length}, subtitles=${resolved.subtitleTracks.length}, '
+      'defaultAudio=$defaultAudio, isLive=${resolved.isLive})',
     );
     await ctx.sendJson(req, HttpStatus.ok, resolved.toJson());
+  }
+
+  Future<void> handleSubtitles(HttpRequest req, String videoId) async {
+    if (!await ensureHttpMethod(
+      req,
+      allowedMethods: const ['GET'],
+      sendJson: ctx.sendJson,
+    )) {
+      return;
+    }
+    if (!await _ensureValidVideoId(req, videoId)) return;
+
+    final trackId = (req.uri.queryParameters['id'] ?? '').trim();
+    if (!SubtitleService.isValidTrackId(trackId)) {
+      await ctx.sendJson(req, HttpStatus.badRequest, {'error': 'invalid subtitle track id'});
+      return;
+    }
+
+    final manifest = await ctx.runUpstream<Map<String, dynamic>>(
+      req,
+      () => streamProxy.getOrExtractManifest(videoId),
+      logPrefix: '[SUBS] $videoId manifest error',
+      mapStateErrorTo503: false,
+    );
+    if (manifest == null) return;
+
+    final upstream = SubtitleService.findUpstreamTrack(manifest, trackId);
+    if (upstream == null) {
+      await ctx.sendJson(req, HttpStatus.notFound, {'error': 'subtitle track not found'});
+      return;
+    }
+
+    final result = await ctx.runUpstream<({List<SubtitleCue> cues, bool cached})?>(
+      req,
+      () => subtitleService.fetchCues(
+        videoId: videoId,
+        trackId: trackId,
+        manifest: manifest,
+        extraAllowedHosts: ctx.config.stream.extraAllowedUpstreamHosts,
+        upstream: upstream,
+      ),
+      logPrefix: '[SUBS] $videoId/$trackId upstream error',
+      mapDisallowedUriTo403: true,
+    );
+    if (result == null) return;
+    await ctx.sendJson(req, HttpStatus.ok, {
+      'videoId': videoId,
+      'id': trackId,
+      'cached': result.cached,
+      'cues': result.cues.map((c) => c.toJson()).toList(),
+    });
   }
 
   Future<void> handleRelatedVideos(HttpRequest req, String videoId) async {

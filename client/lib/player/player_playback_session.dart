@@ -10,6 +10,7 @@ import 'android_playback_pipeline.dart';
 import 'player_backend.dart';
 import 'player_lifecycle_coordinator.dart';
 import 'player_state.dart';
+import 'player_subtitle_controller.dart';
 import 'watch_progress_tracker.dart';
 
 enum _LoadPhase { loading, ready, deferredResume, retrying, error }
@@ -53,6 +54,7 @@ class PlayerPlaybackSession {
   final Duration _errorRetryDelay;
   final PlayerSessionHost _host;
   final WatchProgressTracker _watchTracker;
+  final PlayerSubtitleController? _subtitles;
 
   ResolvedStreamData? _resolved;
   VideoStreamOption? _selectedStream;
@@ -87,6 +89,7 @@ class PlayerPlaybackSession {
     Duration initialDuration = Duration.zero,
     required PlayerTiming timing,
     required PlayerSessionHost host,
+    PlayerSubtitleController? subtitles,
   }) : _video = video,
        _proxyClient = proxyClient,
        _settingsService = settingsService,
@@ -96,6 +99,7 @@ class PlayerPlaybackSession {
        _errorRetryDelay = timing.errorRetryDelay,
        _host = host,
        _watchTracker = watchTracker,
+       _subtitles = subtitles,
        _loadStartAnchor = initialAnchor,
        _duration = initialDuration;
 
@@ -180,6 +184,16 @@ class PlayerPlaybackSession {
       _watchTracker.updateDuration(_duration);
     }
     _watchTracker.updateIsLive(resolved.isLive);
+    final subs = _subtitles;
+    if (subs != null) {
+      unawaited(
+        subs.applyResolvedTracks(resolved.subtitleTracks, isLive: resolved.isLive).catchError((
+          Object e,
+        ) {
+          LogService.instance.log('[SUBTITLES] Failed to apply resolved tracks: $e');
+        }),
+      );
+    }
   }
 
   Future<void> _applyBackendSpeed(double speed) => _backend.setPlaybackSpeed(speed);

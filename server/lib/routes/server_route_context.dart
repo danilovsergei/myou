@@ -266,6 +266,7 @@ class ServerRouteContext {
     HttpRequest req,
     Future<T> Function() action, {
     String? logPrefix,
+    bool mapDisallowedUriTo403 = false,
     bool mapStateErrorTo503 = true,
     bool mapFeedbackConflict = false,
   }) async {
@@ -276,6 +277,7 @@ class ServerRouteContext {
         sendJson: sendJson,
         log: log,
         logPrefix: logPrefix,
+        mapDisallowedUriTo403: mapDisallowedUriTo403,
         mapStateErrorTo503: mapStateErrorTo503,
       );
     } on FeedbackTokenUnavailableException catch (e) {

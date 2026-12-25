@@ -466,6 +466,17 @@ class ProxyClient extends ChangeNotifier {
     }, label: 'setChannelSubscription($channelId, subscribed=$subscribed)');
   }
 
+  /// Fetches parsed subtitle cues for [trackId] on [videoId] from `/api/subtitles/<videoId>`.
+  Future<List<SubtitleCue>> fetchSubtitles(String videoId, String trackId) async {
+    final encodedId = Uri.encodeComponent(videoId.trim());
+    final uri = Uri.parse(
+      '$_baseUrl/api/subtitles/$encodedId',
+    ).replace(queryParameters: {'id': trackId});
+    final decoded = await _getJsonObject(uri, label: 'fetchSubtitles($videoId, $trackId)');
+    final rawCues = (decoded['cues'] as List<dynamic>?) ?? const [];
+    return rawCues.whereType<Map<String, dynamic>>().map(SubtitleCue.fromJson).toList();
+  }
+
   /// Fetches related / "Up next" videos for [videoId] from `/api/related/<videoId>`.
   Future<List<RecommendedVideo>> fetchRelatedVideos(
     String videoId, {

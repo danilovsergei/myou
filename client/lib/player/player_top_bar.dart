@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:myou_protocol/myou_protocol.dart';
@@ -5,8 +7,9 @@ import '../ui/app_theme.dart';
 import '../ui/tv_focusable.dart';
 import 'player_controller.dart';
 import 'player_state.dart';
+import 'player_subtitle_widgets.dart';
 
-enum PlayerTvPicker { chapters, audioTrack, speed, quality }
+enum PlayerTvPicker { chapters, audioTrack, subtitles, speed, quality }
 
 class PlayerTopBar extends StatelessWidget {
   final PlayerController controller;
@@ -25,6 +28,22 @@ class PlayerTopBar extends StatelessWidget {
     required this.onOpenDiagnostics,
     required this.onOpenTvPicker,
   });
+
+  Future<void> _openPhoneAutoTranslateSheet(BuildContext context) async {
+    if (controller.isExiting || controller.subtitles.translatedTracks.isEmpty) return;
+    controller.pauseControlsAutoHide();
+    final selected = await showPlayerPhoneAutoTranslateSheet(
+      context,
+      translatedTracks: controller.subtitles.translatedTracks,
+      selectedTrack: controller.subtitles.selectedTrack,
+    );
+    if (selected != null && context.mounted && !controller.isExiting) {
+      await controller.subtitles.selectTrack(selected);
+    }
+    if (context.mounted && !controller.isExiting) {
+      controller.scheduleControlsAutoHide();
+    }
+  }
 
   Widget _buildAudioTrackPillContent(AudioTrackOption track) {
     return Row(
@@ -47,6 +66,10 @@ class PlayerTopBar extends StatelessWidget {
     final isTv = controller.isTv;
     final showChaptersButton = isTv && controller.session.chapters.isNotEmpty;
     final showAudioTrackPicker = controller.session.showAudioTrackPicker;
+    final showSubtitlesPicker =
+        controller.subtitles.hasSubtitles &&
+        !controller.session.loading &&
+        !controller.session.isLive;
     final showSpeedPicker = controller.session.showSpeedPicker;
     final showQualityPicker = controller.session.showQualityPicker;
     final showLoadingCover = controller.showLoadingCover;
@@ -56,6 +79,7 @@ class PlayerTopBar extends StatelessWidget {
       focusNodes.logs,
       if (showChaptersButton) focusNodes.chapters,
       if (showAudioTrackPicker) focusNodes.audioTrack,
+      if (showSubtitlesPicker) focusNodes.subtitles,
       if (showSpeedPicker) focusNodes.speed,
       if (showQualityPicker) focusNodes.quality,
     ];
@@ -262,6 +286,87 @@ class PlayerTopBar extends StatelessWidget {
                   onSelected: controller.session.selectAudioTrack,
                   child: _buildAudioTrackPillContent(controller.session.selectedAudioTrack!),
                 ),
+            ],
+            if (showSubtitlesPicker) ...[
+              SizedBox(width: compact ? 4 : 6),
+              ListenableBuilder(
+                listenable: controller.subtitles,
+                builder: (context, _) {
+                  final activeSub = controller.subtitles.selectedTrack;
+                  final subColor = activeSub != null ? AppColors.accentSky : Colors.white;
+                  final subBorderColor = activeSub != null ? AppColors.accentSky : Colors.white24;
+                  final pillContent = Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        activeSub != null ? Icons.closed_caption : Icons.closed_caption_outlined,
+                        color: subColor,
+                        size: 15,
+                      ),
+                      if (activeSub != null) ...[
+                        const SizedBox(width: 4),
+                        Text(
+                          activeSub.shortCode,
+                          style: TextStyle(
+                            color: subColor,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ],
+                  );
+                  if (isTv) {
+                    return TvFocusable(
+                      key: const Key('player_subtitles_button'),
+                      focusNode: focusNodes.subtitles,
+                      onLeft: tvFocusLeft(focusNodes.subtitles),
+                      onRight: tvFocusRight(focusNodes.subtitles),
+                      onDown: tvFocusDown(),
+                      style: _tvTopBarPillStyle(padding: pillPadding, borderColor: subBorderColor),
+                      onTap: () => onOpenTvPicker(PlayerTvPicker.subtitles),
+                      child: pillContent,
+                    );
+                  }
+                  final translated = controller.subtitles.translatedTracks;
+                  final choices = buildSubtitlePrimaryChoices(
+                    primaryTracks: controller.subtitles.primaryTracks,
+                    hasTranslatedTracks: translated.isNotEmpty,
+                  );
+                  return _PhoneTopBarMenu<SubtitlePickerChoice>(
+                    buttonKey: const Key('player_subtitles_button'),
+                    controller: controller,
+                    padding: pillPadding,
+                    borderColor: subBorderColor,
+                    tooltip: 'Subtitles',
+                    items: choices,
+                    labelOf: (choice) => switch (choice) {
+                      SubtitleOffChoice() => 'Off',
+                      SubtitleTrackChoice(:final track) => track.displayLabel,
+                      SubtitleOpenTranslateChoice() =>
+                        (activeSub != null && activeSub.isTranslated)
+                            ? 'Auto-translate… (${activeSub.label})'
+                            : 'Auto-translate…',
+                    },
+                    isActive: (choice) => switch (choice) {
+                      SubtitleOffChoice() => activeSub == null,
+                      SubtitleTrackChoice(:final track) => activeSub?.id == track.id,
+                      SubtitleOpenTranslateChoice() => activeSub?.isTranslated ?? false,
+                    },
+                    onSelected: (choice) {
+                      switch (choice) {
+                        case SubtitleOffChoice():
+                          unawaited(controller.subtitles.selectTrack(null));
+                        case SubtitleTrackChoice(:final track):
+                          unawaited(controller.subtitles.selectTrack(track));
+                        case SubtitleOpenTranslateChoice():
+                          unawaited(_openPhoneAutoTranslateSheet(context));
+                      }
+                    },
+                    child: pillContent,
+                  );
+                },
+              ),
             ],
             if (showSpeedPicker) ...[
               SizedBox(width: compact ? 4 : 6),

@@ -17,6 +17,7 @@ import 'player_lifecycle_coordinator.dart';
 import 'player_playback_session.dart';
 import 'player_seek_controller.dart';
 import 'player_state.dart';
+import 'player_subtitle_controller.dart';
 import 'watch_progress_tracker.dart';
 
 enum _ControllerPhase { initial, started, exiting, disposed }
@@ -56,6 +57,7 @@ class PlayerController extends ChangeNotifier {
   late final PlayerLifecycleCoordinator lifecycleCoordinator;
   late final PlayerEngagementController engagement;
   late final PlayerSeekController seek;
+  late final PlayerSubtitleController subtitles;
   late final PlayerPlaybackSession session;
   late final WatchProgressTracker _watchTracker;
   late final bool _tracksFirstFrame;
@@ -159,6 +161,13 @@ class PlayerController extends ChangeNotifier {
       },
     );
 
+    subtitles = PlayerSubtitleController(
+      videoId: video.id,
+      proxyClient: proxyClient,
+      settingsService: settingsService,
+      onShowMessage: onShowMessage,
+    );
+
     session = PlayerPlaybackSession(
       video: video,
       proxyClient: proxyClient,
@@ -171,6 +180,7 @@ class PlayerController extends ChangeNotifier {
       initialDuration: initialDuration,
       timing: timing,
       host: _PlayerSessionHostAdapter(this),
+      subtitles: subtitles,
     );
   }
 
@@ -564,6 +574,7 @@ class PlayerController extends ChangeNotifier {
     session.cancelActiveTimers();
     _watchTracker.dispose();
     seek.dispose();
+    subtitles.dispose();
     positionListenable.dispose();
     for (final fn in _cleanup.reversed) {
       fn();
