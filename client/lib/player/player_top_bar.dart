@@ -1,85 +1,29 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import '../ui/app_theme.dart';
 import '../ui/tv_focusable.dart';
+import 'player_controller.dart';
+import 'player_state.dart';
+
+enum PlayerTvPicker { chapters, audioTrack, speed, quality }
 
 class PlayerTopBar extends StatelessWidget {
-  final bool isTv;
+  final PlayerController controller;
+  final PlayerFocusNodes focusNodes;
   final bool compact;
-  final bool showLoadingCover;
-  final String title;
-  final String channel;
-  final bool showChaptersButton;
-  final List<AudioTrackOption> audioTracks;
-  final AudioTrackOption? selectedAudioTrack;
-  final bool showAudioTrackPicker;
-  final bool showSpeedPicker;
-  final double playbackSpeed;
-  final double defaultPlaybackSpeed;
-  final List<double> speedOptions;
-  final String Function(double speed) formatSpeed;
-  final String Function(double speed) speedMenuLabel;
-  final List<VideoStreamOption> streams;
-  final VideoStreamOption? selectedStream;
-  final FocusNode backButtonFocusNode;
-  final FocusNode logsButtonFocusNode;
-  final FocusNode chaptersButtonFocusNode;
-  final FocusNode audioTrackButtonFocusNode;
-  final FocusNode speedButtonFocusNode;
-  final FocusNode qualityButtonFocusNode;
-  final FocusNode playButtonFocusNode;
-  final FocusNode progressFocusNode;
   final VoidCallback onExit;
   final VoidCallback onOpenDiagnostics;
-  final VoidCallback onOpenTvChaptersDialog;
-  final VoidCallback onOpenTvAudioTrackDialog;
-  final ValueChanged<AudioTrackOption> onSelectAudioTrack;
-  final VoidCallback onOpenTvSpeedDialog;
-  final ValueChanged<double> onSelectSpeed;
-  final VoidCallback onOpenTvQualityDialog;
-  final ValueChanged<VideoStreamOption> onSelectQuality;
-  final VoidCallback onPauseAutoHide;
-  final VoidCallback onResumeAutoHide;
+  final ValueChanged<PlayerTvPicker> onOpenTvPicker;
 
   const PlayerTopBar({
     super.key,
-    required this.isTv,
+    required this.controller,
+    required this.focusNodes,
     required this.compact,
-    required this.showLoadingCover,
-    required this.title,
-    required this.channel,
-    required this.showChaptersButton,
-    required this.audioTracks,
-    required this.selectedAudioTrack,
-    required this.showAudioTrackPicker,
-    required this.showSpeedPicker,
-    required this.playbackSpeed,
-    required this.defaultPlaybackSpeed,
-    required this.speedOptions,
-    required this.formatSpeed,
-    required this.speedMenuLabel,
-    required this.streams,
-    required this.selectedStream,
-    required this.backButtonFocusNode,
-    required this.logsButtonFocusNode,
-    required this.chaptersButtonFocusNode,
-    required this.audioTrackButtonFocusNode,
-    required this.speedButtonFocusNode,
-    required this.qualityButtonFocusNode,
-    required this.playButtonFocusNode,
-    required this.progressFocusNode,
     required this.onExit,
     required this.onOpenDiagnostics,
-    required this.onOpenTvChaptersDialog,
-    required this.onOpenTvAudioTrackDialog,
-    required this.onSelectAudioTrack,
-    required this.onOpenTvSpeedDialog,
-    required this.onSelectSpeed,
-    required this.onOpenTvQualityDialog,
-    required this.onSelectQuality,
-    required this.onPauseAutoHide,
-    required this.onResumeAutoHide,
+    required this.onOpenTvPicker,
   });
 
   Widget _buildAudioTrackPillContent(AudioTrackOption track) {
@@ -91,11 +35,7 @@ class PlayerTopBar extends StatelessWidget {
           const SizedBox(width: 4),
           Text(
             track.shortCode,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-            ),
+            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
           ),
         ],
       ],
@@ -104,14 +44,20 @@ class PlayerTopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final showQualityPicker = streams.length > 1 && selectedStream != null;
+    final isTv = controller.isTv;
+    final showChaptersButton = isTv && controller.session.chapters.isNotEmpty;
+    final showAudioTrackPicker = controller.session.showAudioTrackPicker;
+    final showSpeedPicker = controller.session.showSpeedPicker;
+    final showQualityPicker = controller.session.showQualityPicker;
+    final showLoadingCover = controller.showLoadingCover;
+
     final tvTopNodes = <FocusNode>[
-      backButtonFocusNode,
-      logsButtonFocusNode,
-      if (showChaptersButton) chaptersButtonFocusNode,
-      if (showAudioTrackPicker) audioTrackButtonFocusNode,
-      if (showSpeedPicker) speedButtonFocusNode,
-      if (showQualityPicker) qualityButtonFocusNode,
+      focusNodes.back,
+      focusNodes.logs,
+      if (showChaptersButton) focusNodes.chapters,
+      if (showAudioTrackPicker) focusNodes.audioTrack,
+      if (showSpeedPicker) focusNodes.speed,
+      if (showQualityPicker) focusNodes.quality,
     ];
     VoidCallback? tvFocusLeft(FocusNode node) {
       final idx = tvTopNodes.indexOf(node);
@@ -126,12 +72,12 @@ class PlayerTopBar extends StatelessWidget {
     }
 
     VoidCallback tvFocusDown() =>
-        () => (showLoadingCover ? progressFocusNode : playButtonFocusNode).requestFocus();
+        () => (showLoadingCover ? focusNodes.progress : focusNodes.play).requestFocus();
 
-    final isCustomSpeed = playbackSpeed != defaultPlaybackSpeed;
+    final isCustomSpeed = controller.session.playbackSpeed != kDefaultPlaybackSpeed;
     final speedColor = isCustomSpeed ? AppColors.accentSky : Colors.white;
     final speedBorderColor = isCustomSpeed ? AppColors.accentSky : Colors.white24;
-    final speedLabel = formatSpeed(playbackSpeed);
+    final speedLabel = formatPlaybackSpeed(controller.session.playbackSpeed);
     final speedPillContent = (!isTv && compact)
         ? Text(
             speedLabel,
@@ -162,10 +108,7 @@ class PlayerTopBar extends StatelessWidget {
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [
-              Colors.black.withValues(alpha: 0.8),
-              Colors.transparent,
-            ],
+            colors: [Colors.black.withValues(alpha: 0.8), Colors.transparent],
           ),
         ),
         padding: EdgeInsets.fromLTRB(
@@ -177,23 +120,33 @@ class PlayerTopBar extends StatelessWidget {
         child: Row(
           children: [
             if (isTv)
-              TvFocusable(
-                key: const Key('player_back_button'),
-                focusNode: backButtonFocusNode,
-                onRight: tvFocusRight(backButtonFocusNode),
-                onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(24),
-                focusedBorderColor: Colors.white,
-                padding: const EdgeInsets.all(8),
-                onTap: onExit,
-                child: const Icon(Icons.arrow_back, color: Colors.white),
+              Tooltip(
+                message: 'Back to videos',
+                excludeFromSemantics: true,
+                child: Semantics(
+                  label: 'Back to videos',
+                  button: true,
+                  child: TvFocusable(
+                    key: const Key('player_back_button'),
+                    focusNode: focusNodes.back,
+                    onRight: tvFocusRight(focusNodes.back),
+                    onDown: tvFocusDown(),
+                    style: TvFocusableStyle(
+                      borderRadius: BorderRadius.circular(24),
+                      focusedBorderColor: Colors.white,
+                      padding: const EdgeInsets.all(8),
+                    ),
+                    onTap: onExit,
+                    child: const Icon(Icons.arrow_back, color: Colors.white),
+                  ),
+                ),
               )
             else
               IconButton(
                 key: const Key('player_back_button'),
                 onPressed: onExit,
                 visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
+                constraints: compact ? const BoxConstraints(minWidth: 44, minHeight: 44) : null,
                 padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
                 icon: const Icon(Icons.arrow_back, color: Colors.white),
                 tooltip: 'Back to videos',
@@ -205,7 +158,7 @@ class PlayerTopBar extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    title,
+                    controller.session.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -215,7 +168,7 @@ class PlayerTopBar extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    channel,
+                    controller.session.channel,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: Colors.grey[300], fontSize: 12),
@@ -224,24 +177,34 @@ class PlayerTopBar extends StatelessWidget {
               ),
             ),
             if (isTv)
-              TvFocusable(
-                key: const Key('player_logs_button'),
-                focusNode: logsButtonFocusNode,
-                onLeft: tvFocusLeft(logsButtonFocusNode),
-                onRight: tvFocusRight(logsButtonFocusNode),
-                onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(24),
-                focusedBorderColor: Colors.white,
-                padding: const EdgeInsets.all(8),
-                onTap: onOpenDiagnostics,
-                child: const Icon(Icons.bug_report_outlined, color: Colors.white),
+              Tooltip(
+                message: 'Diagnostics & Logs',
+                excludeFromSemantics: true,
+                child: Semantics(
+                  label: 'Diagnostics & Logs',
+                  button: true,
+                  child: TvFocusable(
+                    key: const Key('player_logs_button'),
+                    focusNode: focusNodes.logs,
+                    onLeft: tvFocusLeft(focusNodes.logs),
+                    onRight: tvFocusRight(focusNodes.logs),
+                    onDown: tvFocusDown(),
+                    style: TvFocusableStyle(
+                      borderRadius: BorderRadius.circular(24),
+                      focusedBorderColor: Colors.white,
+                      padding: const EdgeInsets.all(8),
+                    ),
+                    onTap: onOpenDiagnostics,
+                    child: const Icon(Icons.bug_report_outlined, color: Colors.white),
+                  ),
+                ),
               )
             else
               IconButton(
                 key: const Key('player_logs_button'),
                 onPressed: onOpenDiagnostics,
                 visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
-                constraints: compact ? const BoxConstraints(minWidth: 36, minHeight: 36) : null,
+                constraints: compact ? const BoxConstraints(minWidth: 44, minHeight: 44) : null,
                 padding: compact ? const EdgeInsets.all(6) : const EdgeInsets.all(8),
                 icon: const Icon(Icons.bug_report_outlined, color: Colors.white),
                 tooltip: 'Diagnostics & Logs',
@@ -250,16 +213,12 @@ class PlayerTopBar extends StatelessWidget {
               SizedBox(width: compact ? 4 : 6),
               TvFocusable(
                 key: const Key('player_chapters_button'),
-                focusNode: chaptersButtonFocusNode,
-                onLeft: tvFocusLeft(chaptersButtonFocusNode),
-                onRight: tvFocusRight(chaptersButtonFocusNode),
+                focusNode: focusNodes.chapters,
+                onLeft: tvFocusLeft(focusNodes.chapters),
+                onRight: tvFocusRight(focusNodes.chapters),
                 onDown: tvFocusDown(),
-                borderRadius: BorderRadius.circular(16),
-                normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                normalBorderColor: Colors.white24,
-                focusedBorderColor: Colors.white,
-                padding: pillPadding,
-                onTap: onOpenTvChaptersDialog,
+                style: _tvTopBarPillStyle(padding: pillPadding, borderColor: Colors.white24),
+                onTap: () => onOpenTvPicker(PlayerTvPicker.chapters),
                 child: const Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -282,51 +241,26 @@ class PlayerTopBar extends StatelessWidget {
               if (isTv)
                 TvFocusable(
                   key: const Key('player_audio_track_button'),
-                  focusNode: audioTrackButtonFocusNode,
-                  onLeft: tvFocusLeft(audioTrackButtonFocusNode),
-                  onRight: tvFocusRight(audioTrackButtonFocusNode),
+                  focusNode: focusNodes.audioTrack,
+                  onLeft: tvFocusLeft(focusNodes.audioTrack),
+                  onRight: tvFocusRight(focusNodes.audioTrack),
                   onDown: tvFocusDown(),
-                  borderRadius: BorderRadius.circular(16),
-                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                  normalBorderColor: Colors.white24,
-                  focusedBorderColor: Colors.white,
-                  padding: pillPadding,
-                  onTap: onOpenTvAudioTrackDialog,
-                  child: _buildAudioTrackPillContent(selectedAudioTrack!),
+                  style: _tvTopBarPillStyle(padding: pillPadding, borderColor: Colors.white24),
+                  onTap: () => onOpenTvPicker(PlayerTvPicker.audioTrack),
+                  child: _buildAudioTrackPillContent(controller.session.selectedAudioTrack!),
                 )
               else
-                PopupMenuButton<AudioTrackOption>(
-                  key: const Key('player_audio_track_button'),
+                _PhoneTopBarMenu<AudioTrackOption>(
+                  buttonKey: const Key('player_audio_track_button'),
+                  controller: controller,
+                  padding: pillPadding,
+                  borderColor: Colors.white24,
                   tooltip: 'Audio track',
-                  color: AppColors.dialogBg,
-                  onOpened: onPauseAutoHide,
-                  onCanceled: onResumeAutoHide,
-                  onSelected: onSelectAudioTrack,
-                  itemBuilder: (_) => audioTracks
-                      .map(
-                        (track) => PopupMenuItem<AudioTrackOption>(
-                          value: track,
-                          child: Text(
-                            track.displayLabel,
-                            style: TextStyle(
-                              color: track.formatId == selectedAudioTrack?.formatId
-                                  ? AppColors.brandRed
-                                  : Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  child: Container(
-                    padding: pillPadding,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: _buildAudioTrackPillContent(selectedAudioTrack!),
-                  ),
+                  items: controller.session.audioTracks,
+                  labelOf: (t) => t.displayLabel,
+                  isActive: (t) => t.formatId == controller.session.selectedAudioTrack?.formatId,
+                  onSelected: controller.session.selectAudioTrack,
+                  child: _buildAudioTrackPillContent(controller.session.selectedAudioTrack!),
                 ),
             ],
             if (showSpeedPicker) ...[
@@ -334,49 +268,26 @@ class PlayerTopBar extends StatelessWidget {
               if (isTv)
                 TvFocusable(
                   key: const Key('player_speed_button'),
-                  focusNode: speedButtonFocusNode,
-                  onLeft: tvFocusLeft(speedButtonFocusNode),
-                  onRight: tvFocusRight(speedButtonFocusNode),
+                  focusNode: focusNodes.speed,
+                  onLeft: tvFocusLeft(focusNodes.speed),
+                  onRight: tvFocusRight(focusNodes.speed),
                   onDown: tvFocusDown(),
-                  borderRadius: BorderRadius.circular(16),
-                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                  normalBorderColor: speedBorderColor,
-                  focusedBorderColor: Colors.white,
-                  padding: pillPadding,
-                  onTap: onOpenTvSpeedDialog,
+                  style: _tvTopBarPillStyle(padding: pillPadding, borderColor: speedBorderColor),
+                  onTap: () => onOpenTvPicker(PlayerTvPicker.speed),
                   child: speedPillContent,
                 )
               else
-                PopupMenuButton<double>(
-                  key: const Key('player_speed_button'),
+                _PhoneTopBarMenu<double>(
+                  buttonKey: const Key('player_speed_button'),
+                  controller: controller,
+                  padding: pillPadding,
+                  borderColor: speedBorderColor,
                   tooltip: 'Playback speed',
-                  color: AppColors.dialogBg,
-                  onOpened: onPauseAutoHide,
-                  onCanceled: onResumeAutoHide,
-                  onSelected: onSelectSpeed,
-                  itemBuilder: (_) => speedOptions
-                      .map(
-                        (speed) => PopupMenuItem<double>(
-                          value: speed,
-                          child: Text(
-                            speedMenuLabel(speed),
-                            style: TextStyle(
-                              color: speed == playbackSpeed ? AppColors.brandRed : Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  child: Container(
-                    padding: pillPadding,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: speedBorderColor),
-                    ),
-                    child: speedPillContent,
-                  ),
+                  items: kPlaybackSpeedOptions,
+                  labelOf: playbackSpeedMenuLabel,
+                  isActive: (speed) => speed == controller.session.playbackSpeed,
+                  onSelected: controller.session.selectPlaybackSpeed,
+                  child: speedPillContent,
                 ),
             ],
             if (showQualityPicker) ...[
@@ -384,18 +295,14 @@ class PlayerTopBar extends StatelessWidget {
               if (isTv)
                 TvFocusable(
                   key: const Key('player_quality_button'),
-                  focusNode: qualityButtonFocusNode,
-                  onLeft: tvFocusLeft(qualityButtonFocusNode),
-                  onRight: tvFocusRight(qualityButtonFocusNode),
+                  focusNode: focusNodes.quality,
+                  onLeft: tvFocusLeft(focusNodes.quality),
+                  onRight: tvFocusRight(focusNodes.quality),
                   onDown: tvFocusDown(),
-                  borderRadius: BorderRadius.circular(16),
-                  normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
-                  normalBorderColor: Colors.white24,
-                  focusedBorderColor: Colors.white,
-                  padding: pillPadding,
-                  onTap: onOpenTvQualityDialog,
+                  style: _tvTopBarPillStyle(padding: pillPadding, borderColor: Colors.white24),
+                  onTap: () => onOpenTvPicker(PlayerTvPicker.quality),
                   child: Text(
-                    '${selectedStream!.height}p',
+                    '${controller.session.selectedStream!.height}p',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 12,
@@ -404,47 +311,103 @@ class PlayerTopBar extends StatelessWidget {
                   ),
                 )
               else
-                PopupMenuButton<VideoStreamOption>(
-                  key: const Key('player_quality_button'),
-                  color: AppColors.dialogBg,
-                  onOpened: onPauseAutoHide,
-                  onCanceled: onResumeAutoHide,
-                  onSelected: onSelectQuality,
-                  itemBuilder: (_) => streams
-                      .map(
-                        (s) => PopupMenuItem<VideoStreamOption>(
-                          value: s,
-                          child: Text(
-                            '${s.height}p',
-                            style: TextStyle(
-                              color: s.formatId == selectedStream?.formatId
-                                  ? AppColors.brandRed
-                                  : Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  child: Container(
-                    padding: pillPadding,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: Text(
-                      '${selectedStream!.height}p',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                      ),
+                _PhoneTopBarMenu<VideoStreamOption>(
+                  buttonKey: const Key('player_quality_button'),
+                  controller: controller,
+                  padding: pillPadding,
+                  borderColor: Colors.white24,
+                  tooltip: 'Video quality',
+                  items: controller.session.streams,
+                  labelOf: (s) => '${s.height}p',
+                  isActive: (s) => s.formatId == controller.session.selectedStream?.formatId,
+                  onSelected: controller.session.selectQuality,
+                  child: Text(
+                    '${controller.session.selectedStream!.height}p',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
                 ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+TvFocusableStyle _tvTopBarPillStyle({required EdgeInsets padding, required Color borderColor}) =>
+    TvFocusableStyle(
+      borderRadius: BorderRadius.circular(16),
+      normalBackgroundColor: Colors.black.withValues(alpha: 0.6),
+      normalBorderColor: borderColor,
+      focusedBorderColor: Colors.white,
+      padding: padding,
+    );
+
+class _PhoneTopBarMenu<T> extends StatelessWidget {
+  final Key buttonKey;
+  final PlayerController controller;
+  final EdgeInsets padding;
+  final Color borderColor;
+  final String? tooltip;
+  final List<T> items;
+  final String Function(T item) labelOf;
+  final bool Function(T item) isActive;
+  final ValueChanged<T> onSelected;
+  final Widget child;
+
+  const _PhoneTopBarMenu({
+    required this.buttonKey,
+    required this.controller,
+    required this.padding,
+    required this.borderColor,
+    this.tooltip,
+    required this.items,
+    required this.labelOf,
+    required this.isActive,
+    required this.onSelected,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<T>(
+      key: buttonKey,
+      tooltip: tooltip,
+      color: AppColors.surfaceElevated,
+      onOpened: controller.pauseControlsAutoHide,
+      onCanceled: controller.scheduleControlsAutoHide,
+      onSelected: (value) {
+        controller.scheduleControlsAutoHide();
+        onSelected(value);
+      },
+      itemBuilder: (_) => items
+          .map(
+            (item) => PopupMenuItem<T>(
+              value: item,
+              child: Text(
+                labelOf(item),
+                style: TextStyle(
+                  color: isActive(item) ? AppColors.brandRed : Colors.white,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          )
+          .toList(),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: borderColor),
+          ),
+          child: Center(widthFactor: 1.0, child: child),
         ),
       ),
     );

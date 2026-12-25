@@ -1,48 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
-import 'package:myou_client/models/video_models.dart';
-import 'package:myou_client/services/proxy_client.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_client/services/video_share_service.dart';
 import 'package:myou_client/ui/feed_screen.dart';
 import 'package:myou_client/ui/playlist_videos_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _FakePlaylistShareProxyClient extends ProxyClient {
-  List<RecommendedVideo> homeVideos = const [];
-  List<PlaylistSummary> playlists = const [];
-  Map<String, PlaylistVideosData> playlistVideosById = {};
-
-  _FakePlaylistShareProxyClient()
-      : super(httpClient: MockClient((_) async => http.Response('{}', 200)));
-
-  @override
-  Future<bool> checkHealth({Duration timeout = const Duration(seconds: 3)}) async => true;
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({int limit = 30, bool refresh = false}) async =>
-      homeVideos;
-
-  @override
-  Future<List<PlaylistSummary>> fetchPlaylists({int limit = 50, bool refresh = false}) async =>
-      playlists;
-
-  @override
-  Future<PlaylistVideosData> fetchPlaylistVideos(
-    String playlistId, {
-    int limit = 50,
-    bool refresh = false,
-  }) async =>
-      playlistVideosById[playlistId] ??
-      PlaylistVideosData(
-        playlistId: playlistId,
-        title: 'Playlist',
-        subtitle: '',
-        videos: const [],
-      );
-}
+import 'test_helpers/device_channel_mock.dart';
+import 'test_helpers/fake_proxy_client.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -65,80 +31,56 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
-    VideoShareService.debugShareOverride = null;
   });
 
-  tearDown(() {
-    VideoShareService.debugShareOverride = null;
-  });
-
-  group('VideoShareService.buildYouTubePlaylistUrl', () {
+  group('buildYouTubePlaylistUrl', () {
     test('builds URL for standard playlist ID', () {
       expect(
-        VideoShareService.buildYouTubePlaylistUrl('PLabc_123-XYZ'),
+        buildYouTubePlaylistUrl('PLabc_123-XYZ'),
         'https://www.youtube.com/playlist?list=PLabc_123-XYZ',
       );
     });
 
     test('builds URL for built-in short IDs', () {
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('WL'),
-        'https://www.youtube.com/playlist?list=WL',
-      );
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('LL'),
-        'https://www.youtube.com/playlist?list=LL',
-      );
+      expect(buildYouTubePlaylistUrl('WL'), 'https://www.youtube.com/playlist?list=WL');
+      expect(buildYouTubePlaylistUrl('LL'), 'https://www.youtube.com/playlist?list=LL');
     });
 
     test('trims surrounding whitespace', () {
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('  PL123  '),
-        'https://www.youtube.com/playlist?list=PL123',
-      );
+      expect(buildYouTubePlaylistUrl('  PL123  '), 'https://www.youtube.com/playlist?list=PL123');
     });
 
     test('strips accidental VL browseId prefix only when length > 2', () {
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('VLPL123'),
-        'https://www.youtube.com/playlist?list=PL123',
-      );
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('VLWL'),
-        'https://www.youtube.com/playlist?list=WL',
-      );
-      expect(
-        VideoShareService.buildYouTubePlaylistUrl('VL'),
-        'https://www.youtube.com/playlist?list=VL',
-      );
+      expect(buildYouTubePlaylistUrl('VLPL123'), 'https://www.youtube.com/playlist?list=PL123');
+      expect(buildYouTubePlaylistUrl('VLWL'), 'https://www.youtube.com/playlist?list=WL');
+      expect(buildYouTubePlaylistUrl('VL'), 'https://www.youtube.com/playlist?list=VL');
     });
 
     test('encodes special characters with Uri.encodeComponent', () {
       expect(
-        VideoShareService.buildYouTubePlaylistUrl('PL a&b=c'),
+        buildYouTubePlaylistUrl('PL a&b=c'),
         'https://www.youtube.com/playlist?list=PL%20a%26b%3Dc',
       );
     });
 
     test('returns empty string for empty or whitespace-only ID', () {
-      expect(VideoShareService.buildYouTubePlaylistUrl(''), '');
-      expect(VideoShareService.buildYouTubePlaylistUrl('   '), '');
+      expect(buildYouTubePlaylistUrl(''), '');
+      expect(buildYouTubePlaylistUrl('   '), '');
     });
   });
 
-  group('VideoShareService.sharePlaylist & sharePlaylistWithFeedback', () {
-    test('passes playlist URL and trimmed title to debugShareOverride', () async {
+  group('sharePlaylist & sharePlaylistWithFeedback', () {
+    test('passes playlist URL and trimmed title to shareText channel', () async {
       String? sharedText;
       String? sharedSubject;
-      VideoShareService.debugShareOverride = (text, {subject}) async {
-        sharedText = text;
-        sharedSubject = subject;
-      };
+      mockDeviceChannel((call) async {
+        final args = call.arguments as Map;
+        sharedText = args['text'] as String?;
+        sharedSubject = args['subject'] as String?;
+        return true;
+      });
 
-      await VideoShareService.sharePlaylist(
-        playlistId: 'PLabc123',
-        title: '  Roadtrip Mix  ',
-      );
+      await sharePlaylist(playlistId: 'PLabc123', title: '  Roadtrip Mix  ');
 
       expect(sharedText, 'https://www.youtube.com/playlist?list=PLabc123');
       expect(sharedSubject, 'Roadtrip Mix');
@@ -147,42 +89,32 @@ void main() {
     test('omits subject when title is empty or whitespace', () async {
       String? sharedText;
       String? sharedSubject = 'sentinel';
-      VideoShareService.debugShareOverride = (text, {subject}) async {
-        sharedText = text;
-        sharedSubject = subject;
-      };
+      mockDeviceChannel((call) async {
+        final args = call.arguments as Map;
+        sharedText = args['text'] as String?;
+        sharedSubject = args['subject'] as String?;
+        return true;
+      });
 
-      await VideoShareService.sharePlaylist(playlistId: 'PLabc123', title: '   ');
+      await sharePlaylist(playlistId: 'PLabc123', title: '   ');
 
       expect(sharedText, 'https://www.youtube.com/playlist?list=PLabc123');
       expect(sharedSubject, isNull);
     });
 
     test('throws ArgumentError when playlistId is empty or whitespace', () async {
-      await expectLater(
-        VideoShareService.sharePlaylist(playlistId: ''),
-        throwsA(isA<ArgumentError>()),
-      );
-      await expectLater(
-        VideoShareService.sharePlaylist(playlistId: '   '),
-        throwsA(isA<ArgumentError>()),
-      );
+      await expectLater(() => sharePlaylist(playlistId: ''), throwsA(isA<ArgumentError>()));
+      await expectLater(() => sharePlaylist(playlistId: '   '), throwsA(isA<ArgumentError>()));
     });
 
     test('invokes MethodChannel myou/device shareText when no override is set', () async {
-      const channel = MethodChannel('myou/device');
       MethodCall? recordedCall;
-      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
+      mockDeviceChannel((call) async {
         recordedCall = call;
         return true;
       });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-      await VideoShareService.sharePlaylist(
-        playlistId: 'PLabc123',
-        title: 'Roadtrip Mix',
-      );
+      await sharePlaylist(playlistId: 'PLabc123', title: 'Roadtrip Mix');
 
       expect(recordedCall?.method, 'shareText');
       expect(recordedCall?.arguments, {
@@ -192,16 +124,16 @@ void main() {
     });
 
     testWidgets('sharePlaylistWithFeedback shows SnackBar on share failure', (tester) async {
-      VideoShareService.debugShareOverride = (text, {subject}) async {
+      mockDeviceChannel((call) async {
         throw PlatformException(code: 'UNAVAILABLE', message: 'Share sheet failed');
-      };
+      });
 
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: Builder(
               builder: (context) => TextButton(
-                onPressed: () => VideoShareService.sharePlaylistWithFeedback(
+                onPressed: () => sharePlaylistWithFeedback(
                   context,
                   playlistId: 'PLabc123',
                   title: 'Roadtrip Mix',
@@ -223,26 +155,28 @@ void main() {
   });
 
   group('FeedScreen playlists tab share button', () {
-    testWidgets('phone shows compact share button and tapping it shares without opening playlist',
-        (tester) async {
+    testWidgets('phone shows compact share button and tapping it shares without opening playlist', (
+      tester,
+    ) async {
       String? sharedText;
       String? sharedSubject;
-      VideoShareService.debugShareOverride = (text, {subject}) async {
-        sharedText = text;
-        sharedSubject = subject;
-      };
+      mockDeviceChannel((call) async {
+        final args = call.arguments as Map;
+        sharedText = args['text'] as String?;
+        sharedSubject = args['subject'] as String?;
+        return true;
+      });
 
-      final client = _FakePlaylistShareProxyClient()
-        ..homeVideos = const [sampleVideo]
-        ..playlists = const [samplePlaylist];
+      final client = FakeProxyClient(
+        onCheckHealth: (_) async => true,
+        onRecommendations: (_, _) async => const [sampleVideo],
+        onPlaylists: (_, _) async => const [samplePlaylist],
+      );
+      addTearDown(client.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
-          home: FeedScreen(
-            proxyClient: client,
-            isTv: false,
-            onSelectVideo: (_) {},
-          ),
+          home: FeedScreen(proxyClient: client, isTv: false, onSelectVideo: (_) {}),
         ),
       );
       await tester.pumpAndSettle();
@@ -266,8 +200,9 @@ void main() {
       expect(find.byType(PlaylistVideosScreen), findsNothing);
     });
 
-    testWidgets('phone playlists row with share button renders without overflow at 360x800',
-        (tester) async {
+    testWidgets('phone playlists row with share button renders without overflow at 360x800', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() {
@@ -275,24 +210,24 @@ void main() {
         tester.view.resetDevicePixelRatio();
       });
 
-      final client = _FakePlaylistShareProxyClient()
-        ..homeVideos = const [sampleVideo]
-        ..playlists = const [
+      final client = FakeProxyClient(
+        onCheckHealth: (_) async => true,
+        onRecommendations: (_, _) async => const [sampleVideo],
+        onPlaylists: (_, _) async => const [
           PlaylistSummary(
             id: 'PLlong',
-            title: 'An Extraordinarily Long Playlist Title That Wraps Cleanly Across Multiple Lines',
+            title:
+                'An Extraordinarily Long Playlist Title That Wraps Cleanly Across Multiple Lines',
             subtitle: 'Private • Updated yesterday • 1,234 videos in collection',
             videoCountText: '1,234 videos',
           ),
-        ];
+        ],
+      );
+      addTearDown(client.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
-          home: FeedScreen(
-            proxyClient: client,
-            isTv: false,
-            onSelectVideo: (_) {},
-          ),
+          home: FeedScreen(proxyClient: client, isTv: false, onSelectVideo: (_) {}),
         ),
       );
       await tester.pumpAndSettle();
@@ -312,17 +247,16 @@ void main() {
         tester.view.resetDevicePixelRatio();
       });
 
-      final client = _FakePlaylistShareProxyClient()
-        ..homeVideos = const [sampleVideo]
-        ..playlists = const [samplePlaylist];
+      final client = FakeProxyClient(
+        onCheckHealth: (_) async => true,
+        onRecommendations: (_, _) async => const [sampleVideo],
+        onPlaylists: (_, _) async => const [samplePlaylist],
+      );
+      addTearDown(client.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
-          home: FeedScreen(
-            proxyClient: client,
-            isTv: true,
-            onSelectVideo: (_) {},
-          ),
+          home: FeedScreen(proxyClient: client, isTv: true, onSelectVideo: (_) {}),
         ),
       );
       await tester.pumpAndSettle();

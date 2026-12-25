@@ -2,200 +2,34 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
-import 'package:myou_server/myou_proxy_server.dart';
 import 'package:myou_server/watch_progress_reporter.dart';
-import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeWatchSessionExtractor implements WatchSessionExtractor {
-  final List<String> calls = [];
-  Future<YouTubeWatchSession?> Function(String videoId, int callIndex)? handler;
+import 'test_helpers/fake_watch_session_extractor.dart';
 
-  @override
-  Future<YouTubeWatchSession?> extractWatchSession(String videoId) async {
-    calls.add(videoId);
-    if (handler != null) {
-      return handler!(videoId, calls.length);
-    }
-    return _sampleSession(videoId: videoId);
-  }
-}
-
-class _FakeYtDlpRunner implements YtDlpRunner {
-  int recommendationsCalls = 0;
-  List<RecommendedVideo> recommendations = const [
-    RecommendedVideo(
-      id: 'rec1',
-      title: 'Rec 1',
-      channel: 'Chan',
-      thumbnailUrl: 'https://i.ytimg.com/vi/rec1/hqdefault.jpg',
-      durationSeconds: 120,
-      durationText: '2:00',
-    ),
-  ];
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async {
-    recommendationsCalls++;
-    return recommendations;
-  }
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async {
-    return {'id': videoId, 'formats': const []};
-  }
-}
-
-YouTubeWatchSession _sampleSession({
+WatchProgressUpdate _update(
+  String event, {
   String videoId = 'abc123',
-  String playbackUrl = 'https://s.youtube.com/api/stats/playback?ei=ei1&len=120&docid=abc123',
-  String watchtimeUrl = 'https://s.youtube.com/api/stats/watchtime?ei=ei1&len=120&docid=abc123',
-  String cookieHeader = 'SID=secret_cookie; SAPISID=secret_sapi',
-  String userAgent = 'TestAgent/1.0',
-  String cpn = 'CPN1234567890abc',
-  double lengthSec = 120,
-}) {
-  return YouTubeWatchSession(
-    videoId: videoId,
-    playbackUrl: playbackUrl,
-    watchtimeUrl: watchtimeUrl,
-    cookieHeader: cookieHeader,
-    userAgent: userAgent,
-    cpn: cpn,
-    lengthSec: lengthSec,
-  );
-}
-
-Future<({int status, String body, HttpHeaders headers})> _sendRequest(
-  String method,
-  Uri uri, {
-  Map<String, dynamic>? jsonBody,
-  String? rawBody,
-}) async {
-  final client = HttpClient();
-  try {
-    final req = await client.openUrl(method, uri);
-    if (jsonBody != null) {
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode(jsonBody));
-    } else if (rawBody != null) {
-      req.headers.contentType = ContentType.json;
-      req.write(rawBody);
-    }
-    final resp = await req.close();
-    final body = await utf8.decodeStream(resp);
-    return (status: resp.statusCode, body: body, headers: resp.headers);
-  } finally {
-    client.close(force: true);
-  }
-}
+  String sessionId = 's1',
+  double st = 0,
+  double et = 5,
+  double pos = 5,
+  double dur = 120,
+}) =>
+    WatchProgressUpdate(
+      videoId: videoId,
+      sessionId: sessionId,
+      event: event,
+      st: st,
+      et: et,
+      positionSec: pos,
+      durationSec: dur,
+    );
 
 void main() {
-  group('WatchProgressUpdate.fromJson', () {
-    test('accepts valid payloads for all events and defaults st/et when omitted', () {
-      for (final event in WatchProgressEvent.all) {
-        final update = WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess_1.a-b',
-          'event': event,
-          'positionSec': 42.5,
-          'durationSec': 120,
-          'isLive': false,
-        });
-        expect(update.videoId, 'abc123');
-        expect(update.sessionId, 'sess_1.a-b');
-        expect(update.event, event);
-        expect(update.st, 0);
-        expect(update.et, 42.5);
-        expect(update.positionSec, 42.5);
-        expect(update.durationSec, 120);
-        expect(update.isLive, isFalse);
-      }
-
-      final explicit = WatchProgressUpdate.fromJson('abc123', {
-        'sessionId': 'sess-2',
-        'event': WatchProgressEvent.seek,
-        'st': 10,
-        'et': 40,
-        'positionSec': 300,
-        'durationSec': 600,
-        'isLive': true,
-      });
-      expect(explicit.st, 10);
-      expect(explicit.et, 40);
-      expect(explicit.positionSec, 300);
-      expect(explicit.isLive, isTrue);
-    });
-
-    test('rejects missing/invalid sessionId, unknown event, negative values, or et < st', () {
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'event': 'start',
-          'positionSec': 5,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'bad id!',
-          'event': 'start',
-          'positionSec': 5,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess1',
-          'event': 'unknown',
-          'positionSec': 5,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess1',
-          'event': 'progress',
-          'positionSec': -1,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess1',
-          'event': 'progress',
-          'st': -2,
-          'et': 5,
-          'positionSec': 5,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess1',
-          'event': 'progress',
-          'st': 10,
-          'et': 20,
-          'positionSec': 20,
-          'durationSec': -5,
-        }),
-        throwsFormatException,
-      );
-      expect(
-        () => WatchProgressUpdate.fromJson('abc123', {
-          'sessionId': 'sess1',
-          'event': 'progress',
-          'st': 50,
-          'et': 20,
-          'positionSec': 50,
-        }),
-        throwsFormatException,
-      );
-    });
-  });
-
   group('WatchProgressReporter', () {
     test('start extracts once and sends playback then watchtime GET with auth headers', () async {
-      final extractor = _FakeWatchSessionExtractor();
+      final extractor = FakeWatchSessionExtractor.withSample();
       final pings = <({Uri uri, Map<String, String> headers})>[];
       var reportedCount = 0;
 
@@ -207,6 +41,7 @@ void main() {
         },
         onReported: () => reportedCount++,
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -243,13 +78,11 @@ void main() {
       expect(watchtime.uri.queryParameters['cmt'], '5.0');
       expect(watchtime.uri.queryParameters['state'], 'playing');
       expect(watchtime.headers['Cookie'], 'SID=secret_cookie; SAPISID=secret_sapi');
-      expect(reportedCount, greaterThanOrEqualTo(1));
-
-      reporter.close();
+      expect(reportedCount, 1);
     });
 
     test('progress, pause, and seek reuse cached session without re-extracting', () async {
-      final extractor = _FakeWatchSessionExtractor();
+      final extractor = FakeWatchSessionExtractor.withSample();
       final pings = <Uri>[];
       final reporter = WatchProgressReporter(
         extractor: extractor,
@@ -258,51 +91,12 @@ void main() {
           return 204;
         },
       );
+      addTearDown(reporter.close);
 
-      await reporter.handleUpdate(
-        const WatchProgressUpdate(
-          videoId: 'abc123',
-          sessionId: 's1',
-          event: WatchProgressEvent.start,
-          st: 0,
-          et: 5,
-          positionSec: 5,
-          durationSec: 120,
-        ),
-      );
-      await reporter.handleUpdate(
-        const WatchProgressUpdate(
-          videoId: 'abc123',
-          sessionId: 's1',
-          event: WatchProgressEvent.progress,
-          st: 5,
-          et: 65,
-          positionSec: 65,
-          durationSec: 120,
-        ),
-      );
-      await reporter.handleUpdate(
-        const WatchProgressUpdate(
-          videoId: 'abc123',
-          sessionId: 's1',
-          event: WatchProgressEvent.pause,
-          st: 65,
-          et: 80,
-          positionSec: 80,
-          durationSec: 120,
-        ),
-      );
-      await reporter.handleUpdate(
-        const WatchProgressUpdate(
-          videoId: 'abc123',
-          sessionId: 's1',
-          event: WatchProgressEvent.seek,
-          st: 80,
-          et: 90,
-          positionSec: 100,
-          durationSec: 120,
-        ),
-      );
+      await reporter.handleUpdate(_update(WatchProgressEvent.start));
+      await reporter.handleUpdate(_update(WatchProgressEvent.progress, st: 5, et: 65, pos: 65));
+      await reporter.handleUpdate(_update(WatchProgressEvent.pause, st: 65, et: 80, pos: 80));
+      await reporter.handleUpdate(_update(WatchProgressEvent.seek, st: 80, et: 90, pos: 100));
 
       expect(extractor.calls, ['abc123']);
       expect(pings.length, 5); // 1 playback + 4 watchtime
@@ -317,23 +111,30 @@ void main() {
       expect(pings[4].queryParameters['et'], '90.0');
       expect(pings[4].queryParameters['cmt'], '100.0');
       expect(pings[4].queryParameters['state'], 'paused');
-
-      reporter.close();
     });
 
     test('concurrent start and progress share a single extraction and execute in order', () async {
-      final extractor = _FakeWatchSessionExtractor();
+      final extractor = FakeWatchSessionExtractor.withSample();
+      final extractStarted = Completer<void>();
       final extractionCompleter = Completer<YouTubeWatchSession?>();
-      extractor.handler = (videoId, callIndex) => extractionCompleter.future;
+      addTearDown(() {
+        if (!extractionCompleter.isCompleted) extractionCompleter.complete(null);
+      });
+      extractor.handler = (videoId, callIndex) {
+        if (!extractStarted.isCompleted) extractStarted.complete();
+        return extractionCompleter.future;
+      };
 
       final sent = <String>[];
       final reporter = WatchProgressReporter(
         extractor: extractor,
         pingTransport: (uri, headers) async {
-          sent.add('${uri.path}:${uri.queryParameters['st'] ?? ''}-${uri.queryParameters['et'] ?? ''}');
+          sent.add(
+              '${uri.path}:${uri.queryParameters['st'] ?? ''}-${uri.queryParameters['et'] ?? ''}');
           return 204;
         },
       );
+      addTearDown(reporter.close);
 
       final f1 = reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -358,10 +159,11 @@ void main() {
         ),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await extractStarted.future;
+      await pumpEventQueue();
       expect(extractor.calls.length, 1);
 
-      extractionCompleter.complete(_sampleSession());
+      extractionCompleter.complete(sampleWatchSession());
       await Future.wait([f1, f2]);
 
       expect(extractor.calls.length, 1);
@@ -370,12 +172,10 @@ void main() {
         '/api/stats/watchtime:0.0-5.0',
         '/api/stats/watchtime:5.0-65.0',
       ]);
-
-      reporter.close();
     });
 
     test('ended clamps et and cmt to len - 1, sets final=1, and evicts session', () async {
-      final extractor = _FakeWatchSessionExtractor();
+      final extractor = FakeWatchSessionExtractor.withSample();
       final pings = <Uri>[];
       final reporter = WatchProgressReporter(
         extractor: extractor,
@@ -384,6 +184,7 @@ void main() {
           return 204;
         },
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -428,22 +229,19 @@ void main() {
         ),
       );
       expect(extractor.calls.length, 2);
-
-      reporter.close();
     });
 
-    test('exit with et > st sends final watchtime; exit with et == st skips redundant ping and evicts', () async {
-      final extractor = _FakeWatchSessionExtractor();
+    test('exit with et > st sends final watchtime ping', () async {
       final pings = <Uri>[];
       final reporter = WatchProgressReporter(
-        extractor: extractor,
+        extractor: FakeWatchSessionExtractor.withSample(),
         pingTransport: (uri, headers) async {
           pings.add(uri);
           return 204;
         },
       );
+      addTearDown(reporter.close);
 
-      // Case 1: exit with new progress
       await reporter.handleUpdate(
         const WatchProgressUpdate(
           videoId: 'abc123',
@@ -470,9 +268,20 @@ void main() {
       expect(pings.last.queryParameters['final'], '1');
       expect(pings.last.queryParameters['state'], 'paused');
       expect(pings.last.queryParameters['et'], '35.0');
+    });
 
-      // Case 2: exit after already-flushed pause (st == et)
-      pings.clear();
+    test('exit with et == st skips redundant ping and evicts session', () async {
+      final extractor = FakeWatchSessionExtractor.withSample();
+      final pings = <Uri>[];
+      final reporter = WatchProgressReporter(
+        extractor: extractor,
+        pingTransport: (uri, headers) async {
+          pings.add(uri);
+          return 204;
+        },
+      );
+      addTearDown(reporter.close);
+
       await reporter.handleUpdate(
         const WatchProgressUpdate(
           videoId: 'abc123',
@@ -509,7 +318,6 @@ void main() {
       );
       expect(pings.length, pingsBeforeExit);
 
-      // Verify s2 was evicted
       final callsBefore = extractor.calls.length;
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -523,13 +331,11 @@ void main() {
         ),
       );
       expect(extractor.calls.length, callsBefore + 1);
-
-      reporter.close();
     });
 
     test('live stream sends playback start ping without clamping to zero length', () async {
-      final extractor = _FakeWatchSessionExtractor()
-        ..handler = (videoId, _) async => _sampleSession(
+      final extractor = FakeWatchSessionExtractor.withSample()
+        ..handler = (videoId, _) async => sampleWatchSession(
               videoId: videoId,
               playbackUrl: 'https://s.youtube.com/api/stats/playback?ei=ei1&docid=$videoId',
               watchtimeUrl: 'https://s.youtube.com/api/stats/watchtime?ei=ei1&docid=$videoId',
@@ -543,6 +349,7 @@ void main() {
           return 204;
         },
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -561,13 +368,11 @@ void main() {
       expect(pings[0].path, '/api/stats/playback');
       expect(pings[1].path, '/api/stats/watchtime');
       expect(pings[1].queryParameters['et'], '10.0');
-
-      reporter.close();
     });
 
     test('rejects non-HTTPS or non-youtube.com tracking URLs without sending cookies', () async {
-      final extractor = _FakeWatchSessionExtractor()
-        ..handler = (videoId, _) async => _sampleSession(
+      final extractor = FakeWatchSessionExtractor.withSample()
+        ..handler = (videoId, _) async => sampleWatchSession(
               videoId: videoId,
               playbackUrl: 'http://s.youtube.com/api/stats/playback?ei=1',
               watchtimeUrl: 'https://evil.example.com/api/stats/watchtime?ei=1',
@@ -582,6 +387,7 @@ void main() {
         },
         onReported: () => reportedCount++,
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -598,17 +404,32 @@ void main() {
       expect(pings, isEmpty);
       expect(reportedCount, 0);
 
-      expect(WatchProgressReporter.isAllowedTrackingUri(Uri.parse('https://s.youtube.com/api/stats/playback')), isTrue);
-      expect(WatchProgressReporter.isAllowedTrackingUri(Uri.parse('https://youtube.com/api/stats/watchtime')), isTrue);
-      expect(WatchProgressReporter.isAllowedTrackingUri(Uri.parse('http://s.youtube.com/api/stats/playback')), isFalse);
-      expect(WatchProgressReporter.isAllowedTrackingUri(Uri.parse('https://notyoutube.com/api/stats/playback')), isFalse);
-      expect(WatchProgressReporter.isAllowedTrackingUri(Uri.parse('https://s.youtube.com:8443/api/stats/playback')), isFalse);
-
-      reporter.close();
+      expect(
+          WatchProgressReporter.isAllowedTrackingUri(
+              Uri.parse('https://s.youtube.com/api/stats/playback')),
+          isTrue);
+      expect(
+          WatchProgressReporter.isAllowedTrackingUri(
+              Uri.parse('https://youtube.com/api/stats/watchtime')),
+          isTrue);
+      expect(
+          WatchProgressReporter.isAllowedTrackingUri(
+              Uri.parse('http://s.youtube.com/api/stats/playback')),
+          isFalse);
+      expect(
+          WatchProgressReporter.isAllowedTrackingUri(
+              Uri.parse('https://notyoutube.com/api/stats/playback')),
+          isFalse);
+      expect(
+          WatchProgressReporter.isAllowedTrackingUri(
+              Uri.parse('https://s.youtube.com:8443/api/stats/playback')),
+          isFalse);
     });
 
-    test('ping transport exception on playback still attempts watchtime and evicts ended/exit session', () async {
-      final extractor = _FakeWatchSessionExtractor();
+    test(
+        'ping transport exception on playback still attempts watchtime and evicts ended/exit session',
+        () async {
+      final extractor = FakeWatchSessionExtractor.withSample();
       final attempted = <String>[];
       var reportedCount = 0;
       final reporter = WatchProgressReporter(
@@ -622,6 +443,7 @@ void main() {
         },
         onReported: () => reportedCount++,
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -651,16 +473,15 @@ void main() {
         ),
       );
       expect(extractor.calls.length, 2);
-
-      reporter.close();
     });
 
     test('exit with st == et when no session exists skips extraction', () async {
-      final extractor = _FakeWatchSessionExtractor();
+      final extractor = FakeWatchSessionExtractor.withSample();
       final reporter = WatchProgressReporter(
         extractor: extractor,
         pingTransport: (uri, headers) async => 204,
       );
+      addTearDown(reporter.close);
 
       await reporter.handleUpdate(
         const WatchProgressUpdate(
@@ -674,245 +495,196 @@ void main() {
         ),
       );
       expect(extractor.calls, isEmpty);
-      reporter.close();
-    });
-  });
-
-  group('ProcessWatchSessionExtractor', () {
-    test('resolvePythonExecutable parses script shebang and falls back to python3', () async {
-      final tempDir = await Directory.systemTemp.createTemp('myou_py_resolve_');
-      try {
-        final scriptFile = File('${tempDir.path}/yt-dlp')
-          ..writeAsStringSync('#!/usr/bin/python3.13\nimport sys\n');
-        expect(
-          ProcessWatchSessionExtractor.resolvePythonExecutable(ytdlpPath: scriptFile.path),
-          '/usr/bin/python3.13',
-        );
-
-        final envScript = File('${tempDir.path}/yt-dlp-env')
-          ..writeAsStringSync('#!/usr/bin/env python3\nimport sys\n');
-        expect(
-          ProcessWatchSessionExtractor.resolvePythonExecutable(ytdlpPath: envScript.path),
-          'python3',
-        );
-
-        final binaryFile = File('${tempDir.path}/yt-dlp-bin')
-          ..writeAsBytesSync([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]);
-        expect(
-          ProcessWatchSessionExtractor.resolvePythonExecutable(ytdlpPath: binaryFile.path),
-          'python3',
-        );
-
-        expect(
-          ProcessWatchSessionExtractor.resolvePythonExecutable(
-            pythonOverride: '/custom/python3',
-            ytdlpPath: scriptFile.path,
-          ),
-          '/custom/python3',
-        );
-      } finally {
-        await tempDir.delete(recursive: true);
-      }
     });
 
-    test('passes browser and videoId as positional CLI args and parses JSON output', () async {
-      String? capturedExe;
-      List<String>? capturedArgs;
-      final extractor = ProcessWatchSessionExtractor(
-        browser: 'chrome',
-        pythonOverride: '/usr/bin/python3.13',
-        ytdlpOverride: '/opt/myou/server/bin/yt-dlp',
-        processRunnerOverride: (exe, args) async {
-          capturedExe = exe;
-          capturedArgs = args;
-          return ProcessResult(
-            0,
-            0,
-            jsonEncode({
-              'playbackUrl': 'https://s.youtube.com/api/stats/playback?ei=abc&len=95',
-              'watchtimeUrl': 'https://s.youtube.com/api/stats/watchtime?ei=abc&len=95',
-              'cookieHeader': 'SID=xyz',
-              'userAgent': 'UA/1.0',
-              'cpn': 'abcdef0123456789',
-              'lengthSec': 95,
-            }),
-            '',
-          );
+    test('close() during in-flight extraction skips session storage and pings', () async {
+      final extractionStarted = Completer<void>();
+      final extractionGate = Completer<YouTubeWatchSession?>();
+      addTearDown(() {
+        if (!extractionGate.isCompleted) extractionGate.complete(null);
+      });
+      var pingCount = 0;
+      final extractor = FakeWatchSessionExtractor(
+        handler: (videoId, _) {
+          if (!extractionStarted.isCompleted) extractionStarted.complete();
+          return extractionGate.future;
+        },
+      );
+      final reporter = WatchProgressReporter(
+        extractor: extractor,
+        pingTransport: (uri, headers) async {
+          pingCount++;
+          return 204;
         },
       );
 
-      final session = await extractor.extractWatchSession('vid_123');
-      expect(capturedExe, '/usr/bin/python3.13');
-      expect(capturedArgs, isNotNull);
-      expect(capturedArgs!.length, 5);
-      expect(capturedArgs![0], '-c');
-      expect(capturedArgs![1].contains('vid_123'), isFalse);
-      expect(capturedArgs![2], 'chrome');
-      expect(capturedArgs![3], 'vid_123');
-      expect(capturedArgs![4], '/opt/myou/server/bin/yt-dlp');
+      final pending = reporter.handleUpdate(
+        const WatchProgressUpdate(
+          videoId: 'abc123',
+          sessionId: 's_close_race',
+          event: WatchProgressEvent.start,
+          st: 0,
+          et: 5,
+          positionSec: 5,
+          durationSec: 120,
+        ),
+      );
+      await extractionStarted.future;
+      reporter.close();
+      extractionGate.complete(sampleWatchSession(videoId: 'abc123'));
+      await pending;
 
-      expect(session, isNotNull);
-      expect(session!.videoId, 'vid_123');
-      expect(session.cookieHeader, 'SID=xyz');
-      expect(session.userAgent, 'UA/1.0');
-      expect(session.cpn, 'abcdef0123456789');
-      expect(session.lengthSec, 95);
+      expect(pingCount, 0);
+
+      // Subsequent updates after close() must also be ignored without re-extracting.
+      await reporter.handleUpdate(
+        const WatchProgressUpdate(
+          videoId: 'abc123',
+          sessionId: 's_close_race',
+          event: WatchProgressEvent.progress,
+          st: 5,
+          et: 15,
+          positionSec: 15,
+          durationSec: 120,
+        ),
+      );
+      expect(extractor.calls, ['abc123']);
+      expect(pingCount, 0);
     });
 
-    test('returns null cleanly on non-zero exit or malformed JSON without leaking cookies', () async {
-      final logs = <String>[];
-      final failExtractor = ProcessWatchSessionExtractor(
-        pythonOverride: 'python3',
-        logger: logs.add,
-        processRunnerOverride: (exe, args) async => ProcessResult(0, 1, '', 'cookie error'),
-      );
-      expect(await failExtractor.extractWatchSession('vid_1'), isNull);
+    test('close() does not close a caller-injected HttpClient', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.write('still-open');
+        await req.response.close();
+      });
 
-      final badJsonExtractor = ProcessWatchSessionExtractor(
-        pythonOverride: 'python3',
-        logger: logs.add,
-        processRunnerOverride: (exe, args) async => ProcessResult(0, 0, 'not-json SID=supersecret', ''),
+      final injected = HttpClient();
+      addTearDown(() => injected.close(force: true));
+      final reporter = WatchProgressReporter(
+        extractor: FakeWatchSessionExtractor(),
+        httpClient: injected,
       );
-      expect(await badJsonExtractor.extractWatchSession('vid_2'), isNull);
-      expect(logs.any((l) => l.contains('supersecret')), isFalse);
+      reporter.close();
+
+      // Caller-injected client must still be usable after reporter.close().
+      final req = await injected.getUrl(Uri.parse('http://127.0.0.1:${server.port}/ping'));
+      final resp = await req.close();
+      expect(await utf8.decodeStream(resp), 'still-open');
+    });
+
+    test('close() during in-flight playback ping skips watchtime ping and onReported', () async {
+      final pingStarted = Completer<void>();
+      final pingGate = Completer<int>();
+      addTearDown(() {
+        if (!pingGate.isCompleted) pingGate.complete(204);
+      });
+      final pingPaths = <String>[];
+      var reportedCount = 0;
+      final reporter = WatchProgressReporter(
+        extractor: FakeWatchSessionExtractor.withSample(),
+        onReported: () => reportedCount++,
+        pingTransport: (uri, headers) {
+          pingPaths.add(uri.path);
+          if (uri.path.contains('playback')) {
+            if (!pingStarted.isCompleted) pingStarted.complete();
+            return pingGate.future;
+          }
+          return Future<int>.value(204);
+        },
+      );
+
+      final pending = reporter.handleUpdate(
+        const WatchProgressUpdate(
+          videoId: 'abc123',
+          sessionId: 's_close_mid_ping',
+          event: WatchProgressEvent.start,
+          st: 0,
+          et: 5,
+          positionSec: 5,
+          durationSec: 120,
+        ),
+      );
+      await pingStarted.future;
+      reporter.close();
+      pingGate.complete(204);
+      await pending;
+
+      expect(pingPaths, ['/api/stats/playback']);
+      expect(reportedCount, 0);
+    });
+
+    test('caps concurrent extractWatchSession calls and drops updates when queue saturated',
+        () async {
+      var active = 0, maxActive = 0, totalCalls = 0;
+      final twoStarted = Completer<void>(), gate = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      final reporter = WatchProgressReporter(
+        maxSessions: 2,
+        maxConcurrentExtractions: 2,
+        extractor: FakeWatchSessionExtractor(handler: (_, __) async {
+          totalCalls++;
+          if (++active > maxActive) maxActive = active;
+          if (active == 2 && !twoStarted.isCompleted) twoStarted.complete();
+          await gate.future;
+          active--;
+          return null;
+        }),
+        pingTransport: (_, __) async => 204,
+      );
+      addTearDown(reporter.close);
+      final futures = [
+        for (var i = 0; i < 6; i++)
+          reporter.handleUpdate(WatchProgressUpdate(
+              videoId: 'v$i',
+              sessionId: 's$i',
+              event: WatchProgressEvent.start,
+              st: 0,
+              et: 5,
+              positionSec: 5)),
+      ];
+      await twoStarted.future;
+      expect(maxActive, 2);
+      gate.complete();
+      await Future.wait(futures);
+      expect(maxActive, 2);
+      expect(totalCalls, 4);
     });
   });
 
-  group('MyouProxyServer /api/watch-progress endpoint', () {
-    late _FakeYtDlpRunner fakeRunner;
-    late _FakeWatchSessionExtractor fakeExtractor;
-    late WatchProgressReporter reporter;
-    late MyouProxyServer server;
-    late Uri baseUri;
-
-    setUp(() async {
-      fakeRunner = _FakeYtDlpRunner();
-      fakeExtractor = _FakeWatchSessionExtractor();
-      reporter = WatchProgressReporter(
-        extractor: fakeExtractor,
-        pingTransport: (uri, headers) async => 204,
-      );
-      server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: fakeRunner,
-        watchProgressReporter: reporter,
-      );
-      // Wire invalidation only through MyouProxyServer's own behavior check below.
-      await server.start();
-      baseUri = Uri.parse('http://127.0.0.1:${server.boundHttpPort}');
-    });
-
-    tearDown(() async {
-      await server.stop();
-    });
-
-    test('OPTIONS includes POST in Access-Control-Allow-Methods', () async {
-      final resp = await _sendRequest('OPTIONS', baseUri.resolve('/api/watch-progress/abc123'));
-      expect(resp.status, HttpStatus.ok);
-      expect(resp.headers.value('access-control-allow-methods'), contains('POST'));
-    });
-
-    test('GET returns 405 Method Not Allowed with Allow header', () async {
-      final resp = await _sendRequest('GET', baseUri.resolve('/api/watch-progress/abc123'));
-      expect(resp.status, HttpStatus.methodNotAllowed);
-      expect(resp.headers.value('allow'), contains('POST'));
-    });
-
-    test('oversized body (> 8192 bytes) returns 413 and JSON array returns 400', () async {
-      final oversized = '{"sessionId":"s1","event":"start","pad":"${'x' * 9000}"}';
-      final resp413 = await _sendRequest(
-        'POST',
-        baseUri.resolve('/api/watch-progress/abc123'),
-        rawBody: oversized,
-      );
-      expect(resp413.status, HttpStatus.requestEntityTooLarge);
-
-      final resp400 = await _sendRequest(
-        'POST',
-        baseUri.resolve('/api/watch-progress/abc123'),
-        rawBody: '[1,2,3]',
-      );
-      expect(resp400.status, HttpStatus.badRequest);
-    });
-
-    test('invalid videoId or malformed/invalid JSON body returns 400', () async {
-      final badId = await _sendRequest(
-        'POST',
-        baseUri.resolve('/api/watch-progress/bad!id'),
-        jsonBody: {'sessionId': 's1', 'event': 'start', 'positionSec': 5},
-      );
-      expect(badId.status, HttpStatus.badRequest);
-
-      final badJson = await _sendRequest(
-        'POST',
-        baseUri.resolve('/api/watch-progress/abc123'),
-        rawBody: '{not json',
-      );
-      expect(badJson.status, HttpStatus.badRequest);
-
-      final badPayload = await _sendRequest(
-        'POST',
-        baseUri.resolve('/api/watch-progress/abc123'),
-        jsonBody: {'sessionId': 's1', 'event': 'bogus', 'positionSec': 5},
-      );
-      expect(badPayload.status, HttpStatus.badRequest);
-    });
-
-    test('valid POST returns 202 immediately while extractor is pending and invalidates recommendations cache', () async {
-      final pendingExtraction = Completer<YouTubeWatchSession?>();
-      final localExtractor = _FakeWatchSessionExtractor()
-        ..handler = (videoId, _) => pendingExtraction.future;
-      final localRunner = _FakeYtDlpRunner();
-      final localServer = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: localRunner,
-        watchSessionExtractorOverride: localExtractor,
-        watchPingTransportOverride: (uri, headers) async => 204,
-      );
-      await localServer.start();
-      final localBase = Uri.parse('http://127.0.0.1:${localServer.boundHttpPort}');
-
+  group('ProcessWatchSessionExtractor zipapp sys.path import', () {
+    test('extractorScript imports yt_dlp from zipapp passed as argv[3]', () async {
+      final tempDir = await Directory.systemTemp.createTemp('myou_zipapp_import_');
       try {
-        // Warm recommendations cache
-        final r1 = await _sendRequest('GET', localBase.resolve('/api/recommendations?limit=10'));
-        expect(r1.status, HttpStatus.ok);
-        expect(jsonDecode(r1.body)['cached'], isFalse);
-        final r2 = await _sendRequest('GET', localBase.resolve('/api/recommendations?limit=10'));
-        expect(jsonDecode(r2.body)['cached'], isTrue);
-        expect(localRunner.recommendationsCalls, 1);
+        final outPath = '${tempDir.path}/yt-dlp';
+        final buildScript = r'''
+import io, sys, zipfile
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, 'w') as zf:
+    zf.writestr('yt_dlp/__init__.py', "from yt_dlp.extractor.youtube._video import YoutubeIE\nclass YoutubeDL:\n    def __init__(self, opts): self.params = {}; self.cookiejar = self\n    def __enter__(self): return self\n    def __exit__(self, *a): pass\n    def extract_info(self, url, download=False): YoutubeIE()._mark_watched('v1', [{'playbackTracking': {'videostatsPlaybackUrl': {'baseUrl': 'https://s.youtube.com/api/stats/playback?len=60'}, 'videostatsWatchtimeUrl': {'baseUrl': 'https://s.youtube.com/api/stats/watchtime?len=60'}}}])\n    def add_cookie_header(self, req): pass\n")
+    zf.writestr('yt_dlp/extractor/__init__.py', ''); zf.writestr('yt_dlp/extractor/youtube/__init__.py', '')
+    zf.writestr('yt_dlp/extractor/youtube/_video.py', "class YoutubeIE:\n    def _mark_watched(self, vid, pr): pass\n")
+    zf.writestr('yt_dlp/utils/__init__.py', "def get_first(o, k, expected_type=None):\n    c = o[0]\n    for x in k: c = c[x]\n    return c\ndef url_or_none(v): return v\n")
+open(sys.argv[1], 'wb').write(b'#!/usr/bin/env python3\n' + buf.getvalue())
+''';
+        final buildRes = await Process.run('python3', ['-c', buildScript, outPath]);
+        expect(buildRes.exitCode, 0, reason: 'stderr: ${buildRes.stderr}');
 
-        // POST returns 202 immediately even though extraction is still blocked.
-        final postResp = await _sendRequest(
-          'POST',
-          localBase.resolve('/api/watch-progress/abc123'),
-          jsonBody: {
-            'sessionId': 's1',
-            'event': 'start',
-            'st': 0,
-            'et': 5,
-            'positionSec': 5,
-            'durationSec': 120,
-          },
+        final res = await Process.run(
+          'python3',
+          ['-c', ProcessWatchSessionExtractor.extractorScript, 'chrome', 'vid1', outPath],
         );
-        expect(postResp.status, HttpStatus.accepted);
-        final postJson = jsonDecode(postResp.body) as Map<String, dynamic>;
-        expect(postJson['status'], 'accepted');
-        expect(postJson['videoId'], 'abc123');
-        expect(postJson['event'], 'start');
-        expect(pendingExtraction.isCompleted, isFalse);
-
-        // Complete extraction and wait briefly for background ping + cache invalidation.
-        pendingExtraction.complete(_sampleSession(videoId: 'abc123'));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-
-        final r3 = await _sendRequest('GET', localBase.resolve('/api/recommendations?limit=10'));
-        expect(r3.status, HttpStatus.ok);
-        expect(jsonDecode(r3.body)['cached'], isFalse);
-        expect(localRunner.recommendationsCalls, 2);
+        expect(res.exitCode, 0, reason: 'stdout: ${res.stdout}\nstderr: ${res.stderr}');
+        final parsed = jsonDecode((res.stdout as String).trim()) as Map<String, dynamic>;
+        expect(parsed['playbackUrl'], contains('s.youtube.com/api/stats/playback'));
+        expect(parsed['watchtimeUrl'], contains('s.youtube.com/api/stats/watchtime'));
+        expect(parsed['lengthSec'], 60.0);
       } finally {
-        await localServer.stop();
+        await tempDir.delete(recursive: true);
       }
     });
   });

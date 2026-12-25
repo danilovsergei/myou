@@ -2,302 +2,82 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
-import 'package:myou_server/myou_proxy_server.dart';
-import 'package:myou_server/related_videos_fetcher.dart';
-import 'package:myou_server/ytdlp_runner.dart';
+import 'package:myou_server/innertube_auth.dart';
+import 'package:myou_server/innertube_client.dart';
+import 'package:myou_server/innertube_parsers.dart';
 import 'package:test/test.dart';
 
-class _StaticCookieProvider implements YouTubeCookieProvider {
-  final YouTubeCookieSnapshot? snapshot;
-  _StaticCookieProvider(this.snapshot);
+import 'test_helpers/fake_cookie_provider.dart';
+import 'test_helpers/innertube_fixtures.dart';
 
-  @override
-  Future<YouTubeCookieSnapshot?> getCookies() async => snapshot;
-}
-
-class _RefreshableCookieProvider implements RefreshableYouTubeCookieProvider {
-  YouTubeCookieSnapshot current;
-  final YouTubeCookieSnapshot? refreshed;
-  int getCalls = 0;
-  int refreshCalls = 0;
-  final List<YouTubeCookieSnapshot?> staleSeen = [];
-
-  _RefreshableCookieProvider({
-    required this.current,
-    this.refreshed,
-  });
-
-  @override
-  Future<YouTubeCookieSnapshot?> getCookies() async {
-    getCalls++;
-    return current;
-  }
-
-  @override
-  Future<YouTubeCookieSnapshot?> refreshCookies({YouTubeCookieSnapshot? staleSnapshot}) async {
-    refreshCalls++;
-    staleSeen.add(staleSnapshot);
-    final next = refreshed;
-    if (next != null) {
-      current = next;
-    }
-    return next;
-  }
-}
-
-class _DummyYtDlpRunner implements YtDlpRunner {
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({int limit = 30}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async =>
-      throw UnimplementedError();
-}
-
-Map<String, dynamic> _loggedInContext(String value) => {
-      'responseContext': {
-        'serviceTrackingParams': [
-          {
-            'service': 'GFEEDBACK',
-            'params': [
-              {'key': 'logged_in', 'value': value},
-            ],
-          },
-        ],
-      },
-    };
-
-Map<String, dynamic> _lockupVideoItem({
-  required String videoId,
-  required String title,
+Map<String, dynamic> _sectionBrowseResponse(
+  List<Map<String, dynamic>> items, {
+  required String loggedIn,
 }) =>
-    {
-      'lockupViewModel': {
-        'contentId': videoId,
-        'contentType': 'LOCKUP_CONTENT_TYPE_VIDEO',
-        'metadata': {
-          'lockupMetadataViewModel': {
-            'title': {'content': title},
-            'metadata': {
-              'contentMetadataViewModel': {
-                'metadataRows': [
-                  {
-                    'metadataParts': [
-                      {'text': {'content': 'Test Channel'}},
-                    ],
-                  },
-                ],
-              },
-            },
-          },
+    browseSectionResponse(
+      [
+        {
+          'itemSectionRenderer': {'contents': items},
         },
-        'contentImage': {
-          'thumbnailViewModel': {
-            'image': {
-              'sources': [
-                {'url': 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg'},
-              ],
-            },
-            'overlays': [
+      ],
+      loggedIn: loggedIn,
+    );
+
+Map<String, dynamic> _playlistVideosResponse(String videoId, {required String loggedIn}) =>
+    browseSectionResponse(
+      [
+        {
+          'itemSectionRenderer': {
+            'contents': [
               {
-                'thumbnailBottomOverlayViewModel': {
-                  'badges': [
-                    {
-                      'thumbnailBadgeViewModel': {
-                        'text': '4:20',
-                        'badgeStyle': 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT',
-                      },
-                    },
+                'playlistVideoListRenderer': {
+                  'contents': [
+                    playlistVideoItem(
+                      videoId: videoId,
+                      title: 'Saved Video',
+                      channel: 'Chan',
+                      lengthText: '3:00',
+                    ),
                   ],
                 },
               },
             ],
           },
         },
-      },
-    };
-
-Map<String, dynamic> _lockupPlaylistItem({
-  required String playlistId,
-  required String title,
-}) =>
-    {
-      'lockupViewModel': {
-        'contentId': playlistId,
-        'contentType': 'LOCKUP_CONTENT_TYPE_PLAYLIST',
-        'metadata': {
-          'lockupMetadataViewModel': {
-            'title': {'content': title},
-            'metadata': {
-              'contentMetadataViewModel': {
-                'metadataRows': [
-                  {
-                    'metadataParts': [
-                      {'text': {'content': 'Private'}},
-                    ],
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'contentImage': {
-          'collectionThumbnailViewModel': {
-            'primaryThumbnail': {
-              'thumbnailViewModel': {
-                'image': {
-                  'sources': [
-                    {'url': 'https://i.ytimg.com/vi/p1/hqdefault.jpg'},
-                  ],
-                },
-                'overlays': [
-                  {
-                    'thumbnailOverlayBadgeViewModel': {
-                      'thumbnailBadges': [
-                        {
-                          'thumbnailBadgeViewModel': {'text': '5 videos'},
-                        },
-                      ],
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-      },
-    };
-
-Map<String, dynamic> _gridBrowseResponse(List<dynamic> items, {required String loggedIn}) => {
-      ..._loggedInContext(loggedIn),
-      'contents': {
-        'twoColumnBrowseResultsRenderer': {
-          'tabs': [
-            {
-              'tabRenderer': {
-                'selected': true,
-                'content': {
-                  'richGridRenderer': {'contents': items},
-                },
-              },
-            },
-          ],
-        },
-      },
-    };
-
-Map<String, dynamic> _sectionBrowseResponse(List<dynamic> items, {required String loggedIn}) => {
-      ..._loggedInContext(loggedIn),
-      'contents': {
-        'twoColumnBrowseResultsRenderer': {
-          'tabs': [
-            {
-              'tabRenderer': {
-                'selected': true,
-                'content': {
-                  'sectionListRenderer': {
-                    'contents': [
-                      {
-                        'itemSectionRenderer': {'contents': items},
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-          ],
-        },
-      },
-    };
-
-Map<String, dynamic> _playlistVideosResponse(String videoId, {required String loggedIn}) => {
-      ..._loggedInContext(loggedIn),
-      'header': {
+      ],
+      loggedIn: loggedIn,
+      header: {
         'playlistHeaderRenderer': {
           'title': {'simpleText': 'Watch later'},
           'numVideosText': {'simpleText': '1 video'},
         },
       },
-      'contents': {
-        'twoColumnBrowseResultsRenderer': {
-          'tabs': [
-            {
-              'tabRenderer': {
-                'selected': true,
-                'content': {
-                  'sectionListRenderer': {
-                    'contents': [
-                      {
-                        'itemSectionRenderer': {
-                          'contents': [
-                            {
-                              'playlistVideoListRenderer': {
-                                'contents': [
-                                  {
-                                    'playlistVideoRenderer': {
-                                      'videoId': videoId,
-                                      'title': {
-                                        'runs': [
-                                          {'text': 'Saved Video'},
-                                        ],
-                                      },
-                                      'shortBylineText': {
-                                        'runs': [
-                                          {'text': 'Chan'},
-                                        ],
-                                      },
-                                      'lengthText': {'simpleText': '3:00'},
-                                    },
-                                  },
-                                ],
-                              },
-                            },
-                          ],
-                        },
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-          ],
-        },
-      },
-    };
-
-Future<Map<String, dynamic>> _getJson(Uri uri) async {
-  final client = HttpClient();
-  try {
-    final req = await client.getUrl(uri);
-    final resp = await req.close();
-    final body = await utf8.decodeStream(resp);
-    return {'status': resp.statusCode, 'body': jsonDecode(body)};
-  } finally {
-    client.close(force: true);
-  }
-}
+    );
 
 void main() {
-  group('InnertubeRelatedVideosFetcher.isUnauthenticatedResponse', () {
+  group('InnertubeParsers.isUnauthenticatedResponse', () {
     test('returns true when logged_in is 0', () {
       expect(
-        InnertubeRelatedVideosFetcher.isUnauthenticatedResponse(_loggedInContext('0')),
+        InnertubeParsers.isUnauthenticatedResponse(
+          loggedInResponseContext('0', service: 'GFEEDBACK'),
+        ),
         isTrue,
       );
     });
 
     test('returns false when logged_in is 1', () {
       expect(
-        InnertubeRelatedVideosFetcher.isUnauthenticatedResponse(_loggedInContext('1')),
+        InnertubeParsers.isUnauthenticatedResponse(
+          loggedInResponseContext('1', service: 'GFEEDBACK'),
+        ),
         isFalse,
       );
     });
 
     test('returns false when responseContext or logged_in is absent', () {
-      expect(InnertubeRelatedVideosFetcher.isUnauthenticatedResponse({}), isFalse);
+      expect(InnertubeParsers.isUnauthenticatedResponse({}), isFalse);
       expect(
-        InnertubeRelatedVideosFetcher.isUnauthenticatedResponse({
+        InnertubeParsers.isUnauthenticatedResponse({
           'responseContext': {
             'serviceTrackingParams': [
               {
@@ -315,7 +95,7 @@ void main() {
 
     test('returns false when logged_in has both 0 and 1 across services', () {
       expect(
-        InnertubeRelatedVideosFetcher.isUnauthenticatedResponse({
+        InnertubeParsers.isUnauthenticatedResponse({
           'responseContext': {
             'serviceTrackingParams': [
               {
@@ -340,7 +120,7 @@ void main() {
     test('returns false when logged_in value is null, empty, or unexpected', () {
       for (final val in [null, '', 'unknown']) {
         expect(
-          InnertubeRelatedVideosFetcher.isUnauthenticatedResponse({
+          InnertubeParsers.isUnauthenticatedResponse({
             'responseContext': {
               'serviceTrackingParams': [
                 {
@@ -360,11 +140,12 @@ void main() {
   });
 
   group('ProcessYouTubeCookieProvider.refreshCookies', () {
-    test('forces re-extraction when staleSnapshot matches cached snapshot and bypasses TTL', () async {
+    test('forces re-extraction when staleSnapshot matches cached snapshot and bypasses TTL',
+        () async {
       var calls = 0;
       final provider = ProcessYouTubeCookieProvider(
         ttl: const Duration(minutes: 15),
-        processRunnerOverride: (exe, args) async {
+        processRunner: (exe, args) async {
           calls++;
           return ProcessResult(
             1,
@@ -402,7 +183,7 @@ void main() {
       var calls = 0;
       final provider = ProcessYouTubeCookieProvider(
         failureCooldown: const Duration(minutes: 5),
-        processRunnerOverride: (exe, args) async {
+        processRunner: (exe, args) async {
           calls++;
           if (calls == 1) {
             return ProcessResult(1, 1, '', 'temporary error');
@@ -430,10 +211,16 @@ void main() {
 
     test('coalesces concurrent refreshCookies calls into one extraction', () async {
       var calls = 0;
+      final refreshEntered = Completer<void>();
       final completer = Completer<ProcessResult>();
+      addTearDown(() {
+        if (!completer.isCompleted) {
+          completer.complete(ProcessResult(1, 0, '{}', ''));
+        }
+      });
       final provider = ProcessYouTubeCookieProvider(
         ttl: const Duration(minutes: 15),
-        processRunnerOverride: (exe, args) async {
+        processRunner: (exe, args) async {
           calls++;
           if (calls == 1) {
             return ProcessResult(
@@ -443,6 +230,7 @@ void main() {
               '',
             );
           }
+          if (!refreshEntered.isCompleted) refreshEntered.complete();
           return completer.future;
         },
       );
@@ -452,7 +240,8 @@ void main() {
 
       final r1 = provider.refreshCookies(staleSnapshot: s1);
       final r2 = provider.refreshCookies(staleSnapshot: s1);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await refreshEntered.future;
+      await pumpEventQueue();
       completer.complete(
         ProcessResult(
           1,
@@ -466,19 +255,95 @@ void main() {
       expect(results[0]?.cookieHeader, 'SID=new');
       expect(results[1]?.cookieHeader, 'SID=new');
     });
+
+    Future<
+        ({
+          ProcessYouTubeCookieProvider provider,
+          Future<YouTubeCookieSnapshot?> staleFetch,
+          Completer<ProcessResult> staleCompleter,
+          int Function() calls,
+        })> startStaleCookieFetch(String freshSid) async {
+      var calls = 0;
+      final staleEntered = Completer<void>();
+      final staleCompleter = Completer<ProcessResult>();
+      addTearDown(() {
+        if (!staleCompleter.isCompleted) {
+          staleCompleter.complete(ProcessResult(1, 1, '', 'cleanup'));
+        }
+      });
+      final provider = ProcessYouTubeCookieProvider(
+        ttl: const Duration(minutes: 15),
+        failureCooldown: const Duration(minutes: 5),
+        processRunner: (exe, args) async {
+          calls++;
+          if (calls == 1) {
+            if (!staleEntered.isCompleted) staleEntered.complete();
+            return staleCompleter.future;
+          }
+          return ProcessResult(
+            1,
+            0,
+            jsonEncode(
+                {'cookieHeader': 'SID=$freshSid', 'sapisid': 's_$freshSid', 'userAgent': 'UA'}),
+            '',
+          );
+        },
+      );
+      final staleFetch = provider.getCookies();
+      await staleEntered.future;
+      await pumpEventQueue();
+      return (
+        provider: provider,
+        staleFetch: staleFetch,
+        staleCompleter: staleCompleter,
+        calls: () => calls,
+      );
+    }
+
+    test('stale failed getCookies completion cannot arm cooldown or disturb refresh', () async {
+      final ctx = await startStaleCookieFetch('fresh');
+      final refreshed = await ctx.provider.refreshCookies();
+      expect(refreshed?.cookieHeader, 'SID=fresh');
+      expect(ctx.calls(), 2);
+
+      ctx.staleCompleter.complete(ProcessResult(1, 1, '', 'stale failure'));
+      expect(await ctx.staleFetch, isNull);
+      expect((await ctx.provider.getCookies())?.cookieHeader, 'SID=fresh');
+      expect(ctx.calls(), 2);
+    });
+
+    test('stale succeeded getCookies completion cannot overwrite newer refresh', () async {
+      final ctx = await startStaleCookieFetch('newer');
+      final newer = await ctx.provider.refreshCookies();
+      expect(newer?.cookieHeader, 'SID=newer');
+
+      ctx.staleCompleter.complete(
+        ProcessResult(
+          1,
+          0,
+          jsonEncode({'cookieHeader': 'SID=stale', 'sapisid': 's_old', 'userAgent': 'UA'}),
+          '',
+        ),
+      );
+      expect((await ctx.staleFetch)?.cookieHeader, 'SID=stale');
+      expect((await ctx.provider.getCookies())?.cookieHeader, 'SID=newer');
+      expect(ctx.calls(), 2);
+    });
   });
 
-  group('InnertubeRelatedVideosFetcher automatic cookie refresh', () {
-    test('refreshes cookies and retries once on logged_in=0 for subscriptions, history, and recommendations', () async {
+  group('InnertubeClient automatic cookie refresh', () {
+    test(
+        'refreshes cookies and retries once on logged_in=0 for subscriptions, history, and recommendations',
+        () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
       final newSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=new', sapisid: 'new_sap');
 
       for (final mode in ['subs', 'history', 'recs']) {
-        final provider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+        final provider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
         final seenCookies = <String?>[];
-        final fetcher = InnertubeRelatedVideosFetcher(
+        final fetcher = InnertubeClient(
           cookieProvider: provider,
-          transportOverride: (uri, headers, body) async {
+          transport: (uri, headers, body) async {
             seenCookies.add(headers['Cookie']);
             if (headers['Cookie'] == 'SID=old') {
               return (
@@ -486,7 +351,7 @@ void main() {
                 body: jsonEncode(
                   mode == 'history'
                       ? _sectionBrowseResponse(const [], loggedIn: '0')
-                      : _gridBrowseResponse(const [], loggedIn: '0'),
+                      : browseGridResponse(const [], loggedIn: '0'),
                 ),
               );
             }
@@ -495,14 +360,28 @@ void main() {
               body: jsonEncode(
                 mode == 'history'
                     ? _sectionBrowseResponse(
-                        [_lockupVideoItem(videoId: 'v_$mode', title: 'Fresh $mode')],
+                        [
+                          lockupVideoItem(
+                              videoId: 'v_$mode',
+                              title: 'Fresh $mode',
+                              channel: 'Test Channel',
+                              duration: '4:20',
+                              badgeStyle: 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT',
+                              includeChannelBrowseEndpoint: false)
+                        ],
                         loggedIn: '1',
                       )
-                    : _gridBrowseResponse(
+                    : browseGridResponse(
                         [
                           {
                             'richItemRenderer': {
-                              'content': _lockupVideoItem(videoId: 'v_$mode', title: 'Fresh $mode'),
+                              'content': lockupVideoItem(
+                                  videoId: 'v_$mode',
+                                  title: 'Fresh $mode',
+                                  channel: 'Test Channel',
+                                  duration: '4:20',
+                                  badgeStyle: 'THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT',
+                                  includeChannelBrowseEndpoint: false),
                             },
                           },
                         ],
@@ -512,11 +391,12 @@ void main() {
             );
           },
         );
+        addTearDown(fetcher.close);
 
         final videos = switch (mode) {
-          'subs' => await fetcher.fetchSubscriptions(limit: 10),
-          'history' => await fetcher.fetchHistory(limit: 10),
-          _ => await fetcher.fetchRecommendations(limit: 10),
+          'subs' => await fetcher.browse.fetchSubscriptions(limit: 10),
+          'history' => await fetcher.browse.fetchHistory(limit: 10),
+          _ => await fetcher.browse.fetchRecommendations(limit: 10),
         };
 
         expect(videos.map((v) => v.id).toList(), ['v_$mode'], reason: mode);
@@ -526,26 +406,39 @@ void main() {
       }
     });
 
-    test('refreshes cookies and retries once on HTTP 401 for playlists and playlist videos', () async {
+    test('refreshes cookies and retries once on HTTP 401 for playlists and playlist videos',
+        () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
       final newSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=new', sapisid: 'new_sap');
 
       // Playlists
-      final plProvider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
-      final plFetcher = InnertubeRelatedVideosFetcher(
+      final plProvider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+      final plFetcher = InnertubeClient(
         cookieProvider: plProvider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           if (headers['Cookie'] == 'SID=old') {
             return (statusCode: 401, body: '{}');
           }
           return (
             statusCode: 200,
             body: jsonEncode(
-              _gridBrowseResponse(
+              browseGridResponse(
                 [
                   {
                     'richItemRenderer': {
-                      'content': _lockupPlaylistItem(playlistId: 'WL', title: 'Watch later'),
+                      'content': lockupPlaylistItem(
+                          playlistId: 'WL',
+                          title: 'Watch later',
+                          countText: '5 videos',
+                          metadataRows: const [
+                            {
+                              'metadataParts': [
+                                {
+                                  'text': {'content': 'Private'}
+                                }
+                              ]
+                            }
+                          ]),
                     },
                   },
                 ],
@@ -555,15 +448,16 @@ void main() {
           );
         },
       );
-      final playlists = await plFetcher.fetchPlaylists(limit: 10);
+      addTearDown(plFetcher.close);
+      final playlists = await plFetcher.browse.fetchPlaylists(limit: 10);
       expect(playlists.map((p) => p.id).toList(), ['WL']);
       expect(plProvider.refreshCalls, 1);
 
       // Playlist videos
-      final pvProvider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
-      final pvFetcher = InnertubeRelatedVideosFetcher(
+      final pvProvider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+      final pvFetcher = InnertubeClient(
         cookieProvider: pvProvider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           if (headers['Cookie'] == 'SID=old') {
             return (statusCode: 401, body: '{}');
           }
@@ -573,7 +467,8 @@ void main() {
           );
         },
       );
-      final pvData = await pvFetcher.fetchPlaylistVideos('WL', limit: 10);
+      addTearDown(pvFetcher.close);
+      final pvData = await pvFetcher.browse.fetchPlaylistVideos('WL', limit: 10);
       expect(pvData.videos.map((v) => v.id).toList(), ['pv1']);
       expect(pvProvider.refreshCalls, 1);
     });
@@ -581,18 +476,22 @@ void main() {
     test('stops after one retry and throws StateError on persistent logged_in=0', () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
       final newSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=new', sapisid: 'new_sap');
-      final provider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+      final provider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
       var httpCalls = 0;
 
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           httpCalls++;
-          return (statusCode: 200, body: jsonEncode(_gridBrowseResponse(const [], loggedIn: '0')));
+          return (statusCode: 200, body: jsonEncode(browseGridResponse(const [], loggedIn: '0')));
         },
       );
+      addTearDown(fetcher.close);
 
-      await expectLater(fetcher.fetchSubscriptions(limit: 10), throwsA(isA<StateError>()));
+      await expectLater(
+        () => fetcher.browse.fetchSubscriptions(limit: 10),
+        throwsA(isA<StateError>()),
+      );
       expect(httpCalls, 2);
       expect(provider.refreshCalls, 1);
     });
@@ -600,53 +499,73 @@ void main() {
     test('stops after one retry and throws HttpException on persistent HTTP 401', () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
       final newSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=new', sapisid: 'new_sap');
-      final provider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+      final provider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
       var httpCalls = 0;
 
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           httpCalls++;
           return (statusCode: 401, body: '{}');
         },
       );
+      addTearDown(fetcher.close);
 
-      await expectLater(fetcher.fetchPlaylists(limit: 10), throwsA(isA<HttpException>()));
+      await expectLater(
+        () => fetcher.browse.fetchPlaylists(limit: 10),
+        throwsA(isA<HttpException>()),
+      );
       expect(httpCalls, 2);
       expect(provider.refreshCalls, 1);
     });
 
     test('throws StateError on logged_in=0 when provider is not refreshable', () async {
-      final provider = _StaticCookieProvider(
+      final provider = FakeCookieProvider(
         YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'sap'),
       );
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async =>
+        transport: (uri, headers, body) async =>
             (statusCode: 200, body: jsonEncode(_sectionBrowseResponse(const [], loggedIn: '0'))),
       );
+      addTearDown(fetcher.close);
 
-      await expectLater(fetcher.fetchHistory(limit: 10), throwsA(isA<StateError>()));
+      await expectLater(
+        () => fetcher.browse.fetchHistory(limit: 10),
+        throwsA(isA<StateError>()),
+      );
     });
 
     test('refreshes cookies and retries once on HTTP 403', () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
       final newSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=new', sapisid: 'new_sap');
-      final provider = _RefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final provider = FakeRefreshableCookieProvider(current: oldSnap, refreshed: newSnap);
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           if (headers['Cookie'] == 'SID=old') {
             return (statusCode: 403, body: '{}');
           }
           return (
             statusCode: 200,
             body: jsonEncode(
-              _gridBrowseResponse(
+              browseGridResponse(
                 [
                   {
                     'richItemRenderer': {
-                      'content': _lockupPlaylistItem(playlistId: 'WL', title: 'Watch later'),
+                      'content': lockupPlaylistItem(
+                          playlistId: 'WL',
+                          title: 'Watch later',
+                          countText: '5 videos',
+                          metadataRows: const [
+                            {
+                              'metadataParts': [
+                                {
+                                  'text': {'content': 'Private'}
+                                }
+                              ]
+                            }
+                          ]),
                     },
                   },
                 ],
@@ -656,214 +575,54 @@ void main() {
           );
         },
       );
+      addTearDown(fetcher.close);
 
-      final playlists = await fetcher.fetchPlaylists(limit: 10);
+      final playlists = await fetcher.browse.fetchPlaylists(limit: 10);
       expect(playlists.map((p) => p.id).toList(), ['WL']);
       expect(provider.refreshCalls, 1);
     });
 
     test('skips retry and throws original error when refreshCookies returns null', () async {
       final oldSnap = YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'old_sap');
-      final provider = _RefreshableCookieProvider(current: oldSnap, refreshed: null);
+      final provider = FakeRefreshableCookieProvider(
+          preserveCurrentWhenRefreshedNull: true, current: oldSnap, refreshed: null);
       var httpCalls = 0;
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           httpCalls++;
-          return (statusCode: 200, body: jsonEncode(_gridBrowseResponse(const [], loggedIn: '0')));
+          return (statusCode: 200, body: jsonEncode(browseGridResponse(const [], loggedIn: '0')));
         },
       );
+      addTearDown(fetcher.close);
 
-      await expectLater(fetcher.fetchSubscriptions(limit: 10), throwsA(isA<StateError>()));
+      await expectLater(
+        () => fetcher.browse.fetchSubscriptions(limit: 10),
+        throwsA(isA<StateError>()),
+      );
       expect(httpCalls, 1);
       expect(provider.refreshCalls, 1);
     });
 
     test('throws HttpException without retry on HTTP 401 for non-refreshable provider', () async {
-      final provider = _StaticCookieProvider(
+      final provider = FakeCookieProvider(
         YouTubeCookieSnapshot(cookieHeader: 'SID=old', sapisid: 'sap'),
       );
       var httpCalls = 0;
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: provider,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           httpCalls++;
           return (statusCode: 401, body: '{}');
         },
       );
+      addTearDown(fetcher.close);
 
-      await expectLater(fetcher.fetchPlaylists(limit: 10), throwsA(isA<HttpException>()));
+      await expectLater(
+        () => fetcher.browse.fetchPlaylists(limit: 10),
+        throwsA(isA<HttpException>()),
+      );
       expect(httpCalls, 1);
-    });
-  });
-
-  group('MyouProxyServer empty browse cache avoidance', () {
-    test('does not cache empty browse responses but caches non-empty ones', () async {
-      var subCalls = 0;
-      var histCalls = 0;
-      var plCalls = 0;
-      var pvCalls = 0;
-
-      const sampleVideo = RecommendedVideo(
-        id: 'v1',
-        title: 'Fresh Video',
-        channel: 'Chan',
-        thumbnailUrl: '',
-        durationSeconds: 60,
-        durationText: '1:00',
-      );
-      const samplePlaylist = PlaylistSummary(
-        id: 'WL',
-        title: 'Watch later',
-        subtitle: 'Private',
-      );
-
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _DummyYtDlpRunner(),
-        subscriptionsFetcher: ({required int limit}) async =>
-            ++subCalls == 1 ? const [] : const [sampleVideo],
-        historyFetcher: ({required int limit}) async =>
-            ++histCalls == 1 ? const [] : const [sampleVideo],
-        playlistsFetcher: ({required int limit}) async =>
-            ++plCalls == 1 ? const [] : const [samplePlaylist],
-        playlistVideosFetcher: (playlistId, {required int limit}) async => PlaylistVideosData(
-          playlistId: playlistId,
-          title: 'Watch later',
-          videos: ++pvCalls == 1 ? const [] : const [sampleVideo],
-        ),
-      );
-      await server.start();
-      addTearDown(server.stop);
-      final base = 'http://127.0.0.1:${server.boundHttpPort}';
-
-      // Subscriptions: empty is NOT cached, non-empty IS cached.
-      final subEmpty = await _getJson(Uri.parse('$base/api/subscriptions?limit=10'));
-      final subFresh = await _getJson(Uri.parse('$base/api/subscriptions?limit=10'));
-      final subCached = await _getJson(Uri.parse('$base/api/subscriptions?limit=10'));
-      expect(subEmpty['status'], 200);
-      expect(subEmpty['body']['videos'], isEmpty);
-      expect(subFresh['status'], 200);
-      expect(subFresh['body']['videos'], hasLength(1));
-      expect(subCached['status'], 200);
-      expect(subCached['body']['cached'], isTrue);
-      expect(subCalls, 2);
-
-      // History
-      final histEmpty = await _getJson(Uri.parse('$base/api/history?limit=10'));
-      final histFresh = await _getJson(Uri.parse('$base/api/history?limit=10'));
-      final histCached = await _getJson(Uri.parse('$base/api/history?limit=10'));
-      expect(histEmpty['status'], 200);
-      expect(histEmpty['body']['videos'], isEmpty);
-      expect(histFresh['status'], 200);
-      expect(histFresh['body']['videos'], hasLength(1));
-      expect(histCached['status'], 200);
-      expect(histCached['body']['cached'], isTrue);
-      expect(histCalls, 2);
-
-      // Playlists
-      final plEmpty = await _getJson(Uri.parse('$base/api/playlists?limit=10'));
-      final plFresh = await _getJson(Uri.parse('$base/api/playlists?limit=10'));
-      final plCached = await _getJson(Uri.parse('$base/api/playlists?limit=10'));
-      expect(plEmpty['status'], 200);
-      expect(plEmpty['body']['playlists'], isEmpty);
-      expect(plFresh['status'], 200);
-      expect(plFresh['body']['playlists'], hasLength(1));
-      expect(plCached['status'], 200);
-      expect(plCached['body']['cached'], isTrue);
-      expect(plCalls, 2);
-
-      // Playlist videos
-      final pvEmpty = await _getJson(Uri.parse('$base/api/playlists/WL/videos?limit=10'));
-      final pvFresh = await _getJson(Uri.parse('$base/api/playlists/WL/videos?limit=10'));
-      final pvCached = await _getJson(Uri.parse('$base/api/playlists/WL/videos?limit=10'));
-      expect(pvEmpty['status'], 200);
-      expect(pvEmpty['body']['videos'], isEmpty);
-      expect(pvFresh['status'], 200);
-      expect(pvFresh['body']['videos'], hasLength(1));
-      expect(pvCached['status'], 200);
-      expect(pvCalls, 2);
-    });
-
-    test('returns 502 Bad Gateway when a browse fetcher throws HttpException', () async {
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _DummyYtDlpRunner(),
-        subscriptionsFetcher: ({required int limit}) async =>
-            throw const HttpException('Innertube /browse (FEsubscriptions) HTTP 429 (page=0)'),
-        playlistsFetcher: ({required int limit}) async =>
-            throw const HttpException('Innertube /browse (FEplaylist_aggregation) HTTP 401 (page=0)'),
-      );
-      await server.start();
-      addTearDown(server.stop);
-      final base = 'http://127.0.0.1:${server.boundHttpPort}';
-
-      final subResp = await _getJson(Uri.parse('$base/api/subscriptions?limit=10'));
-      expect(subResp['status'], HttpStatus.badGateway);
-      expect(subResp['body']['error'], contains('HTTP 429'));
-
-      final plResp = await _getJson(Uri.parse('$base/api/playlists?limit=10'));
-      expect(plResp['status'], HttpStatus.badGateway);
-      expect(plResp['body']['error'], contains('HTTP 401'));
-    });
-
-    test('excludes standalone videoRenderer Shorts with reelWatchEndpoint from browse feeds', () {
-      final shortVr = {
-        'videoRenderer': {
-          'videoId': 'short_vr',
-          'title': {
-            'runs': [
-              {'text': 'Standalone Short'},
-            ],
-          },
-          'ownerText': {
-            'runs': [
-              {'text': 'Chan'},
-            ],
-          },
-          'lengthText': {'simpleText': '0:45'},
-          'navigationEndpoint': {
-            'reelWatchEndpoint': {'videoId': 'short_vr'},
-          },
-        },
-      };
-      final regularVr = {
-        'videoRenderer': {
-          'videoId': 'regular_vr',
-          'title': {
-            'runs': [
-              {'text': 'Regular Video'},
-            ],
-          },
-          'ownerText': {
-            'runs': [
-              {'text': 'Chan'},
-            ],
-          },
-          'lengthText': {'simpleText': '8:10'},
-          'navigationEndpoint': {
-            'watchEndpoint': {'videoId': 'regular_vr'},
-          },
-        },
-      };
-
-      final recParsed = InnertubeRelatedVideosFetcher.parseBrowseRecommendationsResponse(
-        _gridBrowseResponse(
-          [
-            {'richItemRenderer': {'content': shortVr}},
-            {'richItemRenderer': {'content': regularVr}},
-          ],
-          loggedIn: '1',
-        ),
-      );
-      expect(recParsed.videos.map((v) => v.id).toList(), ['regular_vr']);
-
-      final histParsed = InnertubeRelatedVideosFetcher.parseBrowseHistoryResponse(
-        _sectionBrowseResponse([shortVr, regularVr], loggedIn: '1'),
-      );
-      expect(histParsed.videos.map((v) => v.id).toList(), ['regular_vr']);
     });
   });
 }

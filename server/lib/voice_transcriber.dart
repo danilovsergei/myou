@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'http_client_utils.dart';
+
 class VoiceTranscribeException implements Exception {
   final int statusCode;
   final String message;
@@ -40,6 +42,7 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
   static const Duration defaultTimeout = Duration(seconds: 20);
   static const int maxCustomVocabularyTerms = 1000;
   static const int _maxVocabularyTermLength = 100;
+  static const int _maxResponseBytes = 1 * 1024 * 1024;
   static final RegExp _whitespaceRegex = RegExp(r'\s+');
 
   /// Normalizes, deduplicates case-insensitively, drops overly short/long entries,
@@ -79,10 +82,27 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
     void Function(String)? logger,
   })  : _apiKey = apiKey.trim(),
         model = (model != null && model.trim().isNotEmpty) ? model.trim() : defaultModel,
-        baseUrl = _stripTrailingSlash(
+        baseUrl = _validateBaseUrl(
           (baseUrl != null && baseUrl.trim().isNotEmpty) ? baseUrl.trim() : defaultBaseUrl,
         ),
-        _logger = logger ?? print;
+        _logger = logger ?? _defaultLogger;
+
+  static void _defaultLogger(String message) => stderr.writeln(message);
+
+  static String _validateBaseUrl(String raw) {
+    final stripped = _stripTrailingSlash(raw);
+    final uri = Uri.tryParse(stripped);
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      throw ArgumentError.value(
+          raw, 'baseUrl', 'must be an HTTP(S) base URL without query/fragment');
+    }
+    return stripped;
+  }
 
   static String _stripTrailingSlash(String url) {
     var result = url;
@@ -143,28 +163,37 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
     );
   }
 
-  Duration _remainingUntil(DateTime deadline) {
-    final left = deadline.difference(DateTime.now());
-    if (left <= Duration.zero) {
-      throw TimeoutException('Gemini voice transcription timed out');
-    }
-    return left;
-  }
-
   Future<({int statusCode, String body})> _postJson(
     Uri uri,
     String payload, {
     required DateTime deadline,
   }) async {
     final encodedBody = utf8.encode(payload);
-    final req = await _httpClient.postUrl(uri).timeout(_remainingUntil(deadline));
-    req.headers.contentType = ContentType.json;
-    req.headers.set('x-goog-api-key', _apiKey);
-    req.contentLength = encodedBody.length;
-    req.add(encodedBody);
-
-    final resp = await req.close().timeout(_remainingUntil(deadline));
-    final body = await utf8.decodeStream(resp).timeout(_remainingUntil(deadline));
+    final resp = await sendHttpRequestWithTimeout(
+      _httpClient,
+      'POST',
+      uri,
+      timeout: remainingUntil(
+        deadline,
+        message: 'Gemini voice transcription timed out',
+        totalTimeout: timeout,
+      ),
+      timeoutMessage: 'Gemini voice transcription timed out',
+      configure: (req) {
+        req.followRedirects = false;
+        req.headers.contentType = ContentType.json;
+        req.headers.set('x-goog-api-key', _apiKey);
+        req.contentLength = encodedBody.length;
+        req.add(encodedBody);
+      },
+    );
+    final body = await readUtf8StreamWithTimeout(
+      resp,
+      timeout,
+      deadline: deadline,
+      timeoutMessage: 'Gemini voice transcription timed out',
+      maxBytes: _maxResponseBytes,
+    );
     return (statusCode: resp.statusCode, body: body);
   }
 
@@ -178,15 +207,10 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
         HttpStatus.badGateway,
         'Gemini voice transcription timed out.',
       );
-    } on SocketException catch (e) {
+    } on IOException catch (e) {
       throw VoiceTranscribeException(
         HttpStatus.badGateway,
-        _redactSecret('Gemini voice transcription network error: ${e.message}'),
-      );
-    } on HttpException catch (e) {
-      throw VoiceTranscribeException(
-        HttpStatus.badGateway,
-        _redactSecret('Gemini voice transcription HTTP error: ${e.message}'),
+        _redactSecret('Gemini voice transcription network error: $e'),
       );
     } on FormatException {
       throw const VoiceTranscribeException(
@@ -319,7 +343,11 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
       if (outputs is List) {
         for (final item in outputs) {
           if (item is Map && item['text'] is String) {
-            buffer.write(item['text'] as String);
+            final text = (item['text'] as String).trim();
+            if (text.isNotEmpty) {
+              if (buffer.isNotEmpty) buffer.write(' ');
+              buffer.write(text);
+            }
           }
         }
       }
@@ -350,12 +378,14 @@ class GeminiVoiceTranscriber implements VocabularyAwareVoiceTranscriber {
   }
 
   String _normalizeTranscript(String raw) {
-    var cleaned = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    var cleaned = raw.replaceAll(_whitespaceRegex, ' ').trim();
     if (cleaned.length >= 2) {
       final first = cleaned[0];
       final last = cleaned[cleaned.length - 1];
-      if ((first == '"' && last == '"') || (first == "'" && last == "'")) {
-        cleaned = cleaned.substring(1, cleaned.length - 1).trim();
+      final inner = cleaned.substring(1, cleaned.length - 1);
+      if (((first == '"' && last == '"') || (first == "'" && last == "'")) &&
+          !inner.contains(first)) {
+        cleaned = inner.trim();
       }
     }
     return cleaned;

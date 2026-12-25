@@ -1,20 +1,18 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import '../ui/feed_formatters.dart';
 import '../ui/app_theme.dart';
 import '../ui/linkified_text.dart';
 import '../ui/related_videos_widgets.dart';
 import '../ui/video_chapters_widgets.dart';
+import 'player_controller.dart';
 
 class PlayerPortraitLikePill extends StatelessWidget {
   final VideoLikeInfo likeInfo;
   final ValueChanged<VideoLikeStatus> onToggle;
 
-  const PlayerPortraitLikePill({
-    super.key,
-    required this.likeInfo,
-    required this.onToggle,
-  });
+  const PlayerPortraitLikePill({super.key, required this.likeInfo, required this.onToggle});
 
   @override
   Widget build(BuildContext context) {
@@ -27,7 +25,7 @@ class PlayerPortraitLikePill extends StatelessWidget {
         Container(
           key: const Key('portrait_like_dislike_pill'),
           decoration: BoxDecoration(
-            color: AppColors.surfaceCard,
+            color: AppColors.surfaceBg,
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.white12),
           ),
@@ -99,54 +97,28 @@ class PlayerPortraitLikePill extends StatelessWidget {
 }
 
 class PlayerPortraitDetailsPanel extends StatelessWidget {
-  final String title;
-  final String channel;
-  final String channelId;
-  final String uploadDate;
-  final String description;
-  final bool loading;
-  final VideoLikeInfo likeInfo;
-  final List<VideoChapter> chapters;
-  final int activeChapterIndex;
-  final List<RecommendedVideo> relatedVideos;
-  final bool relatedLoading;
-  final String? relatedError;
+  final PlayerController controller;
   final VoidCallback onOpenAuthorChannel;
   final VoidCallback onShare;
-  final ValueChanged<VideoLikeStatus> onToggleLike;
-  final ValueChanged<VideoChapter> onSelectChapter;
   final ValueChanged<String> onTapDescriptionLink;
-  final VoidCallback onRetryRelated;
   final ValueChanged<RecommendedVideo> onSelectRelatedVideo;
 
   const PlayerPortraitDetailsPanel({
     super.key,
-    required this.title,
-    required this.channel,
-    required this.channelId,
-    required this.uploadDate,
-    required this.description,
-    required this.loading,
-    required this.likeInfo,
-    required this.chapters,
-    required this.activeChapterIndex,
-    required this.relatedVideos,
-    required this.relatedLoading,
-    required this.relatedError,
+    required this.controller,
     required this.onOpenAuthorChannel,
     required this.onShare,
-    required this.onToggleLike,
-    required this.onSelectChapter,
     required this.onTapDescriptionLink,
-    required this.onRetryRelated,
     required this.onSelectRelatedVideo,
   });
 
   @override
   Widget build(BuildContext context) {
-    final formattedDate = formatUploadDate(uploadDate);
-    final channelInitial = channel.isNotEmpty ? channel[0].toUpperCase() : 'C';
-    final canOpenChannel = channelId.isNotEmpty;
+    final formattedDate = formatUploadDate(controller.session.uploadDate);
+    final channelInitial = controller.session.channel.isNotEmpty
+        ? controller.session.channel.characters.first.toUpperCase()
+        : 'C';
+    final canOpenChannel = controller.session.channelId.isNotEmpty;
 
     return SingleChildScrollView(
       key: const Key('portrait_video_details'),
@@ -155,7 +127,7 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            title,
+            controller.session.title,
             key: const Key('portrait_video_title'),
             style: const TextStyle(
               color: Colors.white,
@@ -169,7 +141,7 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
             children: [
               Expanded(
                 child: Material(
-                  color: AppColors.surfaceCard,
+                  color: AppColors.surfaceBg,
                   borderRadius: BorderRadius.circular(10),
                   child: InkWell(
                     key: const Key('portrait_channel_button'),
@@ -196,7 +168,7 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  channel,
+                                  controller.session.channel,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
@@ -214,7 +186,11 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
                             ),
                           ),
                           if (canOpenChannel) ...[
-                            const Icon(Icons.video_library_outlined, color: Colors.white70, size: 20),
+                            const Icon(
+                              Icons.video_library_outlined,
+                              color: Colors.white70,
+                              size: 20,
+                            ),
                             const SizedBox(width: 4),
                             const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
                           ],
@@ -226,7 +202,7 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Material(
-                color: AppColors.surfaceCard,
+                color: AppColors.surfaceBg,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
                   side: const BorderSide(color: Colors.white12),
@@ -242,13 +218,19 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
-          PlayerPortraitLikePill(likeInfo: likeInfo, onToggle: onToggleLike),
+          PlayerPortraitLikePill(
+            likeInfo: controller.engagement.likeInfo,
+            onToggle: controller.engagement.toggleLike,
+          ),
           const SizedBox(height: 14),
-          if (chapters.isNotEmpty) ...[
-            PortraitChaptersSection(
-              chapters: chapters,
-              activeIndex: activeChapterIndex,
-              onSelectChapter: onSelectChapter,
+          if (controller.session.chapters.isNotEmpty) ...[
+            ValueListenableBuilder<Duration>(
+              valueListenable: controller.positionListenable,
+              builder: (_, pos, _) => PortraitChaptersSection(
+                chapters: controller.session.chapters,
+                activeIndex: VideoChapter.activeIndexAt(controller.session.chapters, pos),
+                onSelectChapter: controller.seek.seekToChapter,
+              ),
             ),
             const SizedBox(height: 14),
           ],
@@ -257,7 +239,7 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: AppColors.surfaceCard,
+              color: AppColors.surfaceBg,
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: Colors.white10),
             ),
@@ -276,16 +258,18 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                 ],
-                if (description.isNotEmpty)
+                if (controller.session.description.isNotEmpty)
                   LinkifiedSelectableText(
                     key: const Key('portrait_video_description'),
-                    text: description,
+                    text: controller.session.description,
                     onTapLink: onTapDescriptionLink,
                     style: TextStyle(color: Colors.grey[300], fontSize: 13, height: 1.45),
                   )
                 else
                   SelectableText(
-                    loading ? 'Loading description...' : 'No description available.',
+                    controller.session.loading
+                        ? 'Loading description...'
+                        : 'No description available.',
                     key: const Key('portrait_video_description'),
                     style: TextStyle(color: Colors.grey[500], fontSize: 13, height: 1.45),
                   ),
@@ -294,10 +278,10 @@ class PlayerPortraitDetailsPanel extends StatelessWidget {
           ),
           const SizedBox(height: 18),
           PortraitRelatedVideosSection(
-            videos: relatedVideos,
-            loading: relatedLoading,
-            error: relatedError,
-            onRetry: onRetryRelated,
+            videos: controller.engagement.relatedVideos,
+            loading: controller.engagement.relatedLoading,
+            error: controller.engagement.relatedError,
+            onRetry: () => controller.engagement.loadRelatedVideos(refresh: true),
             onSelectVideo: onSelectRelatedVideo,
           ),
         ],

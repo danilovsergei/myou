@@ -5,35 +5,32 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:myou_client/models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_client/services/proxy_client.dart';
 import 'package:myou_client/ui/channel_screen.dart';
 import 'package:myou_client/ui/tv_focusable.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'test_helpers/fake_proxy_client.dart';
 
-class _FakeSubscribeProxyClient extends ProxyClient {
+class _FakeSubscribeProxyClient extends FakeProxyClient {
   ChannelVideosData channelData;
   ChannelSubscriptionInfo? subscriptionInfo;
-  Object? subscriptionFetchError;
-  Object? subscriptionSetError;
+  Exception? subscriptionFetchError;
+  Exception? subscriptionSetError;
   Completer<ChannelSubscriptionInfo>? pendingFetch;
   Completer<void>? pendingSet;
   final List<({String channelId, bool refresh})> fetchCalls = [];
   final List<({String channelId, bool subscribed, String channelName, String avatarUrl})> setCalls =
       [];
 
-  _FakeSubscribeProxyClient({
-    required this.channelData,
-    this.subscriptionInfo,
-  }) : super(httpClient: MockClient((_) async => http.Response('{}', 200)));
+  _FakeSubscribeProxyClient({required this.channelData, this.subscriptionInfo});
 
   @override
   Future<ChannelVideosData> fetchChannelVideos(
     String channelId, {
     int limit = 30,
     bool refresh = false,
-  }) async =>
-      channelData;
+  }) async => channelData;
 
   @override
   Future<ChannelSubscriptionInfo> fetchChannelSubscriptionStatus(
@@ -122,11 +119,7 @@ void main() {
     test('ProxyClient fetch/set channel subscription endpoints and errors', () async {
       http.Request? captured;
       var status = 200;
-      var body = jsonEncode({
-        'channelId': channelId,
-        'subscribed': true,
-        'authenticated': true,
-      });
+      var body = jsonEncode({'channelId': channelId, 'subscribed': true, 'authenticated': true});
       final client = ProxyClient(
         baseUrl: 'http://127.0.0.1:8090',
         httpClient: MockClient((req) async {
@@ -134,6 +127,7 @@ void main() {
           return http.Response(body, status);
         }),
       );
+      addTearDown(client.dispose);
 
       final fetched = await client.fetchChannelSubscriptionStatus(channelId, refresh: true);
       expect(captured?.method, 'GET');
@@ -180,6 +174,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -240,6 +235,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
       proxy.subscriptionSetError = ProxyHttpException(502, 'YouTube error');
 
       await tester.pumpWidget(
@@ -269,6 +265,7 @@ void main() {
           authenticated: false,
         ),
       );
+      addTearDown(unauthProxy.dispose);
       await tester.pumpWidget(
         MaterialApp(
           home: ChannelScreen(
@@ -283,6 +280,7 @@ void main() {
       expect(find.byKey(const Key('channel_subscribe_button')), findsNothing);
 
       final errProxy = _FakeSubscribeProxyClient(channelData: sampleChannelData);
+      addTearDown(errProxy.dispose);
       errProxy.subscriptionFetchError = ProxyHttpException(502, 'down');
       await tester.pumpWidget(
         MaterialApp(
@@ -299,7 +297,9 @@ void main() {
       expect(find.byKey(const Key('channel_subscribe_button')), findsNothing);
     });
 
-    testWidgets('resolves canonical UC id from @handle navigation before querying subscription', (tester) async {
+    testWidgets('resolves canonical UC id from @handle navigation before querying subscription', (
+      tester,
+    ) async {
       final proxy = _FakeSubscribeProxyClient(
         channelData: sampleChannelData,
         subscriptionInfo: const ChannelSubscriptionInfo(
@@ -308,6 +308,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -336,6 +337,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
       proxy.pendingSet = setCompleter;
 
       await tester.pumpWidget(
@@ -362,7 +364,9 @@ void main() {
       expect(find.text('Subscribed'), findsOneWidget);
     });
 
-    testWidgets('stale initial GET completing after refresh does not overwrite newer state', (tester) async {
+    testWidgets('stale initial GET completing after refresh does not overwrite newer state', (
+      tester,
+    ) async {
       final staleFetch = Completer<ChannelSubscriptionInfo>();
       final proxy = _FakeSubscribeProxyClient(
         channelData: sampleChannelData,
@@ -372,6 +376,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
       proxy.pendingFetch = staleFetch;
 
       await tester.pumpWidget(
@@ -393,18 +398,18 @@ void main() {
       expect(find.text('Subscribed'), findsOneWidget);
 
       // Now complete the older stale GET with subscribed=false; UI must remain Subscribed.
-      staleFetch.complete(const ChannelSubscriptionInfo(
-        channelId: channelId,
-        subscribed: false,
-        authenticated: true,
-      ));
+      staleFetch.complete(
+        const ChannelSubscriptionInfo(channelId: channelId, subscribed: false, authenticated: true),
+      );
       await tester.pumpAndSettle();
       expect(find.text('Subscribed'), findsOneWidget);
     });
   });
 
   group('TV ChannelScreen subscribe button', () {
-    testWidgets('renders TvFocusable button and confirmation dialog at 960x540 without overflow', (tester) async {
+    testWidgets('renders TvFocusable button and confirmation dialog at 960x540 without overflow', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(960, 540);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
@@ -423,6 +428,7 @@ void main() {
           authenticated: true,
         ),
       );
+      addTearDown(proxy.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -444,7 +450,9 @@ void main() {
 
       await tester.tap(btn);
       await tester.pumpAndSettle();
-      final cancelBtn = tester.widget<TvFocusable>(find.byKey(const Key('unsubscribe_cancel_button')));
+      final cancelBtn = tester.widget<TvFocusable>(
+        find.byKey(const Key('unsubscribe_cancel_button')),
+      );
       expect(cancelBtn.autoFocus, isTrue);
 
       await tester.tap(find.byKey(const Key('unsubscribe_confirm_button')));
@@ -452,6 +460,61 @@ void main() {
       expect(find.text('Subscribe'), findsOneWidget);
       expect(proxy.setCalls.single.subscribed, isFalse);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('stale subscription GET after confirmed POST does not overwrite state', (
+      tester,
+    ) async {
+      final staleGet = Completer<ChannelSubscriptionInfo>();
+      addTearDown(() {
+        if (!staleGet.isCompleted) {
+          staleGet.complete(
+            const ChannelSubscriptionInfo(
+              channelId: channelId,
+              subscribed: false,
+              authenticated: true,
+            ),
+          );
+        }
+      });
+      final proxy = _FakeSubscribeProxyClient(
+        channelData: sampleChannelData,
+        subscriptionInfo: const ChannelSubscriptionInfo(
+          channelId: channelId,
+          subscribed: false,
+          authenticated: true,
+        ),
+      );
+      addTearDown(proxy.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChannelScreen(
+            channelId: channelId,
+            initialChannelName: 'Test Channel',
+            proxyClient: proxy,
+            isTv: false,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Subscribe'), findsOneWidget);
+
+      // Start a refresh GET that returns stale subscribed=false, then tap Subscribe.
+      proxy.pendingFetch = staleGet;
+      await tester.tap(find.byKey(const Key('channel_refresh_button')));
+      await tester.pump();
+      expect(proxy.fetchCalls.where((c) => c.refresh), hasLength(1));
+
+      await tester.tap(find.byKey(const Key('channel_subscribe_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Subscribed'), findsOneWidget);
+
+      staleGet.complete(
+        const ChannelSubscriptionInfo(channelId: channelId, subscribed: false, authenticated: true),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Subscribed'), findsOneWidget);
     });
   });
 }

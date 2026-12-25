@@ -8,6 +8,8 @@ environment:
 
 dependencies:
   args: ^2.5.0
+  myou_protocol:
+    path: ../packages/myou_protocol
 
 dev_dependencies:
   lints: ^3.0.0

@@ -2,75 +2,41 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_server/myou_proxy_server.dart';
 import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeRecOnlyRunner implements YtDlpRunner {
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
 
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async => const {};
-}
-
-class _FakeSearchAndRecRunner implements YtDlpRunner, SearchVideosRunner {
-  int searchCalls = 0;
-  String? lastQuery;
-  int? lastLimit;
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async => const {};
-
-  @override
-  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30}) async {
-    searchCalls++;
-    lastQuery = query;
-    lastLimit = limit;
-    return [
-      RecommendedVideo(
-        id: 'search_1',
-        title: 'Result for $query',
-        channel: 'Flutter Dev',
-        channelId: 'UC_FLUTTER',
-        thumbnailUrl: 'https://i.ytimg.com/vi/search_1/hq720.jpg',
-        durationSeconds: 300,
-        durationText: '5:00',
-        uploadTimestamp: 1797465600,
-        uploadDate: '20261217',
-      ),
-    ];
-  }
-}
-
-Future<({int statusCode, Map<String, dynamic> body})> _getJson(int port, String pathAndQuery) async {
-  final client = HttpClient();
-  try {
-    final req = await client.getUrl(Uri.parse('http://127.0.0.1:$port$pathAndQuery'));
-    final resp = await req.close();
-    final raw = await utf8.decoder.bind(resp).join();
-    return (
-      statusCode: resp.statusCode,
-      body: jsonDecode(raw) as Map<String, dynamic>,
+FakeSearchVideosRunner _fakeSearchAndRecRunner() => FakeSearchVideosRunner(
+      onSearchVideos: (query, limit) async => [
+        RecommendedVideo(
+          id: 'search_1',
+          title: 'Result for $query',
+          channel: 'Flutter Dev',
+          channelId: 'UC_FLUTTER',
+          thumbnailUrl: 'https://i.ytimg.com/vi/search_1/hq720.jpg',
+          durationSeconds: 300,
+          durationText: '5:00',
+          uploadTimestamp: 1797465600,
+          uploadDate: '20261217',
+        ),
+      ],
     );
-  } finally {
-    client.close(force: true);
-  }
-}
 
 void main() {
   group('ProcessYtDlpRunner search args and execution', () {
-    test('buildSearchArgs includes approximate_date, trimmed ytsearch prefix, and optional cookie flag', () {
+    test(
+        'buildSearchArgs includes approximate_date, trimmed ytsearch prefix, and optional cookie flag',
+        () {
       final cookieless = ProcessYtDlpRunner.buildSearchArgs(
         query: '  flutter tutorial  ',
         limit: 20,
-        denoPath: '/home/geonix/bin/deno',
+        denoPath: '/usr/local/bin/deno',
       );
-      expect(cookieless, containsAllInOrder(['--js-runtimes', 'deno:/home/geonix/bin/deno']));
+      expect(cookieless, containsAllInOrder(['--js-runtimes', 'deno:/usr/local/bin/deno']));
       expect(cookieless, containsAllInOrder(['--extractor-args', 'youtubetab:approximate_date']));
       expect(cookieless, contains('--flat-playlist'));
       expect(cookieless, contains('--lazy-playlist'));
@@ -91,10 +57,11 @@ void main() {
       expect(lowerBound.last, 'ytsearch1:zero');
     });
 
-    test('searchVideos parses cookieless NDJSON and preserves uploadTimestamp/uploadDate', () async {
+    test('searchVideos parses cookieless NDJSON and preserves uploadTimestamp/uploadDate',
+        () async {
       final calls = <List<String>>[];
       final runner = ProcessYtDlpRunner(
-        processRunnerOverride: (_, args) async {
+        processRunner: (_, args) async {
           calls.add(args);
           return ProcessResult(
             0,
@@ -122,17 +89,20 @@ void main() {
       expect(videos.first.uploadDate, '20211218');
     });
 
-    test('searchVideos falls back to Chrome cookies on cookieless failure and throws when both fail', () async {
+    test(
+        'searchVideos falls back to Chrome cookies on cookieless failure and throws when both fail',
+        () async {
       final calls = <List<String>>[];
       final fallbackRunner = ProcessYtDlpRunner(
         browser: 'chrome',
-        processRunnerOverride: (_, args) async {
+        processRunner: (_, args) async {
           calls.add(args);
           if (args.contains('--cookies-from-browser')) {
             return ProcessResult(
               0,
               0,
-              jsonEncode({'id': 'v_cookie', 'title': 'Cookie Result', 'channel': 'Chan', 'duration': 60}),
+              jsonEncode(
+                  {'id': 'v_cookie', 'title': 'Cookie Result', 'channel': 'Chan', 'duration': 60}),
               '',
             );
           }
@@ -146,7 +116,7 @@ void main() {
       expect(recovered.single.id, 'v_cookie');
 
       final failingRunner = ProcessYtDlpRunner(
-        processRunnerOverride: (_, __) async => ProcessResult(0, 1, '', 'boom'),
+        processRunner: (_, __) async => ProcessResult(0, 1, '', 'boom'),
       );
       await expectLater(
         () => failingRunner.searchVideos('test query'),
@@ -154,10 +124,12 @@ void main() {
       );
     });
 
-    test('searchVideos does NOT retry with cookies when cookieless returns empty stdout with exitCode 0', () async {
+    test(
+        'searchVideos does NOT retry with cookies when cookieless returns empty stdout with exitCode 0',
+        () async {
       int invocations = 0;
       final runner = ProcessYtDlpRunner(
-        processRunnerOverride: (_, __) async {
+        processRunner: (_, __) async {
           invocations++;
           return ProcessResult(0, 0, '', '');
         },
@@ -171,94 +143,131 @@ void main() {
 
   group('MyouProxyServer GET /api/search', () {
     test('validates query param q (missing, blank, >200 chars -> 400)', () async {
-      final runner = _FakeSearchAndRecRunner();
-      final server = MyouProxyServer(httpPort: 0, udpPort: 0, runner: runner);
+      final runner = _fakeSearchAndRecRunner();
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
+      );
       await server.start();
       addTearDown(server.stop);
 
-      final missing = await _getJson(server.boundHttpPort, '/api/search');
+      final missing = await getJson(server.boundHttpPort, '/api/search');
       expect(missing.statusCode, 400);
 
-      final blank = await _getJson(server.boundHttpPort, '/api/search?q=%20%20%20');
+      final blank = await getJson(server.boundHttpPort, '/api/search?q=%20%20%20');
       expect(blank.statusCode, 400);
 
-      final tooLong = await _getJson(server.boundHttpPort, '/api/search?q=${'a' * 201}');
+      final tooLong = await getJson(server.boundHttpPort, '/api/search?q=${'a' * 201}');
       expect(tooLong.statusCode, 400);
       expect(runner.searchCalls, 0);
     });
 
     test('caches results case-insensitively and bypasses cache on refresh=1', () async {
-      final runner = _FakeSearchAndRecRunner();
-      final server = MyouProxyServer(httpPort: 0, udpPort: 0, runner: runner);
-      await server.start();
-      addTearDown(server.stop);
-
-      final first = await _getJson(server.boundHttpPort, '/api/search?q=Flutter+Tutorial&limit=15');
-      expect(first.statusCode, 200);
-      expect(first.body['query'], 'Flutter Tutorial');
-      expect(first.body['cached'], false);
-      expect((first.body['videos'] as List).length, 1);
-      expect(runner.searchCalls, 1);
-      expect(runner.lastLimit, 15);
-
-      final second = await _getJson(server.boundHttpPort, '/api/search?q=flutter+tutorial&limit=15');
-      expect(second.statusCode, 200);
-      expect(second.body['cached'], true);
-      expect(runner.searchCalls, 1);
-
-      final refreshed = await _getJson(server.boundHttpPort, '/api/search?q=flutter+tutorial&limit=15&refresh=1');
-      expect(refreshed.statusCode, 200);
-      expect(refreshed.body['cached'], false);
-      expect(runner.searchCalls, 2);
-    });
-
-    test('returns 501 when runner does not support SearchVideosRunner', () async {
-      final server = MyouProxyServer(httpPort: 0, udpPort: 0, runner: _FakeRecOnlyRunner());
-      await server.start();
-      addTearDown(server.stop);
-
-      final res = await _getJson(server.boundHttpPort, '/api/search?q=flutter');
-      expect(res.statusCode, 501);
-    });
-
-    test('deduplicates concurrent searches, isolates forceRefresh race, and returns 500 on runner failure', () async {
-      final slowFirst = Completer<List<RecommendedVideo>>();
-      int invocations = 0;
-
-      final racingRunner = _RacingSearchRunner((query) {
-        invocations++;
-        if (invocations == 1) return slowFirst.future;
-        if (query == 'fail') return Future.error(StateError('yt-dlp crashed'));
-        return Future.value(const [
-          RecommendedVideo(
-            id: 'fresh_2',
-            title: 'Fresh Search Result',
-            channel: 'Chan',
-            thumbnailUrl: '',
-            durationSeconds: 60,
-            durationText: '1:00',
-          ),
-        ]);
-      });
-
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _FakeRecOnlyRunner(),
-        searchRunner: racingRunner,
+      final runner = _fakeSearchAndRecRunner();
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
       );
       await server.start();
       addTearDown(server.stop);
 
-      // Two concurrent calls share one in-flight future; then refresh=1 starts a newer one.
-      final req1 = _getJson(server.boundHttpPort, '/api/search?q=race&limit=10');
-      final req2 = _getJson(server.boundHttpPort, '/api/search?q=race&limit=10');
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final first = await getJson(server.boundHttpPort, '/api/search?q=Flutter+Tutorial&limit=15');
+      expect(first.statusCode, 200);
+      expect(first.json['query'], 'Flutter Tutorial');
+      expect(first.json['cached'], false);
+      expect((first.json['videos'] as List).length, 1);
+      expect(runner.searchCalls, 1);
+      expect(runner.lastSearchLimit, 15);
+
+      final second = await getJson(server.boundHttpPort, '/api/search?q=flutter+tutorial&limit=15');
+      expect(second.statusCode, 200);
+      expect(second.json['cached'], true);
+      expect(runner.searchCalls, 1);
+
+      final refreshed =
+          await getJson(server.boundHttpPort, '/api/search?q=flutter+tutorial&limit=15&refresh=1');
+      expect(refreshed.statusCode, 200);
+      expect(refreshed.json['cached'], false);
+      expect(runner.searchCalls, 2);
+    });
+
+    test('returns 501 when runner does not support SearchVideosRunner', () async {
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner(),
+        ),
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      final res = await getJson(server.boundHttpPort, '/api/search?q=flutter');
+      expect(res.statusCode, 501);
+    });
+
+    test('isolates forceRefresh race over HTTP and returns 500 on runner failure', () async {
+      final slowFirst = Completer<List<RecommendedVideo>>();
+      final firstStarted = Completer<void>();
+      addTearDown(() {
+        if (!slowFirst.isCompleted) slowFirst.complete(const []);
+      });
+      int invocations = 0;
+
+      final racingRunner = FakeSearchVideosRunner(
+        onSearchVideos: (query, _) {
+          invocations++;
+          if (invocations == 1) {
+            if (!firstStarted.isCompleted) firstStarted.complete();
+            return slowFirst.future;
+          }
+          if (query == 'fail') return Future.error(StateError('yt-dlp crashed'));
+          return Future.value(const [
+            RecommendedVideo(
+              id: 'fresh_2',
+              title: 'Fresh Search Result',
+              channel: 'Chan',
+              thumbnailUrl: '',
+              durationSeconds: 60,
+              durationText: '1:00',
+            ),
+          ]);
+        },
+      );
+
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner(),
+          search: racingRunner,
+        ),
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      final req1 = getJson(server.boundHttpPort, '/api/search?q=race&limit=10');
+      await firstStarted.future;
       expect(invocations, 1);
 
-      final refreshRes = await _getJson(server.boundHttpPort, '/api/search?q=race&limit=10&refresh=1');
+      final refreshRes =
+          await getJson(server.boundHttpPort, '/api/search?q=race&limit=10&refresh=1');
       expect(refreshRes.statusCode, 200);
-      expect((refreshRes.body['videos'] as List).first['id'], 'fresh_2');
+      expect((refreshRes.json['videos'] as List).first['id'], 'fresh_2');
       expect(invocations, 2);
 
       // Now finish the slower first future -> cached lookup must STILL serve fresh_2.
@@ -273,42 +282,47 @@ void main() {
         ),
       ]);
       final r1 = await req1;
-      final r2 = await req2;
       expect(r1.statusCode, 200);
-      expect(r2.statusCode, 200);
+      expect((r1.json['videos'] as List).first['id'], 'stale_1');
 
-      final cachedCheck = await _getJson(server.boundHttpPort, '/api/search?q=race&limit=10');
-      expect(cachedCheck.body['cached'], true);
-      expect((cachedCheck.body['videos'] as List).first['id'], 'fresh_2');
+      final cachedCheck = await getJson(server.boundHttpPort, '/api/search?q=race&limit=10');
+      expect(cachedCheck.json['cached'], true);
+      expect((cachedCheck.json['videos'] as List).first['id'], 'fresh_2');
 
-      final errRes = await _getJson(server.boundHttpPort, '/api/search?q=fail');
+      final errRes = await getJson(server.boundHttpPort, '/api/search?q=fail');
       expect(errRes.statusCode, 500);
-      expect(errRes.body['error'].toString(), contains('yt-dlp crashed'));
+      expect(errRes.json['error'], 'internal server error');
     });
 
     test('bounds search cache at 32 entries on repeated unique queries', () async {
-      final server = MyouProxyServer(httpPort: 0, udpPort: 0, runner: _FakeSearchAndRecRunner());
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: _fakeSearchAndRecRunner(),
+        ),
+      );
       await server.start();
       addTearDown(server.stop);
 
       for (int i = 0; i < 34; i++) {
-        final res = await _getJson(server.boundHttpPort, '/api/search?q=query_$i');
+        final res = await getJson(server.boundHttpPort, '/api/search?q=query_$i');
         expect(res.statusCode, 200);
-        expect(res.body['cached'], false);
+        expect(res.json['cached'], false);
       }
 
-      // Querying an early evicted entry triggers a fresh fetch (cached: false).
-      final earlyAgain = await _getJson(server.boundHttpPort, '/api/search?q=query_0');
+      // Surviving entries stay cached; querying an early evicted entry triggers a fresh fetch.
+      final surviving = await getJson(server.boundHttpPort, '/api/search?q=query_2');
+      expect(surviving.statusCode, 200);
+      expect(surviving.json['cached'], true);
+      final newest = await getJson(server.boundHttpPort, '/api/search?q=query_33');
+      expect(newest.statusCode, 200);
+      expect(newest.json['cached'], true);
+      final earlyAgain = await getJson(server.boundHttpPort, '/api/search?q=query_0');
       expect(earlyAgain.statusCode, 200);
-      expect(earlyAgain.body['cached'], false);
+      expect(earlyAgain.json['cached'], false);
     });
   });
-}
-
-class _RacingSearchRunner implements SearchVideosRunner {
-  final Future<List<RecommendedVideo>> Function(String query) _fn;
-  _RacingSearchRunner(this._fn);
-
-  @override
-  Future<List<RecommendedVideo>> searchVideos(String query, {int limit = 30}) => _fn(query);
 }

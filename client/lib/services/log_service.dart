@@ -6,17 +6,16 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:myou_protocol/myou_protocol.dart' as protocol;
 
 import 'proxy_client.dart';
+import 'proxy_http_transport.dart';
 
 class LogEntry {
   final DateTime timestamp;
   final String message;
 
-  const LogEntry({
-    required this.timestamp,
-    required this.message,
-  });
+  const LogEntry({required this.timestamp, required this.message});
 
   String get formattedTime {
     final h = timestamp.hour.toString().padLeft(2, '0');
@@ -51,20 +50,14 @@ class LogService extends ChangeNotifier {
   bool _initialized = false;
   bool _globalHandlersInstalled = false;
   bool _recordingCrash = false;
+  bool _disposed = false;
   int _currentSessionBytes = 0;
   final List<String> _pendingDiskLines = <String>[];
   Timer? _diskFlushTimer;
   Future<void> _writeChain = Future<void>.value();
+  Future<void>? _initFuture;
 
-  @visibleForTesting
-  bool? isAndroidOverride;
-
-  @visibleForTesting
-  Future<List<Map<String, dynamic>>> Function()? exitReasonsProvider;
-
-  @visibleForTesting
-  Future<List<String>> Function()? serverLogsProvider;
-
+  bool get isEmpty => _logs.isEmpty;
   List<LogEntry> get logs => _logs.toList();
 
   @visibleForTesting
@@ -74,16 +67,15 @@ class LogService extends ChangeNotifier {
     _previousSessionFile = null;
     _lastCrashFile = null;
     _initialized = false;
+    _disposed = false;
     _globalHandlersInstalled = false;
+    _initFuture = null;
     _recordingCrash = false;
     _currentSessionBytes = 0;
     _pendingDiskLines.clear();
     _diskFlushTimer?.cancel();
     _diskFlushTimer = null;
     _writeChain = Future<void>.value();
-    isAndroidOverride = null;
-    exitReasonsProvider = null;
-    serverLogsProvider = null;
   }
 
   Future<String> _resolveLogDirPath() async {
@@ -99,10 +91,21 @@ class LogService extends ChangeNotifier {
   }
 
   /// Initializes rolling on-disk session logs, rotating the prior session file cleanly.
-  Future<void> initialize({Directory? logDirectory}) async {
-    if (kIsWeb && logDirectory == null) return;
-    if (_initialized && logDirectory == null) return;
+  Future<void> initialize({Directory? logDirectory}) {
+    if (kIsWeb && logDirectory == null) return Future<void>.value();
+    if (_initialized && logDirectory == null) return Future<void>.value();
+    if (_initFuture != null && logDirectory == null) return _initFuture!;
+    final fut = _doInitialize(logDirectory: logDirectory);
+    if (logDirectory == null) {
+      _initFuture = fut.whenComplete(() {
+        _initFuture = null;
+      });
+      return _initFuture!;
+    }
+    return fut;
+  }
 
+  Future<void> _doInitialize({Directory? logDirectory}) async {
     await _writeChain;
 
     try {
@@ -133,8 +136,9 @@ class LogService extends ChangeNotifier {
       currentFile.writeAsStringSync(initialText, flush: true);
       _currentSessionBytes = currentFile.lengthSync();
       _initialized = true;
-    } catch (_) {
+    } catch (e) {
       // Never block app startup if filesystem logging is unavailable.
+      debugPrint('[LOG] initialize failed: $e');
     }
   }
 
@@ -183,27 +187,24 @@ class LogService extends ChangeNotifier {
       }
       log('[CRASH] ($source) $error');
     } catch (_) {
-      // Best-effort crash capture must never throw during an active error handler.
+      // Crash capture runs inside an active error handler and must never throw.
     } finally {
       _recordingCrash = false;
     }
   }
 
   void log(String message) {
-    final entry = LogEntry(
-      timestamp: DateTime.now(),
-      message: message,
-    );
+    final entry = LogEntry(timestamp: DateTime.now(), message: message);
     _logs.addLast(entry);
     while (_logs.length > maxEntries) {
       _logs.removeFirst();
     }
     debugPrint(entry.toString());
-    if (_currentSessionFile != null) {
+    if (!_disposed && _currentSessionFile != null) {
       _pendingDiskLines.add(entry.toString());
       _scheduleDiskFlush();
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   void _scheduleDiskFlush() {
@@ -228,10 +229,22 @@ class LogService extends ChangeNotifier {
       _currentSessionBytes += utf8.encode(batch).length;
       if (_currentSessionBytes > maxSessionFileBytes) {
         final trimmed = _readTailUtf8(file, maxSessionFileBytes ~/ 2);
-        if (syncFlush) {
-          file.writeAsStringSync(trimmed, flush: true);
-        } else {
-          await file.writeAsString(trimmed);
+        final tmpFile = File('${file.path}.tmp');
+        try {
+          if (syncFlush) {
+            tmpFile.writeAsStringSync(trimmed, flush: true);
+            tmpFile.renameSync(file.path);
+          } else {
+            await tmpFile.writeAsString(trimmed, flush: true);
+            await tmpFile.rename(file.path);
+          }
+        } catch (_) {
+          try {
+            if (tmpFile.existsSync()) tmpFile.deleteSync();
+          } catch (_) {
+            // Cleanup of incomplete temp log file must not hide write error.
+          }
+          rethrow;
         }
         _currentSessionBytes = await file.length();
       }
@@ -244,22 +257,14 @@ class LogService extends ChangeNotifier {
     _diskFlushTimer?.cancel();
     _diskFlushTimer = null;
     if (_pendingDiskLines.isNotEmpty) {
-      _writeChain = _writeChain.then((_) => _drainDiskQueueAsync(syncFlush: true)).catchError((_) {});
+      _writeChain = _writeChain
+          .then((_) => _drainDiskQueueAsync(syncFlush: true))
+          .catchError((_) {});
     }
     await _writeChain;
   }
 
   Future<List<Map<String, dynamic>>> fetchAndroidExitReasons({int maxCount = 5}) async {
-    if (exitReasonsProvider != null) {
-      try {
-        return await exitReasonsProvider!();
-      } catch (_) {
-        return const <Map<String, dynamic>>[];
-      }
-    }
-    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
-    if (!isAndroid) return const <Map<String, dynamic>>[];
-
     try {
       final raw = await _deviceChannel
           .invokeMethod<List<dynamic>>('getHistoricalExitReasons', {'maxCount': maxCount})
@@ -270,6 +275,7 @@ class LogService extends ChangeNotifier {
           .map((item) => item.map((k, v) => MapEntry(k.toString(), v)))
           .toList();
     } catch (_) {
+      // Platform exit reasons are optional diagnostics and unavailable on older/non-Android hosts.
       return const <Map<String, dynamic>>[];
     }
   }
@@ -298,10 +304,7 @@ class LogService extends ChangeNotifier {
     while (start < bytes.length && (bytes[start] & 0xC0) == 0x80) {
       start++;
     }
-    var decoded = utf8.decode(
-      start == 0 ? bytes : bytes.sublist(start),
-      allowMalformed: true,
-    );
+    var decoded = utf8.decode(start == 0 ? bytes : bytes.sublist(start), allowMalformed: true);
     final firstNewline = decoded.indexOf('\n');
     if (firstNewline != -1 && firstNewline + 1 < decoded.length) {
       decoded = decoded.substring(firstNewline + 1);
@@ -346,7 +349,15 @@ class LogService extends ChangeNotifier {
 
   void clear() {
     _logs.clear();
-    notifyListeners();
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _diskFlushTimer?.cancel();
+    _diskFlushTimer = null;
+    super.dispose();
   }
 
   void _writeReportHeader(StringBuffer buffer) {
@@ -402,7 +413,7 @@ class LogService extends ChangeNotifier {
     try {
       final crashFile = _lastCrashFile;
       if (crashFile != null && crashFile.existsSync()) {
-        final crashText = crashFile.readAsStringSync().trim();
+        final crashText = _readTailUtf8(crashFile, maxCrashFileBytes).trim();
         if (crashText.isNotEmpty) {
           buffer.writeln();
           buffer.writeln('==================================================');
@@ -444,23 +455,25 @@ class LogService extends ChangeNotifier {
     final client = httpClient ?? http.Client();
     try {
       List<String> serverLogs = const <String>[];
-      final normalizedBase = ProxyClient.normalizeBaseUrl(proxyBaseUrl ?? ProxyClient.defaultBaseUrl);
-      var serverLabel = normalizedBase;
-      if (serverLogsProvider != null) {
-        serverLogs = await serverLogsProvider!();
-        serverLabel = 'mock';
-      } else {
-        final uri = Uri.parse('$normalizedBase/api/logs');
-        final resp = await client.get(uri).timeout(const Duration(milliseconds: 1500));
-        if (resp.statusCode == 200) {
-          final json = jsonDecode(resp.body) as Map<String, dynamic>;
-          serverLogs = (json['logs'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [];
+      final normalizedBase = ProxyHttpTransport.normalizeBaseUrl(
+        proxyBaseUrl ?? ProxyClient.defaultBaseUrl,
+      );
+      final uri = Uri.parse('$normalizedBase/api/logs');
+      final resp = await client.get(uri).timeout(const Duration(milliseconds: 1500));
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('Expected JSON object');
         }
+        serverLogs = (decoded['logs'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [];
+      } else {
+        buffer.writeln();
+        buffer.writeln('[Proxy Server Logs HTTP ${resp.statusCode}]');
       }
       if (serverLogs.isNotEmpty) {
         buffer.writeln();
         buffer.writeln('==================================================');
-        buffer.writeln('Proxy Server Live Activity Logs ($serverLabel)');
+        buffer.writeln('Proxy Server Live Activity Logs ($normalizedBase)');
         buffer.writeln('==================================================');
         for (final l in serverLogs) {
           buffer.writeln(l);
@@ -476,51 +489,7 @@ class LogService extends ChangeNotifier {
     return buffer.toString();
   }
 
-  /// Formats an HTTP error response concisely, extracting `<title>` from HTML WAF/error
-  /// pages instead of dumping raw markup or embedded base64 assets into UI SnackBars.
-  @visibleForTesting
-  static String formatHttpError(int statusCode, String body) {
-    final trimmed = body.trim();
-    if (trimmed.isEmpty) return 'HTTP $statusCode';
-
-    final lower = trimmed.toLowerCase();
-    if (lower.startsWith('<!doctype') ||
-        lower.startsWith('<html') ||
-        lower.contains('<head') ||
-        lower.contains('<body')) {
-      final match = RegExp(
-        r'<title[^>]*>(.*?)</title>',
-        caseSensitive: false,
-        dotAll: true,
-      ).firstMatch(trimmed);
-      final title = (match?.group(1) ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (title.isNotEmpty) {
-        final capped = title.length > 80 ? '${title.substring(0, 77)}...' : title;
-        return 'HTTP $statusCode ($capped)';
-      }
-      return 'HTTP $statusCode (HTML error response)';
-    }
-
-    final collapsed = trimmed.replaceAll(RegExp(r'\s+'), ' ');
-    final capped = collapsed.length > 160 ? '${collapsed.substring(0, 157)}...' : collapsed;
-    return 'HTTP $statusCode: $capped';
-  }
-
-  static String? _parseValidHttpUrl(String raw) {
-    final cleaned = raw.trim().replaceAll(RegExp(r'''^["']+|["']+$'''), '').trim();
-    if (cleaned.isEmpty || RegExp(r'\s').hasMatch(cleaned)) return null;
-    final parsed = Uri.tryParse(cleaned);
-    if (parsed == null) return null;
-    if ((parsed.scheme != 'http' && parsed.scheme != 'https') || parsed.host.isEmpty) {
-      return null;
-    }
-    return cleaned;
-  }
-
-  Future<String> uploadLogs({
-    String? proxyBaseUrl,
-    http.Client? httpClient,
-  }) async {
+  Future<String> uploadLogs({String? proxyBaseUrl, http.Client? httpClient}) async {
     final client = httpClient ?? http.Client();
     try {
       final content = await exportFormattedLogsWithServerLogs(
@@ -533,21 +502,16 @@ class LogService extends ChangeNotifier {
         final response = await client
             .post(
               Uri.parse('https://dpaste.org/api/'),
-              body: {
-                'content': content,
-                'format': 'url',
-                'expires': '604800',
-                'lexer': '_text',
-              },
+              body: {'content': content, 'format': 'url', 'expires': '604800', 'lexer': '_text'},
             )
             .timeout(const Duration(seconds: 12));
 
         if (response.statusCode >= 200 && response.statusCode < 300) {
-          final url = _parseValidHttpUrl(response.body);
+          final url = protocol.parseValidHttpUrl(response.body);
           if (url != null) return url;
           directError = 'Invalid response from dpaste.org';
         } else {
-          directError = formatHttpError(response.statusCode, response.body);
+          directError = protocol.formatHttpError(response.statusCode, response.body);
         }
       } catch (e) {
         directError = e.toString();
@@ -555,7 +519,10 @@ class LogService extends ChangeNotifier {
 
       // Direct upload can fail on VPN exit IPs (e.g., dpaste.org HTTP 403 Security Check).
       // Relay through the home proxy server so it uploads from the residential IP.
-      final normalizedBase = ProxyClient.normalizeBaseUrl(proxyBaseUrl ?? ProxyClient.defaultBaseUrl);
+      final normalizedBase = ProxyHttpTransport.normalizeBaseUrl(
+        proxyBaseUrl ?? ProxyClient.defaultBaseUrl,
+      );
+      String relayError;
       try {
         final relayResp = await client
             .post(
@@ -569,17 +536,20 @@ class LogService extends ChangeNotifier {
         if (relayResp.statusCode >= 200 && relayResp.statusCode < 300) {
           final decoded = jsonDecode(relayResp.body);
           if (decoded is Map && decoded['url'] is String) {
-            final url = _parseValidHttpUrl(decoded['url'] as String);
+            final url = protocol.parseValidHttpUrl(decoded['url'] as String);
             if (url != null) return url;
           }
+          relayError = 'Invalid response from proxy relay';
         } else {
-          log('[LOGS] Proxy upload relay HTTP ${relayResp.statusCode}: ${formatHttpError(relayResp.statusCode, relayResp.body)}');
+          relayError = protocol.formatHttpError(relayResp.statusCode, relayResp.body);
+          log('[LOGS] Proxy upload relay HTTP ${relayResp.statusCode}: $relayError');
         }
       } catch (e) {
+        relayError = e.toString();
         log('[LOGS] Proxy upload relay failed: $e');
       }
 
-      throw Exception(directError);
+      throw Exception('Direct upload failed ($directError); proxy relay failed ($relayError)');
     } finally {
       if (httpClient == null) client.close();
     }

@@ -9,24 +9,58 @@ class MediaServiceBridge {
   static const MethodChannel _channel = MethodChannel('myou/media_service');
   static Future<dynamic> Function(MethodCall)? _activeHandler;
 
-  final StreamController<String> _commandsController = StreamController<String>.broadcast();
-  final bool _enabled;
+  StreamController<String>? _commandsController;
+  bool _enabled;
+  bool _disposed = false;
   Future<dynamic> Function(MethodCall)? _handler;
 
-  MediaServiceBridge({bool? enabledOverride})
-      : _enabled = enabledOverride ?? (!kIsWeb && Platform.isAndroid) {
+  StreamController<String> _ensureCommandsController() =>
+      _commandsController ??= StreamController<String>.broadcast();
+
+  MediaServiceBridge({bool? enabled}) : _enabled = enabled ?? (!kIsWeb && Platform.isAndroid) {
     if (_enabled) {
-      _handler = (call) async {
-        if (call.method == 'onMediaCommand' && call.arguments is String) {
-          _commandsController.add(call.arguments as String);
-        }
-      };
-      _activeHandler = _handler;
-      _channel.setMethodCallHandler(_handler);
+      _attachHandler();
     }
   }
 
-  Stream<String> get commands => _commandsController.stream;
+  bool get isEnabled => _enabled;
+
+  void _attachHandler() {
+    if (_handler != null && identical(_activeHandler, _handler)) return;
+    _handler ??= (call) async {
+      if (_disposed || !_enabled) return;
+      if (call.method == 'onMediaCommand' && call.arguments is String) {
+        _commandsController?.add(call.arguments as String);
+      }
+    };
+    _activeHandler = _handler;
+    _channel.setMethodCallHandler(_handler);
+  }
+
+  void _detachHandler() {
+    if (_handler != null && identical(_activeHandler, _handler)) {
+      _channel.setMethodCallHandler(null);
+      _activeHandler = null;
+    }
+    _handler = null;
+  }
+
+  void setEnabled(bool enabled) {
+    if (_disposed || _enabled == enabled) return;
+    if (enabled) {
+      _enabled = true;
+      _attachHandler();
+    } else {
+      _enabled = false;
+      unawaited(
+        _invokeStop().whenComplete(() {
+          if (!_enabled) _detachHandler();
+        }),
+      );
+    }
+  }
+
+  Stream<String> get commands => _ensureCommandsController().stream;
 
   Future<void> startOrUpdate({
     required String title,
@@ -45,8 +79,7 @@ class MediaServiceBridge {
     }
   }
 
-  Future<void> stop() async {
-    if (!_enabled) return;
+  Future<void> _invokeStop() async {
     try {
       await _channel.invokeMethod('stop');
     } catch (e) {
@@ -54,15 +87,21 @@ class MediaServiceBridge {
     }
   }
 
+  Future<void> stop() async {
+    if (!_enabled) return;
+    await _invokeStop();
+  }
+
+  @visibleForTesting
   void emitCommandForTest(String command) {
-    _commandsController.add(command);
+    _ensureCommandsController().add(command);
   }
 
   void dispose() {
-    if (_enabled && _handler != null && identical(_activeHandler, _handler)) {
-      _channel.setMethodCallHandler(null);
-      _activeHandler = null;
-    }
-    _commandsController.close();
+    if (_disposed) return;
+    _disposed = true;
+    _enabled = false;
+    _detachHandler();
+    _commandsController?.close();
   }
 }

@@ -6,12 +6,89 @@ class CachedEntry<T> {
 
   CachedEntry._(this.value, this.createdAt, this.expiresAt);
 
-  factory CachedEntry(T value, Duration ttl) {
-    final now = DateTime.now();
-    return CachedEntry._(value, now, now.add(ttl));
+  factory CachedEntry(T value, Duration ttl, {DateTime? now}) {
+    final ts = now ?? DateTime.now();
+    return CachedEntry._(value, ts, ts.add(ttl));
   }
 
-  bool get isExpired => DateTime.now().isAfter(expiresAt);
+  CachedEntry.withBounds(
+    this.value, {
+    required this.createdAt,
+    required this.expiresAt,
+  });
+
+  bool isExpiredAt(DateTime now) => !now.isBefore(expiresAt);
+}
+
+/// Bounded FIFO-on-write TTL map that purges expired entries before evicting the
+/// oldest inserted entry when capacity is reached.
+class BoundedTtlMap<K, V> {
+  final int maxEntries;
+  final DateTime Function()? _clock;
+  final Map<K, CachedEntry<V>> _entries = {};
+
+  BoundedTtlMap({required this.maxEntries, DateTime Function()? clock}) : _clock = clock {
+    if (maxEntries <= 0) {
+      throw ArgumentError.value(maxEntries, 'maxEntries', 'must be positive');
+    }
+  }
+
+  DateTime _now() => _clock?.call() ?? DateTime.now();
+
+  int get length => _entries.length;
+  Iterable<K> get keys => _entries.keys;
+  Iterable<CachedEntry<V>> get values => _entries.values;
+  Iterable<MapEntry<K, CachedEntry<V>>> get entries => _entries.entries;
+
+  bool containsKey(K key) => _entries.containsKey(key);
+  CachedEntry<V>? operator [](K key) => _entries[key];
+
+  CachedEntry<V>? getFresh(K key) {
+    final entry = _entries[key];
+    if (entry != null && !entry.isExpiredAt(_now())) return entry;
+    return null;
+  }
+
+  void put(K key, V value, Duration ttl, {void Function(K evictedKey)? onEvict}) {
+    final now = _now();
+    putEntry(key, CachedEntry(value, ttl, now: now), onEvict: onEvict, now: now);
+  }
+
+  void putEntry(
+    K key,
+    CachedEntry<V> entry, {
+    void Function(K evictedKey)? onEvict,
+    DateTime? now,
+  }) {
+    final ts = now ?? _now();
+    if (_entries.length >= maxEntries && !_entries.containsKey(key)) {
+      final expired = <K>[];
+      for (final item in _entries.entries) {
+        if (item.value.isExpiredAt(ts)) expired.add(item.key);
+      }
+      for (final expiredKey in expired) {
+        _entries.remove(expiredKey);
+        onEvict?.call(expiredKey);
+      }
+      while (_entries.length >= maxEntries) {
+        final oldestKey = _entries.keys.first;
+        _entries.remove(oldestKey);
+        onEvict?.call(oldestKey);
+      }
+    }
+    _entries.remove(key);
+    _entries[key] = entry;
+  }
+
+  CachedEntry<V>? remove(K key) => _entries.remove(key);
+
+  void removeWhere(bool Function(K key, CachedEntry<V> entry) test) {
+    _entries.removeWhere(test);
+  }
+
+  void clear() {
+    _entries.clear();
+  }
 }
 
 /// TTL cache with in-flight request coalescing and epoch-based invalidation
@@ -20,64 +97,81 @@ class CachedEntry<T> {
 class EpochTtlCache<K, V> {
   final Duration defaultTtl;
   final int maxEntries;
+  final DateTime Function()? _clock;
 
-  final Map<K, CachedEntry<V>> _entries = {};
+  final BoundedTtlMap<K, V> _entries;
   final Map<K, Future<V>> _inFlight = {};
+  final Map<K, int> _activeFetches = {};
   final Map<K, int> _epochs = {};
   int _globalEpoch = 0;
 
   EpochTtlCache({
     required this.defaultTtl,
     this.maxEntries = 32,
-  });
+    DateTime Function()? clock,
+  })  : _clock = clock,
+        _entries = BoundedTtlMap<K, V>(maxEntries: maxEntries, clock: clock);
 
+  int get epochCount => _epochs.length;
   Iterable<MapEntry<K, CachedEntry<V>>> get entries => _entries.entries;
   Iterable<CachedEntry<V>> get values => _entries.values;
 
-  CachedEntry<V>? getFresh(K key) {
-    final entry = _entries[key];
-    if (entry != null && !entry.isExpired) return entry;
-    return null;
+  CachedEntry<V>? getFresh(K key) => _entries.getFresh(key);
+  bool hasInFlight(K key) => _inFlight.containsKey(key);
+
+  void _pruneEpochIfIdle(K key) {
+    if ((_activeFetches[key] ?? 0) == 0 &&
+        !_inFlight.containsKey(key) &&
+        !_entries.containsKey(key)) {
+      _epochs.remove(key);
+    }
+  }
+
+  void _pruneEvictedEpoch(K evictedKey) {
+    if ((_activeFetches[evictedKey] ?? 0) == 0 && !_inFlight.containsKey(evictedKey)) {
+      _epochs.remove(evictedKey);
+    }
+  }
+
+  void _bumpPendingEpoch(K key) {
+    if ((_activeFetches[key] ?? 0) > 0 || _inFlight.containsKey(key)) {
+      _epochs[key] = (_epochs[key] ?? 0) + 1;
+      _inFlight.remove(key);
+    }
   }
 
   void putEntry(K key, CachedEntry<V> entry) {
-    _entries[key] = entry;
+    _bumpPendingEpoch(key);
+    _entries.putEntry(key, entry, onEvict: _pruneEvictedEpoch);
   }
 
   void remove(K key) {
+    _bumpPendingEpoch(key);
     _entries.remove(key);
+    _pruneEpochIfIdle(key);
   }
 
   void clearInFlight() {
+    _globalEpoch++;
     _inFlight.clear();
-  }
-
-  void bumpEpoch([K? key]) {
-    if (key == null) {
-      _globalEpoch++;
-    } else {
-      _epochs[key] = (_epochs[key] ?? 0) + 1;
-    }
   }
 
   void invalidateKey(K key) {
     _entries.remove(key);
     _inFlight.remove(key);
-    _epochs[key] = (_epochs[key] ?? 0) + 1;
+    if ((_activeFetches[key] ?? 0) > 0) {
+      _epochs[key] = (_epochs[key] ?? 0) + 1;
+    } else {
+      _epochs.remove(key);
+    }
   }
 
-  void invalidateAll({bool bumpKeyEpochs = true, bool clearPending = true}) {
+  void invalidateAll() {
     _globalEpoch++;
-    if (bumpKeyEpochs) {
-      final keys = <K>{..._entries.keys, ..._inFlight.keys};
-      for (final key in keys) {
-        _epochs[key] = (_epochs[key] ?? 0) + 1;
-      }
-    }
     _entries.clear();
-    if (clearPending) {
-      _inFlight.clear();
-    }
+    _inFlight.clear();
+    // _globalEpoch already invalidates every prior in-flight request, so per-key epochs are redundant.
+    _epochs.clear();
   }
 
   /// Returns a fresh cached entry or coalesces onto an in-flight fetch.
@@ -89,8 +183,9 @@ class EpochTtlCache<K, V> {
     required bool forceRefresh,
     required Future<V> Function() fetch,
     Duration? ttl,
+    Duration Function(V value)? ttlForValue,
     bool Function(V value)? shouldCache,
-    int Function()? externalEpoch,
+    void Function(CachedEntry<V> entry)? onStored,
   }) async {
     if (forceRefresh) {
       invalidateKey(key);
@@ -113,30 +208,32 @@ class EpochTtlCache<K, V> {
     });
     final expectedEpoch = _epochs[key] ?? 0;
     final expectedGlobalEpoch = _globalEpoch;
-    final expectedExternalEpoch = externalEpoch?.call();
 
-    final value = await future;
-    final entry = CachedEntry(value, ttl ?? defaultTtl);
-    final externalValid =
-        externalEpoch == null || externalEpoch() == expectedExternalEpoch;
-    final cacheable = shouldCache == null || shouldCache(value);
-    if (cacheable &&
-        isCreator &&
-        (_epochs[key] ?? 0) == expectedEpoch &&
-        _globalEpoch == expectedGlobalEpoch &&
-        externalValid) {
-      if (_entries.length >= maxEntries && !_entries.containsKey(key)) {
-        _entries.removeWhere((_, v) => v.isExpired);
-        if (_entries.length >= maxEntries) {
-          final oldestKey = _entries.keys.first;
-          _entries.remove(oldestKey);
-          if (!_inFlight.containsKey(oldestKey)) {
-            _epochs.remove(oldestKey);
-          }
-        }
+    _activeFetches[key] = (_activeFetches[key] ?? 0) + 1;
+    try {
+      final value = await future;
+      final entry = CachedEntry(
+        value,
+        ttlForValue?.call(value) ?? ttl ?? defaultTtl,
+        now: _clock?.call(),
+      );
+      final cacheable = shouldCache == null || shouldCache(value);
+      if (cacheable &&
+          isCreator &&
+          (_epochs[key] ?? 0) == expectedEpoch &&
+          _globalEpoch == expectedGlobalEpoch) {
+        _entries.putEntry(key, entry, onEvict: _pruneEvictedEpoch);
+        onStored?.call(entry);
       }
-      _entries[key] = entry;
+      return (entry: entry, cached: false);
+    } finally {
+      final remaining = (_activeFetches[key] ?? 1) - 1;
+      if (remaining <= 0) {
+        _activeFetches.remove(key);
+        _pruneEpochIfIdle(key);
+      } else {
+        _activeFetches[key] = remaining;
+      }
     }
-    return (entry: entry, cached: false);
   }
 }

@@ -1,42 +1,28 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'app_theme.dart';
 import 'feed_chrome_widgets.dart';
+import 'feed_controller.dart';
+import 'media_collection_widgets.dart';
 import 'tv_focusable.dart';
 
 class FeedChannelsTab extends StatelessWidget {
   final bool isTv;
-  final List<WatchedChannelSummary> channels;
-  final bool manageMode;
-  final VoidCallback onToggleManageMode;
-  final Future<void> Function() onRefresh;
+  final FeedController controller;
   final ValueChanged<WatchedChannelSummary> onOpenChannel;
-  final ValueChanged<WatchedChannelSummary> onTogglePin;
-  final void Function(WatchedChannelSummary channel, int delta) onMovePinned;
-  final ValueChanged<WatchedChannelSummary> onHideChannel;
-  final Future<bool> Function(WatchedChannelSummary channel) onConfirmSwipeHide;
-  final ValueChanged<WatchedChannelSummary> onCompleteSwipeHide;
-  final void Function(int oldIndex, int newIndex) onReorderPhoneChannel;
 
   const FeedChannelsTab({
     super.key,
     required this.isTv,
-    required this.channels,
-    required this.manageMode,
-    required this.onToggleManageMode,
-    required this.onRefresh,
+    required this.controller,
     required this.onOpenChannel,
-    required this.onTogglePin,
-    required this.onMovePinned,
-    required this.onHideChannel,
-    required this.onConfirmSwipeHide,
-    required this.onCompleteSwipeHide,
-    required this.onReorderPhoneChannel,
   });
 
   @override
   Widget build(BuildContext context) {
+    final channels = controller.channels;
+    final manageMode = controller.channelsManageMode;
     if (isTv) {
       final tvPinnedIds = manageMode
           ? channels.where((c) => c.isPinned).map((c) => c.stableKey).toList()
@@ -46,7 +32,7 @@ class FeedChannelsTab extends StatelessWidget {
           FeedTvManageToggle(
             toggleKey: const Key('tv_channels_manage_toggle'),
             manageMode: manageMode,
-            onToggle: onToggleManageMode,
+            onToggle: () => controller.setChannelsManageMode(!manageMode),
           ),
           Expanded(
             child: GridView.custom(
@@ -56,7 +42,7 @@ class FeedChannelsTab extends StatelessWidget {
                 crossAxisCount: 3,
                 mainAxisSpacing: 16,
                 crossAxisSpacing: 16,
-                childAspectRatio: manageMode ? 1.75 : 2.4,
+                childAspectRatio: tvScaledAspectRatio(context, manageMode ? 1.75 : 2.4),
               ),
               childrenDelegate: SliverChildBuilderDelegate(
                 (context, index) {
@@ -74,7 +60,7 @@ class FeedChannelsTab extends StatelessWidget {
                     return Container(
                       key: cardKey,
                       decoration: BoxDecoration(
-                        color: const Color(0xFF18181E),
+                        color: AppColors.surfaceBg,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: borderColor),
                       ),
@@ -91,8 +77,9 @@ class FeedChannelsTab extends StatelessWidget {
                                 icon: channel.isPinned
                                     ? Icons.push_pin_rounded
                                     : Icons.push_pin_outlined,
+                                label: channel.isPinned ? 'Unpin channel' : 'Pin channel',
                                 color: channel.isPinned ? Colors.amber : Colors.white70,
-                                onTap: () => onTogglePin(channel),
+                                onTap: () => controller.togglePinChannel(channel),
                               ),
                               if (channel.isPinned) ...[
                                 const SizedBox(width: 6),
@@ -101,10 +88,12 @@ class FeedChannelsTab extends StatelessWidget {
                                   child: _buildTvManageAction(
                                     actionKey: Key('tv_channel_move_up_${channel.stableKey}'),
                                     icon: Icons.arrow_back_rounded,
+                                    label: 'Move channel left',
                                     color: Colors.white70,
+                                    allowFocusWhenDisabled: true,
                                     onTap: canMoveLeft
-                                        ? () => onMovePinned(channel, -1)
-                                        : () {},
+                                        ? () => controller.movePinnedChannel(channel, -1)
+                                        : null,
                                   ),
                                 ),
                                 const SizedBox(width: 6),
@@ -113,10 +102,12 @@ class FeedChannelsTab extends StatelessWidget {
                                   child: _buildTvManageAction(
                                     actionKey: Key('tv_channel_move_down_${channel.stableKey}'),
                                     icon: Icons.arrow_forward_rounded,
+                                    label: 'Move channel right',
                                     color: Colors.white70,
+                                    allowFocusWhenDisabled: true,
                                     onTap: canMoveRight
-                                        ? () => onMovePinned(channel, 1)
-                                        : () {},
+                                        ? () => controller.movePinnedChannel(channel, 1)
+                                        : null,
                                   ),
                                 ),
                               ],
@@ -124,8 +115,9 @@ class FeedChannelsTab extends StatelessWidget {
                               _buildTvManageAction(
                                 actionKey: Key('tv_channel_hide_${channel.stableKey}'),
                                 icon: Icons.visibility_off_outlined,
-                                color: const Color(0xFFFF8A9B),
-                                onTap: () => onHideChannel(channel),
+                                label: 'Hide channel',
+                                color: AppColors.accentPinkSoft,
+                                onTap: () => controller.hideChannel(channel),
                               ),
                             ],
                           ),
@@ -136,13 +128,15 @@ class FeedChannelsTab extends StatelessWidget {
                   return TvFocusable(
                     key: cardKey,
                     autoFocus: index == 0,
-                    scaleFactor: 1.03,
-                    normalBackgroundColor: const Color(0xFF18181E),
-                    normalBorderColor: borderColor,
-                    focusedBackgroundColor: const Color(0xFF24242E),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    onTap: () => onOpenChannel(channel),
+                    style: TvFocusableStyle(
+                      scaleFactor: 1.03,
+                      normalBackgroundColor: AppColors.surfaceBg,
+                      normalBorderColor: borderColor,
+                      focusedBackgroundColor: AppColors.surfaceElevated,
+                      focusedBorderColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    ),
+                    onTap: channel.channelId.isNotEmpty ? () => onOpenChannel(channel) : null,
                     child: _buildChannelCardContent(channel, isTvCard: true),
                   );
                 },
@@ -166,16 +160,17 @@ class FeedChannelsTab extends StatelessWidget {
 
     return RefreshIndicator(
       color: AppColors.brandRed,
-      onRefresh: onRefresh,
+      onRefresh: () => controller.loadTab(FeedTab.channels, refresh: true),
       child: ReorderableListView.builder(
         key: const Key('phone_channels_list'),
         buildDefaultDragHandles: false,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         itemCount: channels.length,
-        onReorder: onReorderPhoneChannel,
+        onReorder: controller.reorderPhoneChannel,
         itemBuilder: (context, index) {
           final channel = channels[index];
+          final swipeGeneration = controller.serverGeneration;
           final borderColor = channel.hasNewVideos
               ? AppColors.brandRed.withValues(alpha: 0.45)
               : (channel.isPinned ? Colors.amber.withValues(alpha: 0.55) : Colors.white12);
@@ -183,11 +178,11 @@ class FeedChannelsTab extends StatelessWidget {
             key: ValueKey('channel_item_${channel.stableKey}'),
             padding: const EdgeInsets.only(bottom: 8),
             child: Dismissible(
-              key: ValueKey('channel_dismiss_${channel.stableKey}'),
+              key: ValueKey('channel_dismiss_${swipeGeneration}_${channel.stableKey}'),
               direction: DismissDirection.endToStart,
               background: Container(
                 decoration: BoxDecoration(
-                  color: const Color(0xFF8B1D1D),
+                  color: AppColors.dangerBg,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 alignment: Alignment.centerRight,
@@ -204,10 +199,11 @@ class FeedChannelsTab extends StatelessWidget {
                   ],
                 ),
               ),
-              confirmDismiss: (_) => onConfirmSwipeHide(channel),
-              onDismissed: (_) => onCompleteSwipeHide(channel),
+              confirmDismiss: (_) => controller.confirmSwipeHideChannel(channel),
+              onDismissed: (_) =>
+                  controller.completeSwipeHideChannel(channel, generation: swipeGeneration),
               child: Material(
-                color: const Color(0xFF18181E),
+                color: AppColors.surfaceBg,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                   side: BorderSide(color: borderColor),
@@ -234,19 +230,33 @@ class FeedChannelsTab extends StatelessWidget {
   Widget _buildTvManageAction({
     required Key actionKey,
     required IconData icon,
+    required String label,
     required Color color,
-    required VoidCallback onTap,
+    bool allowFocusWhenDisabled = false,
+    required VoidCallback? onTap,
   }) {
-    return TvFocusable(
-      key: actionKey,
-      borderRadius: BorderRadius.circular(8),
-      normalBackgroundColor: const Color(0xFF24242E),
-      normalBorderColor: Colors.white12,
-      focusedBackgroundColor: const Color(0xFF353545),
-      focusedBorderColor: Colors.white,
-      padding: const EdgeInsets.all(6),
-      onTap: onTap,
-      child: Icon(icon, color: color, size: 18),
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        label: label,
+        button: true,
+        enabled: onTap != null,
+        child: TvFocusable(
+          key: actionKey,
+          allowFocusWhenDisabled: allowFocusWhenDisabled,
+          style: TvFocusableStyle(
+            borderRadius: BorderRadius.circular(8),
+            normalBackgroundColor: AppColors.surfaceElevated,
+            normalBorderColor: Colors.white12,
+            focusedBackgroundColor: AppColors.surfaceHover,
+            focusedBorderColor: Colors.white,
+            padding: const EdgeInsets.all(6),
+          ),
+          onTap: onTap,
+          child: Icon(icon, color: color, size: 18),
+        ),
+      ),
     );
   }
 
@@ -266,30 +276,25 @@ class FeedChannelsTab extends StatelessWidget {
     return Row(
       children: [
         if (!isTvCard && index != null)
-          ReorderableDragStartListener(
-            key: Key('channel_drag_${channel.stableKey}'),
-            index: index,
-            child: const Padding(
-              padding: EdgeInsets.only(right: 6),
-              child: Icon(Icons.drag_handle_rounded, color: Colors.white38, size: 20),
+          Tooltip(
+            message: 'Reorder channel',
+            excludeFromSemantics: true,
+            child: Semantics(
+              label: 'Reorder channel',
+              child: ReorderableDragStartListener(
+                key: Key('channel_drag_${channel.stableKey}'),
+                index: index,
+                child: const Padding(
+                  padding: EdgeInsets.fromLTRB(6, 8, 10, 8),
+                  child: Icon(Icons.drag_handle_rounded, color: Colors.white38, size: 20),
+                ),
+              ),
             ),
           ),
         Stack(
           clipBehavior: Clip.none,
           children: [
-            ClipOval(
-              child: SizedBox(
-                width: avatarSize,
-                height: avatarSize,
-                child: channel.avatarUrl.isNotEmpty
-                    ? Image.network(
-                        channel.avatarUrl,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => _channelMonogram(channel.name, avatarSize),
-                      )
-                    : _channelMonogram(channel.name, avatarSize),
-              ),
-            ),
+            ChannelAvatar(imageUrl: channel.avatarUrl, name: channel.name, size: avatarSize),
             if (channel.hasNewVideos)
               Positioned(
                 right: -1,
@@ -300,7 +305,7 @@ class FeedChannelsTab extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: AppColors.brandRed,
                     shape: BoxShape.circle,
-                    border: Border.all(color: const Color(0xFF18181E), width: 2),
+                    border: Border.all(color: AppColors.surfaceBg, width: 2),
                   ),
                 ),
               ),
@@ -317,13 +322,22 @@ class FeedChannelsTab extends StatelessWidget {
                 children: [
                   if (channel.isPinned) ...[
                     if (!isTvCard)
-                      InkWell(
-                        key: Key('channel_pin_${channel.stableKey}'),
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => onTogglePin(channel),
-                        child: const Padding(
-                          padding: EdgeInsets.only(right: 4),
-                          child: Icon(Icons.push_pin_rounded, color: Colors.amber, size: 15),
+                      Tooltip(
+                        message: 'Unpin channel',
+                        excludeFromSemantics: true,
+                        child: Semantics(
+                          label: 'Unpin channel',
+                          button: true,
+                          child: InkWell(
+                            key: Key('channel_pin_${channel.stableKey}'),
+                            borderRadius: BorderRadius.circular(18),
+                            onTap: () => controller.togglePinChannel(channel),
+                            child: const SizedBox(
+                              width: 44,
+                              height: 44,
+                              child: Icon(Icons.push_pin_rounded, color: Colors.amber, size: 15),
+                            ),
+                          ),
                         ),
                       )
                     else
@@ -370,7 +384,7 @@ class FeedChannelsTab extends StatelessWidget {
             child: Text(
               badgeText,
               style: const TextStyle(
-                color: Color(0xFFFF8A9B),
+                color: AppColors.accentPinkSoft,
                 fontSize: 10,
                 fontWeight: FontWeight.w700,
                 letterSpacing: 0.4,
@@ -383,35 +397,16 @@ class FeedChannelsTab extends StatelessWidget {
             key: Key('channel_hide_${channel.stableKey}'),
             tooltip: 'Hide channel',
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
             visualDensity: VisualDensity.compact,
-            onPressed: () => onHideChannel(channel),
+            onPressed: () => controller.hideChannel(channel),
             icon: const Icon(Icons.visibility_off_outlined, color: Colors.white54, size: 18),
           )
-        else if (channel.channelId.isNotEmpty && !manageMode) ...[
+        else if (channel.channelId.isNotEmpty && !controller.channelsManageMode) ...[
           const SizedBox(width: 4),
           const Icon(Icons.chevron_right_rounded, color: Colors.white38, size: 20),
         ],
       ],
-    );
-  }
-
-  Widget _channelMonogram(String name, double size) {
-    final trimmed = name.trim();
-    final initial = trimmed.isNotEmpty ? trimmed.characters.first.toUpperCase() : '?';
-    return Container(
-      width: size,
-      height: size,
-      color: const Color(0xFF2B2B36),
-      alignment: Alignment.center,
-      child: Text(
-        initial,
-        style: TextStyle(
-          color: Colors.white70,
-          fontWeight: FontWeight.w700,
-          fontSize: size * 0.42,
-        ),
-      ),
     );
   }
 }

@@ -8,12 +8,7 @@ enum AndroidPlaybackPipeline {
     hwdec: 'mediacodec',
     supportsAutomaticFallback: true,
   ),
-  gpuCopy(
-    id: 'gpu_copy',
-    vo: 'gpu',
-    hwdec: 'mediacodec-copy',
-    supportsAutomaticFallback: false,
-  );
+  gpuCopy(id: 'gpu_copy', vo: 'gpu', hwdec: 'mediacodec-copy', supportsAutomaticFallback: false);
 
   final String id;
   final String vo;
@@ -127,7 +122,10 @@ double computeVideoAspectRatio({
 
   if (aspect != null && aspect.isFinite && aspect > 0) {
     candidate = swap ? (1 / aspect) : aspect;
-  } else if (displayWidth != null && displayHeight != null && displayWidth > 0 && displayHeight > 0) {
+  } else if (displayWidth != null &&
+      displayHeight != null &&
+      displayWidth > 0 &&
+      displayHeight > 0) {
     candidate = swap ? (displayHeight / displayWidth) : (displayWidth / displayHeight);
   } else if (width != null && height != null && width > 0 && height > 0) {
     candidate = swap ? (height / width) : (width / height);

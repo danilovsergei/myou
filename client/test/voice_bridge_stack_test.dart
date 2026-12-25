@@ -19,16 +19,20 @@ void main() {
 
     setUp(() {
       outgoingCalls = [];
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-        outgoingCalls.add(call);
-        return null;
-      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          outgoingCalls.add(call);
+          return null;
+        },
+      );
     });
 
     tearDown(() {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      );
     });
 
     test('stacked bridges route events to top bridge and restore lower bridge on dispose', () async {
@@ -40,11 +44,13 @@ void main() {
       final bridge1 = MethodChannelVoicePlatformBridge()
         ..onLevel = levels1.add
         ..onVoiceKeyPressed = () => keyHits1++;
+      addTearDown(bridge1.dispose);
       await bridge1.setVoiceKeyEnabled(true);
 
       final bridge2 = MethodChannelVoicePlatformBridge()
         ..onLevel = levels2.add
         ..onVoiceKeyPressed = () => keyHits2++;
+      addTearDown(bridge2.dispose);
       await bridge2.setVoiceKeyEnabled(true);
 
       await simulateNativeCall('onVoiceLevel', 0.4);
@@ -57,9 +63,11 @@ void main() {
       // Disposing top bridge (SearchScreen #2) must restore callbacks AND keep voice key enabled for bridge1.
       outgoingCalls.clear();
       bridge2.dispose();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(
-        outgoingCalls.any((c) => c.method == 'setVoiceKeyEnabled' && c.arguments['enabled'] == true),
+        outgoingCalls.any(
+          (c) => c.method == 'setVoiceKeyEnabled' && c.arguments['enabled'] == true,
+        ),
         isTrue,
       );
 
@@ -73,9 +81,11 @@ void main() {
       // Disposing last bridge disables voice key forwarding.
       outgoingCalls.clear();
       bridge1.dispose();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(
-        outgoingCalls.any((c) => c.method == 'setVoiceKeyEnabled' && c.arguments['enabled'] == false),
+        outgoingCalls.any(
+          (c) => c.method == 'setVoiceKeyEnabled' && c.arguments['enabled'] == false,
+        ),
         isTrue,
       );
     });
@@ -84,17 +94,27 @@ void main() {
       final bridge = MethodChannelVoicePlatformBridge();
       addTearDown(bridge.dispose);
 
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-        throw MissingPluginException('no handler');
-      });
+      var calls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          calls++;
+          throw MissingPluginException('no handler');
+        },
+      );
       await expectLater(bridge.cancelRecording(), completes);
+      expect(calls, 1);
 
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-        throw PlatformException(code: 'ERR', message: 'failed');
-      });
+      calls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          calls++;
+          throw PlatformException(code: 'ERR', message: 'failed');
+        },
+      );
       await expectLater(bridge.cancelRecording(), completes);
+      expect(calls, 1);
     });
   });
 }

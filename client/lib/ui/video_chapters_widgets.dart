@@ -1,25 +1,14 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import 'app_theme.dart';
 
 /// Formats a chapter start timestamp as `MM:SS` or `HH:MM:SS`.
-String formatChapterTimestamp(int totalSeconds) {
-  final safe = totalSeconds < 0 ? 0 : totalSeconds;
-  final hours = safe ~/ 3600;
-  final minutes = (safe % 3600) ~/ 60;
-  final seconds = safe % 60;
-  if (hours > 0) {
-    return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-  }
-  return '$minutes:${seconds.toString().padLeft(2, '0')}';
-}
+String formatChapterTimestamp(int totalSeconds) => formatDurationSeconds(totalSeconds);
 
 /// Computes normalized interior chapter boundary positions in `(0.0, 1.0)`.
 /// Excludes `0:00` and timestamps at or past [totalDuration].
-List<double> computeChapterMarkerFractions(
-  List<VideoChapter> chapters,
-  Duration totalDuration,
-) {
+List<double> computeChapterMarkerFractions(List<VideoChapter> chapters, Duration totalDuration) {
   final totalMs = totalDuration.inMilliseconds;
   if (chapters.isEmpty || totalMs <= 0) return const [];
   final fractions = <double>[];
@@ -43,7 +32,7 @@ class ChapterSliderTrackShape extends RoundedRectSliderTrackShape {
   const ChapterSliderTrackShape({
     this.markerFractions = const [],
     this.markerColor = Colors.white,
-    this.markerBorderColor = const Color(0xCC000000),
+    this.markerBorderColor = Colors.black87,
   });
 
   @override
@@ -120,7 +109,7 @@ class ChapterProgressBar extends StatelessWidget {
       value: progress.clamp(0.0, 1.0),
       minHeight: minHeight,
       backgroundColor: Colors.white24,
-      color: const Color(0xFFFF0033),
+      color: AppColors.brandRed,
     );
     if (markerFractions.isEmpty) return bar;
 
@@ -177,7 +166,7 @@ class _ChapterListRow extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Material(
-        color: isActive ? const Color(0x28FF0033) : const Color(0xFF202029),
+        color: isActive ? AppColors.brandRed.withValues(alpha: 0.16) : AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           key: rowKey,
@@ -188,7 +177,7 @@ class _ChapterListRow extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
               border: Border.all(
-                color: isActive ? const Color(0x99FF0033) : Colors.transparent,
+                color: isActive ? AppColors.brandRed.withValues(alpha: 0.6) : Colors.transparent,
               ),
             ),
             child: Row(
@@ -196,7 +185,7 @@ class _ChapterListRow extends StatelessWidget {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                   decoration: BoxDecoration(
-                    color: isActive ? const Color(0xFFFF0033) : const Color(0xFF2C2C38),
+                    color: isActive ? AppColors.brandRed : AppColors.surfaceHover,
                     borderRadius: BorderRadius.circular(5),
                   ),
                   child: Text(
@@ -224,7 +213,7 @@ class _ChapterListRow extends StatelessWidget {
                 ),
                 if (isActive) ...[
                   const SizedBox(width: 6),
-                  const Icon(Icons.play_arrow_rounded, color: Color(0xFFFF335C), size: 18),
+                  const Icon(Icons.play_arrow_rounded, color: AppColors.brandRed, size: 18),
                 ],
               ],
             ),
@@ -266,7 +255,7 @@ class _PortraitChaptersSectionState extends State<PortraitChaptersSection> {
       width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF18181F),
+        color: AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: Colors.white10),
       ),
@@ -279,17 +268,13 @@ class _PortraitChaptersSectionState extends State<PortraitChaptersSection> {
               const SizedBox(width: 6),
               const Text(
                 'Chapters',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
+                style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
               ),
               const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF2A2A35),
+                  color: AppColors.surfaceHover,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
@@ -322,16 +307,13 @@ class _PortraitChaptersSectionState extends State<PortraitChaptersSection> {
                   size: 18,
                 ),
                 label: Text(
-                  _expanded
-                      ? 'Show fewer chapters'
-                      : 'Show all ${widget.chapters.length} chapters',
+                  _expanded ? 'Show fewer chapters' : 'Show all ${widget.chapters.length} chapters',
                   style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
                 style: TextButton.styleFrom(
                   foregroundColor: Colors.grey[300],
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(44, 44),
                 ),
               ),
             ),

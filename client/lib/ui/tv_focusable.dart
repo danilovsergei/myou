@@ -2,6 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'app_theme.dart';
+
+/// Scales a TV grid card's aspect ratio to accommodate enlarged system font sizes.
+double tvScaledAspectRatio(BuildContext context, double baseRatio) {
+  final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+  return baseRatio / (0.65 + 0.35 * textScale);
+}
 
 /// Default hold duration for TV remote long-press OK actions.
 const Duration kTvLongPressDuration = Duration(milliseconds: 450);
@@ -33,25 +40,15 @@ class TvLongPressActionScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(covariant TvLongPressActionScope oldWidget) {
-    return onLongPress != oldWidget.onLongPress ||
-        longPressDuration != oldWidget.longPressDuration;
+    return onLongPress != oldWidget.onLongPress || longPressDuration != oldWidget.longPressDuration;
   }
 }
 
-class TvFocusable extends StatefulWidget {
-  final Widget child;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-  final Duration? longPressDuration;
-  final VoidCallback? onLeft;
-  final VoidCallback? onRight;
-  final VoidCallback? onUp;
-  final VoidCallback? onDown;
+/// Visual styling options for [TvFocusable].
+class TvFocusableStyle {
   final BorderRadius? borderRadius;
   final EdgeInsetsGeometry? padding;
   final EdgeInsetsGeometry? margin;
-  final bool autoFocus;
-  final FocusNode? focusNode;
   final Color? normalBackgroundColor;
   final Color? normalBorderColor;
   final Color? focusedBackgroundColor;
@@ -59,21 +56,10 @@ class TvFocusable extends StatefulWidget {
   final double? focusedBorderWidth;
   final double? scaleFactor;
 
-  const TvFocusable({
-    super.key,
-    required this.child,
-    required this.onTap,
-    this.onLongPress,
-    this.longPressDuration,
-    this.onLeft,
-    this.onRight,
-    this.onUp,
-    this.onDown,
+  const TvFocusableStyle({
     this.borderRadius,
     this.padding,
     this.margin,
-    this.autoFocus = false,
-    this.focusNode,
     this.normalBackgroundColor,
     this.normalBorderColor,
     this.focusedBackgroundColor,
@@ -81,24 +67,74 @@ class TvFocusable extends StatefulWidget {
     this.focusedBorderWidth,
     this.scaleFactor,
   });
+}
+
+class TvFocusable extends StatefulWidget {
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final VoidCallback? onLeft;
+  final VoidCallback? onRight;
+  final VoidCallback? onUp;
+  final VoidCallback? onDown;
+  final bool autoFocus;
+  final bool allowFocusWhenDisabled;
+  final FocusNode? focusNode;
+  final TvFocusableStyle style;
+
+  const TvFocusable({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.onLongPress,
+    this.onLeft,
+    this.onRight,
+    this.onUp,
+    this.onDown,
+    this.autoFocus = false,
+    this.allowFocusWhenDisabled = false,
+    this.focusNode,
+    this.style = const TvFocusableStyle(),
+  });
 
   @override
   State<TvFocusable> createState() => _TvFocusableState();
 }
 
+class TvLongPressTimer {
+  Timer? _timer;
+  bool _selectDown = false;
+  bool _fired = false;
+
+  bool get isActive => _selectDown || _fired;
+  bool get shouldTapOnRelease => _selectDown && !_fired;
+
+  void start(Duration duration, bool Function() isValid, VoidCallback onLongPress) {
+    cancel();
+    _selectDown = true;
+    _timer = Timer(duration, () {
+      if (!isValid() || !_selectDown) return;
+      _fired = true;
+      _selectDown = false;
+      _timer = null;
+      onLongPress();
+    });
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+    _selectDown = false;
+    _fired = false;
+  }
+}
+
 class _TvFocusableState extends State<TvFocusable> {
   late FocusNode _focusNode;
   bool _isFocused = false;
-  Timer? _longPressTimer;
-  bool _selectDown = false;
-  bool _longPressFired = false;
+  final TvLongPressTimer _longPress = TvLongPressTimer();
 
-  void _cancelLongPressTimer() {
-    _longPressTimer?.cancel();
-    _longPressTimer = null;
-    _selectDown = false;
-    _longPressFired = false;
-  }
+  void _cancelLongPressTimer() => _longPress.cancel();
 
   @override
   void initState() {
@@ -119,39 +155,27 @@ class _TvFocusableState extends State<TvFocusable> {
         final scope = mounted ? TvLongPressActionScope.maybeOf(context) : null;
         final effectiveLongPress = widget.onLongPress ?? scope?.onLongPress;
         if (effectiveLongPress == null) {
-          if (isDown) {
-            widget.onTap();
+          if (isDown && widget.onTap != null) {
+            widget.onTap!();
             return KeyEventResult.handled;
           }
           return KeyEventResult.ignored;
         }
 
-        final effectiveDuration = widget.longPressDuration ??
-            scope?.longPressDuration ??
-            kTvLongPressDuration;
+        final effectiveDuration = scope?.longPressDuration ?? kTvLongPressDuration;
 
         if (isDown) {
-          _cancelLongPressTimer();
-          _selectDown = true;
-          _longPressTimer = Timer(effectiveDuration, () {
-            if (!mounted || !_selectDown) return;
-            _longPressFired = true;
-            _selectDown = false;
-            _longPressTimer = null;
-            effectiveLongPress();
-          });
+          _longPress.start(effectiveDuration, () => mounted, effectiveLongPress);
           return KeyEventResult.handled;
         }
         if (isRepeat) {
-          return (_selectDown || _longPressFired)
-              ? KeyEventResult.handled
-              : KeyEventResult.ignored;
+          return _longPress.isActive ? KeyEventResult.handled : KeyEventResult.ignored;
         }
         if (isUp) {
-          final shouldTap = _selectDown && !_longPressFired;
-          _cancelLongPressTimer();
+          final shouldTap = _longPress.shouldTapOnRelease;
+          _longPress.cancel();
           if (shouldTap) {
-            widget.onTap();
+            widget.onTap?.call();
           }
           return KeyEventResult.handled;
         }
@@ -180,15 +204,20 @@ class _TvFocusableState extends State<TvFocusable> {
     };
   }
 
+  void _releaseFocusNode(FocusNode node, {required bool owned}) {
+    node.removeListener(_onFocusChange);
+    node.onKeyEvent = null;
+    if (owned) {
+      node.dispose();
+    }
+  }
+
   @override
   void didUpdateWidget(TvFocusable oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.focusNode != oldWidget.focusNode) {
       _cancelLongPressTimer();
-      _focusNode.removeListener(_onFocusChange);
-      if (oldWidget.focusNode == null) {
-        _focusNode.dispose();
-      }
+      _releaseFocusNode(_focusNode, owned: oldWidget.focusNode == null);
       _focusNode = widget.focusNode ?? FocusNode();
       _configureFocusNode(_focusNode);
     }
@@ -197,10 +226,7 @@ class _TvFocusableState extends State<TvFocusable> {
   @override
   void dispose() {
     _cancelLongPressTimer();
-    _focusNode.removeListener(_onFocusChange);
-    if (widget.focusNode == null) {
-      _focusNode.dispose();
-    }
+    _releaseFocusNode(_focusNode, owned: widget.focusNode == null);
     super.dispose();
   }
 
@@ -222,43 +248,50 @@ class _TvFocusableState extends State<TvFocusable> {
 
   @override
   Widget build(BuildContext context) {
-    final radius = widget.borderRadius ?? BorderRadius.circular(10);
-    final accent = widget.focusedBorderColor ?? const Color(0xFF0D7FF2);
+    final s = widget.style;
+    final radius = s.borderRadius ?? BorderRadius.circular(10);
+    final accent = s.focusedBorderColor ?? AppColors.tvFocusBlue;
 
-    return Focus(
-      focusNode: _focusNode,
-      autofocus: widget.autoFocus,
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOut,
-          margin: widget.margin,
-          padding: widget.padding,
-          transform: _isFocused && widget.scaleFactor != null
-              ? Matrix4.diagonal3Values(widget.scaleFactor!, widget.scaleFactor!, 1.0)
-              : null,
-          transformAlignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: radius,
-            color: _isFocused
-                ? (widget.focusedBackgroundColor ?? accent.withValues(alpha: 0.22))
-                : (widget.normalBackgroundColor ?? Colors.transparent),
-            border: Border.all(
-              color: _isFocused ? accent : (widget.normalBorderColor ?? Colors.transparent),
-              width: _isFocused ? (widget.focusedBorderWidth ?? 2.5) : 1.0,
-            ),
-            boxShadow: _isFocused
-                ? [
-                    BoxShadow(
-                      color: accent.withValues(alpha: 0.45),
-                      blurRadius: 14,
-                      spreadRadius: 2,
-                    ),
-                  ]
+    final isEnabled = widget.onTap != null || widget.onLongPress != null;
+    return Semantics(
+      button: true,
+      enabled: isEnabled,
+      child: Focus(
+        focusNode: _focusNode,
+        autofocus: widget.autoFocus,
+        canRequestFocus: isEnabled || widget.allowFocusWhenDisabled,
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+            margin: s.margin,
+            padding: s.padding,
+            transform: _isFocused && s.scaleFactor != null
+                ? Matrix4.diagonal3Values(s.scaleFactor!, s.scaleFactor!, 1.0)
                 : null,
+            transformAlignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              color: _isFocused
+                  ? (s.focusedBackgroundColor ?? accent.withValues(alpha: 0.22))
+                  : (s.normalBackgroundColor ?? Colors.transparent),
+              border: Border.all(
+                color: _isFocused ? accent : (s.normalBorderColor ?? Colors.transparent),
+                width: _isFocused ? (s.focusedBorderWidth ?? 2.5) : 1.0,
+              ),
+              boxShadow: _isFocused
+                  ? [
+                      BoxShadow(
+                        color: accent.withValues(alpha: 0.45),
+                        blurRadius: 14,
+                        spreadRadius: 2,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: widget.child,
           ),
-          child: widget.child,
         ),
       ),
     );

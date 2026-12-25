@@ -3,19 +3,22 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import '../services/app_settings_service.dart';
 import '../services/proxy_client.dart';
-import '../services/video_share_service.dart';
 import '../services/voice_input_service.dart';
+import 'app_theme.dart';
 import 'channel_screen.dart';
+import 'search_results_widgets.dart';
 import 'tv_focusable.dart';
-import 'video_thumbnail_card.dart';
+import 'video_search_controller.dart';
 
 /// Full-screen YouTube-style search page for both Phone and Google TV.
 /// On TV, shows a single top-bar search pill (short-press OK to type, hold OK anywhere
 /// to voice search) and auto-searches after voice input while keeping focus on the bar.
 class SearchScreen extends StatefulWidget {
   final ProxyClient proxyClient;
+  final AppSettingsService? settingsService;
   final bool isTv;
   final ValueChanged<RecommendedVideo> onSelectVideo;
   final VoiceInputService? voiceInputService;
@@ -24,6 +27,7 @@ class SearchScreen extends StatefulWidget {
   const SearchScreen({
     super.key,
     required this.proxyClient,
+    this.settingsService,
     required this.isTv,
     required this.onSelectVideo,
     this.voiceInputService,
@@ -34,7 +38,7 @@ class SearchScreen extends StatefulWidget {
   State<SearchScreen> createState() => _SearchScreenState();
 }
 
-class _SearchScreenState extends State<SearchScreen> {
+class _SearchScreenState extends State<SearchScreen> with WidgetsBindingObserver {
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode(debugLabel: 'search_query_field');
   final FocusNode _voiceFocusNode = FocusNode(debugLabel: 'search_voice_button');
@@ -45,27 +49,20 @@ class _SearchScreenState extends State<SearchScreen> {
 
   late final VoiceInputService _voiceService;
   late final bool _ownsVoiceService;
+  late final VideoSearchController _searchController;
 
-  Timer? _rootLongPressTimer;
-  bool _rootSelectDown = false;
-  bool _rootLongPressFired = false;
+  final TvLongPressTimer _rootLongPress = TvLongPressTimer();
 
   bool _tvEditingQuery = false;
-  int _searchGeneration = 0;
-  String _activeQuery = '';
-  List<SearchChannel> _channels = const [];
-  List<RecommendedVideo> _videos = const [];
-  bool _loading = false;
-  bool _hasSearched = false;
-  String? _error;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _searchController = VideoSearchController(proxyClient: widget.proxyClient);
     _ownsVoiceService = widget.voiceInputService == null;
     _voiceService = widget.voiceInputService ?? VoiceInputService(proxyClient: widget.proxyClient);
     _voiceService.addListener(_onVoiceStateChanged);
-    _voiceService.setVoiceKeyCallback(_handleVoiceButtonTap);
     if (widget.autoStartVoice) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -75,25 +72,38 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final isCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    _voiceService.setVoiceKeyCallback(isCurrent ? _handleVoiceButtonTap : null);
+  }
+
   void _onVoiceStateChanged() {
     if (mounted) setState(() {});
   }
 
-  void _cancelRootLongPress() {
-    _rootLongPressTimer?.cancel();
-    _rootLongPressTimer = null;
-    _rootSelectDown = false;
-    _rootLongPressFired = false;
+  void _cancelRootLongPress() => _rootLongPress.cancel();
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if ((state == AppLifecycleState.paused || state == AppLifecycleState.hidden) &&
+        _voiceService.state == VoiceInputState.listening &&
+        !_voiceService.isAwaitingStart) {
+      unawaited(_voiceService.cancel());
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _cancelRootLongPress();
     _voiceService.setVoiceKeyCallback(null);
     _voiceService.removeListener(_onVoiceStateChanged);
     if (_ownsVoiceService) {
       _voiceService.dispose();
     }
+    _searchController.dispose();
     _controller.dispose();
     _focusNode.dispose();
     _voiceFocusNode.dispose();
@@ -133,9 +143,9 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _focusBelowTopBar() {
-    if (_channels.isNotEmpty || _videos.isNotEmpty) {
+    if (_searchController.hasResults) {
       _firstResultFocusNode.requestFocus();
-    } else if (_error != null) {
+    } else if (_searchController.error != null) {
       _retryFocusNode.requestFocus();
     }
   }
@@ -147,6 +157,7 @@ class _SearchScreenState extends State<SearchScreen> {
           channelId: channel.channelId,
           initialChannelName: channel.name,
           proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
           isTv: widget.isTv,
           onSelectVideo: widget.onSelectVideo,
         ),
@@ -180,21 +191,15 @@ class _SearchScreenState extends State<SearchScreen> {
     }
 
     if (event is KeyDownEvent) {
-      _cancelRootLongPress();
-      _rootSelectDown = true;
-      _rootLongPressTimer = Timer(kTvLongPressDuration, () {
-        if (!mounted || !_rootSelectDown || _tvEditingQuery) return;
-        _rootLongPressFired = true;
-        _rootSelectDown = false;
-        _rootLongPressTimer = null;
-        unawaited(_handleVoiceButtonTap());
-      });
+      _rootLongPress.start(
+        kTvLongPressDuration,
+        () => mounted && !_tvEditingQuery,
+        () => unawaited(_handleVoiceButtonTap()),
+      );
       return KeyEventResult.handled;
     }
     if (event is KeyRepeatEvent) {
-      return (_rootSelectDown || _rootLongPressFired)
-          ? KeyEventResult.handled
-          : KeyEventResult.ignored;
+      return _rootLongPress.isActive ? KeyEventResult.handled : KeyEventResult.ignored;
     }
     if (event is KeyUpEvent) {
       _cancelRootLongPress();
@@ -204,6 +209,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _handleVoiceButtonTap() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     if (_voiceService.state == VoiceInputState.listening) {
       await _voiceService.stopListening();
       return;
@@ -228,9 +234,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (text.isEmpty) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
-          ..showSnackBar(
-            const SnackBar(content: Text("Didn't catch that. Try speaking again.")),
-          );
+          ..showSnackBar(const SnackBar(content: Text("Didn't catch that. Try speaking again.")));
         return;
       }
       _controller.text = text;
@@ -243,12 +247,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(e.toString()),
-            backgroundColor: const Color(0xFF8B1D1D),
-          ),
-        );
+        ..showSnackBar(SnackBar(content: Text(e.toString()), backgroundColor: AppColors.dangerBg));
     }
   }
 
@@ -259,63 +258,34 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Future<void> _runSearch({bool refresh = false}) async {
     final rawText = _controller.text.trim();
-    final query = (refresh && rawText.isEmpty) ? _activeQuery : rawText;
+    final query = (refresh && rawText.isEmpty) ? _searchController.activeQuery : rawText;
     if (query.isEmpty) return;
 
     _focusNode.unfocus();
     if (widget.isTv && _tvEditingQuery) {
       setState(() => _tvEditingQuery = false);
     }
-    final gen = ++_searchGeneration;
-    final isSameQueryRefresh = refresh && query == _activeQuery;
-
-    setState(() {
-      _activeQuery = query;
-      _hasSearched = true;
-      _loading = true;
-      _error = null;
-      if (!isSameQueryRefresh) {
-        _channels = const [];
-        _videos = const [];
-      }
-    });
-
     _scheduleTvQueryButtonFocus();
 
-    try {
-      final results = await widget.proxyClient.searchVideos(query, refresh: refresh);
-      if (!mounted || gen != _searchGeneration) return;
-      final channels = widget.proxyClient.channelsForSearch(query);
-      if (refresh) {
-        widget.proxyClient.watchProgress.reconcileWithServer(results);
-      }
-      setState(() {
-        _channels = channels;
-        _videos = results;
-        _loading = false;
-      });
-      _scheduleTvQueryButtonFocus();
-    } catch (e) {
-      if (!mounted || gen != _searchGeneration) return;
-      setState(() {
-        _error = e.toString();
-        _loading = false;
-      });
-      if (_channels.isNotEmpty || _videos.isNotEmpty) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text('Search failed: $e'),
-              backgroundColor: const Color(0xFF8B1D1D),
-              action: SnackBarAction(
-                label: 'Retry',
-                textColor: Colors.white,
-                onPressed: () => _runSearch(refresh: true),
-              ),
+    await _searchController.search(query, refresh: refresh);
+    if (!mounted) return;
+    final err = _searchController.error;
+    if (err != null && _searchController.hasResults) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Search failed: $err'),
+            backgroundColor: AppColors.dangerBg,
+            action: SnackBarAction(
+              label: 'Retry',
+              textColor: Colors.white,
+              onPressed: () => _runSearch(refresh: true),
             ),
-          );
-      }
+          ),
+        );
+    } else if (err == null) {
+      _scheduleTvQueryButtonFocus();
     }
   }
 
@@ -333,12 +303,12 @@ class _SearchScreenState extends State<SearchScreen> {
         unawaited(_runSearch());
       },
       style: const TextStyle(color: Colors.white, fontSize: 16),
-      cursorColor: const Color(0xFFFF0033),
+      cursorColor: AppColors.brandRed,
       decoration: InputDecoration(
         hintText: 'Search YouTube...',
         hintStyle: TextStyle(color: Colors.grey[500]),
         filled: true,
-        fillColor: const Color(0xFF222228),
+        fillColor: AppColors.surfaceElevated,
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         border: OutlineInputBorder(
@@ -376,25 +346,25 @@ class _SearchScreenState extends State<SearchScreen> {
     final String label;
     final Color labelColor;
     final Widget leading;
-    final VoidCallback onTap;
+    final VoidCallback? onTap;
 
     if (isListening) {
-      bg = const Color(0xFF7F1D1D);
-      focusedBg = const Color(0xFFB91C1C);
+      bg = AppColors.dangerBg;
+      focusedBg = AppColors.errorRed;
       label = 'Listening... Speak now (OK to stop)';
       labelColor = Colors.white;
       leading = const Icon(Icons.stop_circle, color: Colors.white, size: 20);
       onTap = _handleVoiceButtonTap;
     } else if (isTranscribing) {
-      bg = const Color(0xFF1E3A8A);
-      focusedBg = const Color(0xFF1D4ED8);
+      bg = AppColors.bannerBg;
+      focusedBg = AppColors.tvFocusBlue;
       label = 'Transcribing with Gemini...';
       labelColor = Colors.white;
       leading = _buildVoiceIcon();
-      onTap = () {};
+      onTap = null;
     } else {
-      bg = const Color(0xFF222228);
-      focusedBg = const Color(0xFF2B2B36);
+      bg = AppColors.surfaceElevated;
+      focusedBg = AppColors.surfaceHover;
       label = queryText.isNotEmpty ? queryText : 'Press OK to type • Hold OK to speak';
       labelColor = queryText.isNotEmpty ? Colors.white : Colors.grey[400]!;
       leading = Icon(Icons.search, color: Colors.grey[300], size: 20);
@@ -404,14 +374,17 @@ class _SearchScreenState extends State<SearchScreen> {
     return TvFocusable(
       key: const Key('search_query_button'),
       focusNode: _queryButtonFocusNode,
+      allowFocusWhenDisabled: isTranscribing,
       autoFocus: true,
       onDown: _focusBelowTopBar,
-      borderRadius: BorderRadius.circular(24),
-      normalBackgroundColor: bg,
-      normalBorderColor: Colors.white24,
-      focusedBackgroundColor: focusedBg,
-      focusedBorderColor: Colors.white,
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+      style: TvFocusableStyle(
+        borderRadius: BorderRadius.circular(24),
+        normalBackgroundColor: bg,
+        normalBorderColor: Colors.white24,
+        focusedBackgroundColor: focusedBg,
+        focusedBorderColor: Colors.white,
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+      ),
       onTap: onTap,
       child: Row(
         children: [
@@ -445,22 +418,18 @@ class _SearchScreenState extends State<SearchScreen> {
       },
       child: TvLongPressActionScope(
         onLongPress: (widget.isTv && !_tvEditingQuery) ? _handleVoiceButtonTap : null,
-        longPressDuration: kTvLongPressDuration,
         child: Focus(
           focusNode: _rootFocusNode,
           onKeyEvent: _handleRootKeyEvent,
           child: Scaffold(
-            backgroundColor: const Color(0xFF0F0F0F),
+            backgroundColor: AppColors.scaffoldBg,
             appBar: AppBar(
               automaticallyImplyLeading: !widget.isTv,
-              backgroundColor: const Color(0xFF0F0F0F),
+              backgroundColor: AppColors.scaffoldBg,
               surfaceTintColor: Colors.transparent,
               titleSpacing: widget.isTv ? 20 : 0,
               title: widget.isTv
-                  ? Padding(
-                      padding: const EdgeInsets.only(right: 20),
-                      child: _buildTvTopBar(),
-                    )
+                  ? Padding(padding: const EdgeInsets.only(right: 20), child: _buildTvTopBar())
                   : Padding(
                       padding: const EdgeInsets.only(right: 4),
                       child: _buildQueryTextField(isTvEdit: false),
@@ -474,7 +443,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         tooltip: _voiceService.state == VoiceInputState.listening
                             ? 'Stop listening'
                             : 'Voice search',
-                        focusColor: const Color(0x4DFFFFFF),
+                        focusColor: Colors.white30,
                         onPressed: _voiceService.state == VoiceInputState.transcribing
                             ? null
                             : _handleVoiceButtonTap,
@@ -486,7 +455,21 @@ class _SearchScreenState extends State<SearchScreen> {
             body: Column(
               children: [
                 if (_voiceService.state != VoiceInputState.idle) _buildVoiceBanner(),
-                Expanded(child: _buildBody()),
+                Expanded(
+                  child: ListenableBuilder(
+                    listenable: _searchController,
+                    builder: (_, _) => SearchResultsBody(
+                      controller: _searchController,
+                      isTv: widget.isTv,
+                      queryButtonFocusNode: _queryButtonFocusNode,
+                      firstResultFocusNode: _firstResultFocusNode,
+                      retryFocusNode: _retryFocusNode,
+                      onRetry: _runSearch,
+                      onOpenChannel: _openChannel,
+                      onSelectVideo: widget.onSelectVideo,
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -497,15 +480,16 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Widget _buildVoiceIcon() {
     return switch (_voiceService.state) {
-      VoiceInputState.listening => const Icon(Icons.stop_circle, color: Color(0xFFFF3B30), size: 20),
+      VoiceInputState.listening => const Icon(
+        Icons.stop_circle,
+        color: AppColors.errorRed,
+        size: 20,
+      ),
       VoiceInputState.transcribing => const SizedBox(
-          width: 18,
-          height: 18,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            color: Colors.white,
-          ),
-        ),
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+      ),
       VoiceInputState.idle => const Icon(Icons.mic, color: Colors.white, size: 20),
     };
   }
@@ -516,14 +500,14 @@ class _SearchScreenState extends State<SearchScreen> {
       value: isListening ? _voiceService.level.clamp(0.05, 1.0) : null,
       minHeight: 3,
       backgroundColor: Colors.white12,
-      color: isListening ? const Color(0xFFFF3B30) : const Color(0xFF60A5FA),
+      color: isListening ? AppColors.errorRed : AppColors.accentSky,
     );
     if (widget.isTv) {
       return Container(
         key: const Key('voice_listening_banner'),
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
-        color: const Color(0xFF0F0F0F),
+        color: AppColors.scaffoldBg,
         child: progressBar,
       );
     }
@@ -531,7 +515,7 @@ class _SearchScreenState extends State<SearchScreen> {
       key: const Key('voice_listening_banner'),
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      color: const Color(0xFF1E1E26),
+      color: AppColors.surfaceElevated,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -541,13 +525,13 @@ class _SearchScreenState extends State<SearchScreen> {
               Icon(
                 isListening ? Icons.mic : Icons.auto_awesome,
                 size: 18,
-                color: isListening ? const Color(0xFFFF3B30) : const Color(0xFF60A5FA),
+                color: isListening ? AppColors.errorRed : AppColors.accentSky,
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   isListening
-                      ? 'Listening... Speak now (press OK to stop)'
+                      ? 'Listening... Speak now (tap mic to stop)'
                       : 'Transcribing with Gemini...',
                   style: const TextStyle(color: Colors.white, fontSize: 13),
                 ),
@@ -560,330 +544,4 @@ class _SearchScreenState extends State<SearchScreen> {
       ),
     );
   }
-
-  Widget _buildBody() {
-    if (!_hasSearched && !_loading) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: widget.isTv
-              ? [
-                  Icon(Icons.mic, size: 56, color: Colors.grey[500]),
-                  const SizedBox(height: 12),
-                  Text(
-                    'Hold OK anywhere to voice search',
-                    style: TextStyle(color: Colors.grey[300], fontSize: 16),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Short-press OK on the search bar to type',
-                    style: TextStyle(color: Colors.grey[500], fontSize: 13),
-                  ),
-                ]
-              : [
-                  Icon(Icons.search, size: 56, color: Colors.grey[700]),
-                  const SizedBox(height: 12),
-                  Text(
-                    'Search YouTube videos',
-                    style: TextStyle(color: Colors.grey[400], fontSize: 16),
-                  ),
-                ],
-        ),
-      );
-    }
-
-    if (_loading && _channels.isEmpty && _videos.isEmpty) {
-      return const Center(
-        child: CircularProgressIndicator(color: Color(0xFFFF0033)),
-      );
-    }
-
-    if (_error != null && _channels.isEmpty && _videos.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.error_outline, color: Color(0xFFFF5252), size: 44),
-                const SizedBox(height: 12),
-                Text(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.grey[300], fontSize: 13),
-                ),
-                const SizedBox(height: 16),
-                if (widget.isTv)
-                  TvFocusable(
-                    key: const Key('search_retry_button'),
-                    focusNode: _retryFocusNode,
-                    onUp: () => _queryButtonFocusNode.requestFocus(),
-                    borderRadius: BorderRadius.circular(24),
-                    normalBackgroundColor: const Color(0xFFFF0033),
-                    focusedBackgroundColor: const Color(0xFFFF1A47),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                    onTap: () => _runSearch(refresh: true),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.refresh, color: Colors.white, size: 20),
-                        SizedBox(width: 8),
-                        Text(
-                          'Retry',
-                          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-                        ),
-                      ],
-                    ),
-                  )
-                else
-                  ElevatedButton.icon(
-                    key: const Key('search_retry_button'),
-                    focusNode: _retryFocusNode,
-                    onPressed: () => _runSearch(refresh: true),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFFF0033),
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Retry'),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    if (_channels.isEmpty && _videos.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            'No videos found for "$_activeQuery".',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.grey[400], fontSize: 15),
-          ),
-        ),
-      );
-    }
-
-    return ListenableBuilder(
-      listenable: widget.proxyClient.watchProgress,
-      builder: (context, _) {
-        if (widget.isTv) {
-          return CustomScrollView(
-            key: const Key('search_tv_grid'),
-            slivers: [
-              if (_channels.isNotEmpty)
-                SliverPadding(
-                  padding: EdgeInsets.fromLTRB(24, 20, 24, _videos.isNotEmpty ? 4 : 24),
-                  sliver: SliverList.separated(
-                    itemCount: _channels.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 12),
-                    itemBuilder: (context, index) {
-                      final channel = _channels[index];
-                      return TvFocusable(
-                        key: Key('search_channel_${channel.channelId}'),
-                        focusNode: index == 0 ? _firstResultFocusNode : null,
-                        onUp: index == 0 ? () => _queryButtonFocusNode.requestFocus() : null,
-                        normalBackgroundColor: const Color(0xFF18181E),
-                        normalBorderColor: Colors.white12,
-                        focusedBackgroundColor: const Color(0xFF242430),
-                        focusedBorderColor: Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-                        onTap: () => _openChannel(channel),
-                        child: _buildChannelCardContent(channel, isTv: true),
-                      );
-                    },
-                  ),
-                ),
-              if (_videos.isNotEmpty)
-                SliverPadding(
-                  padding: const EdgeInsets.all(24),
-                  sliver: SliverGrid(
-                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 20,
-                      crossAxisSpacing: 20,
-                      childAspectRatio: 16 / 14,
-                    ),
-                    delegate: SliverChildBuilderDelegate(
-                      (context, index) {
-                        final video = widget.proxyClient.watchProgress.applyTo(_videos[index]);
-                        return TvFocusable(
-                          focusNode:
-                              (_channels.isEmpty && index == 0) ? _firstResultFocusNode : null,
-                          onUp: (_channels.isEmpty && index < 3)
-                              ? () => _queryButtonFocusNode.requestFocus()
-                              : null,
-                          scaleFactor: 1.03,
-                          normalBackgroundColor: const Color(0xFF181818),
-                          focusedBackgroundColor: const Color(0xFF22222A),
-                          focusedBorderColor: Colors.white,
-                          onTap: () => widget.onSelectVideo(video),
-                          child: VideoThumbnailCard(
-                            video: video,
-                            compact: false,
-                            showChannelRow: true,
-                          ),
-                        );
-                      },
-                      childCount: _videos.length,
-                    ),
-                  ),
-                ),
-            ],
-          );
-        }
-
-        final totalCount = _channels.length + _videos.length;
-        return RefreshIndicator(
-          color: const Color(0xFFFF0033),
-          onRefresh: () => _runSearch(refresh: true),
-          child: ListView.builder(
-            key: const Key('search_video_list'),
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.only(bottom: 24),
-            itemCount: totalCount,
-            itemBuilder: (context, index) {
-              if (index < _channels.length) {
-                final channel = _channels[index];
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-                  child: Material(
-                    color: const Color(0xFF18181E),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: const BorderSide(color: Colors.white12),
-                    ),
-                    child: InkWell(
-                      key: Key('search_channel_${channel.channelId}'),
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: () => _openChannel(channel),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                        child: _buildChannelCardContent(channel, isTv: false),
-                      ),
-                    ),
-                  ),
-                );
-              }
-              final video = widget.proxyClient.watchProgress
-                  .applyTo(_videos[index - _channels.length]);
-              return InkWell(
-                onTap: () => widget.onSelectVideo(video),
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: VideoThumbnailCard(
-                    video: video,
-                    compact: true,
-                    showChannelRow: true,
-                    onShare: () => VideoShareService.shareVideoWithFeedback(
-                      context,
-                      videoId: video.id,
-                      title: video.title,
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildChannelCardContent(SearchChannel channel, {required bool isTv}) {
-    final avatarSize = isTv ? 60.0 : 48.0;
-    final subParts = <String>[
-      if (channel.handle.isNotEmpty) channel.handle,
-      if (channel.formattedSubscriberCount.isNotEmpty) channel.formattedSubscriberCount,
-    ];
-    final subtitle = subParts.join(' • ');
-
-    return Row(
-      children: [
-        ClipOval(
-          child: SizedBox(
-            width: avatarSize,
-            height: avatarSize,
-            child: channel.avatarUrl.isNotEmpty
-                ? Image.network(
-                    channel.avatarUrl,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => _channelAvatarFallback(avatarSize),
-                  )
-                : _channelAvatarFallback(avatarSize),
-          ),
-        ),
-        SizedBox(width: isTv ? 16 : 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      channel.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: isTv ? 18 : 15,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFF0033).withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(
-                        color: const Color(0xFFFF0033).withValues(alpha: 0.6),
-                      ),
-                    ),
-                    child: const Text(
-                      'CHANNEL',
-                      style: TextStyle(
-                        color: Color(0xFFFF8A9B),
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (subtitle.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Colors.grey[400], fontSize: isTv ? 13 : 12),
-                ),
-              ],
-            ],
-          ),
-        ),
-        const SizedBox(width: 8),
-        Icon(Icons.chevron_right, color: Colors.grey[400], size: isTv ? 26 : 22),
-      ],
-    );
-  }
-
-  Widget _channelAvatarFallback(double size) => Container(
-        width: size,
-        height: size,
-        color: const Color(0xFF282834),
-        child: Icon(Icons.person, color: Colors.white60, size: size * 0.55),
-      );
 }

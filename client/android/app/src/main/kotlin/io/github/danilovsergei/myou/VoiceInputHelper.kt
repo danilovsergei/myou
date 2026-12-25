@@ -9,6 +9,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.ActivityCompat
@@ -43,8 +44,17 @@ class VoiceInputHelper(private val activity: Activity) {
         private const val END_SILENCE_MS = 1500L
         private const val INITIAL_SILENCE_MS = 6000L
         private const val MAX_RECORD_DURATION_MS = 15000L
+        private const val MAX_PCM_BYTES = SAMPLE_RATE_HZ * 2 * (MAX_RECORD_DURATION_MS / 1000).toInt()
         private const val LEVEL_INTERVAL_MS = 60L
         private const val CANCEL_JOIN_TIMEOUT_MS = 300L
+    }
+
+    private fun invokeChannel(method: String, arguments: Any? = null) {
+        try {
+            channel?.invokeMethod(method, arguments)
+        } catch (e: Exception) {
+            Log.w(TAG, "invokeMethod($method) failed: ${e.message}")
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -52,11 +62,20 @@ class VoiceInputHelper(private val activity: Activity) {
     private val stopRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
 
+    private val recorderLock = Any()
     private var channel: MethodChannel? = null
-    private var recordingThread: Thread? = null
-    @Volatile private var activeRecorder: AudioRecord? = null
+    @Volatile private var recordingThread: Thread? = null
+    private var activeRecorder: AudioRecord? = null
     @Volatile private var voiceKeyEnabled = false
     private var pendingStartResult: MethodChannel.Result? = null
+    private var pendingJoinResult: MethodChannel.Result? = null
+
+    private fun cancelPendingJoin(reason: String) {
+        pendingJoinResult?.let {
+            pendingJoinResult = null
+            it.error("CANCELLED", reason, null)
+        }
+    }
 
     fun attach(ch: MethodChannel) {
         channel = ch
@@ -73,14 +92,12 @@ class VoiceInputHelper(private val activity: Activity) {
             "cancelRecording" -> {
                 cancelRequested.set(true)
                 stopRequested.set(true)
-                try {
-                    activeRecorder?.stop()
-                } catch (_: Throwable) {
-                    // Best-effort recorder stop during cancellation.
-                }
+                sessionSeq.incrementAndGet()
+                cancelPendingJoin("Recording cancelled")
+                stopActiveRecorder()
                 pendingStartResult?.let {
                     pendingStartResult = null
-                    it.success(null)
+                    it.error("CANCELLED", "Recording cancelled", null)
                 }
                 result.success(null)
             }
@@ -99,7 +116,11 @@ class VoiceInputHelper(private val activity: Activity) {
         if (!isVoiceKey || !voiceKeyEnabled) return false
         if (repeatCount == 0) {
             mainHandler.post {
-                channel?.invokeMethod("onVoiceKeyPressed", keyCode)
+                try {
+                    channel?.invokeMethod("onVoiceKeyPressed", keyCode)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to emit voice key press: ${e.message}")
+                }
             }
         }
         return true
@@ -113,20 +134,53 @@ class VoiceInputHelper(private val activity: Activity) {
     }
 
     private fun handleStartRecording(result: MethodChannel.Result) {
+        if (pendingJoinResult != null) {
+            result.error("AUDIO_RECORD_FAILED", "Recording is already in progress", null)
+            return
+        }
         val prevThread = recordingThread
         if (prevThread?.isAlive == true) {
             if (cancelRequested.get()) {
+                val seqAtWait = sessionSeq.get()
+                pendingJoinResult = result
                 try {
-                    prevThread.join(CANCEL_JOIN_TIMEOUT_MS)
-                } catch (_: InterruptedException) {
-                    // Best-effort wait for cancelled capture thread.
+                    Thread({
+                        try {
+                            prevThread.join(CANCEL_JOIN_TIMEOUT_MS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
+                        mainHandler.post {
+                            if (pendingJoinResult !== result) return@post
+                            pendingJoinResult = null
+                            if (channel == null || sessionSeq.get() != seqAtWait) {
+                                result.error("CANCELLED", "Recording cancelled", null)
+                                return@post
+                            }
+                            if (prevThread.isAlive) {
+                                result.error("AUDIO_RECORD_FAILED", "Recording is already in progress", null)
+                                return@post
+                            }
+                            startAfterIdleCheck(result)
+                        }
+                    }, "myou-voice-join").start()
+                } catch (e: Throwable) {
+                    pendingJoinResult = null
+                    result.error(
+                        "AUDIO_RECORD_FAILED",
+                        e.message ?: "Failed to start voice join thread",
+                        null
+                    )
                 }
-            }
-            if (prevThread.isAlive) {
-                result.error("AUDIO_RECORD_FAILED", "Recording is already in progress", null)
                 return
             }
+            result.error("AUDIO_RECORD_FAILED", "Recording is already in progress", null)
+            return
         }
+        startAfterIdleCheck(result)
+    }
+
+    private fun startAfterIdleCheck(result: MethodChannel.Result) {
         if (!hasRecordAudioPermission()) {
             if (pendingStartResult != null) {
                 result.error("AUDIO_RECORD_FAILED", "Permission request already in progress", null)
@@ -188,14 +242,37 @@ class VoiceInputHelper(private val activity: Activity) {
         val sessionId = sessionSeq.incrementAndGet()
         stopRequested.set(false)
         cancelRequested.set(false)
-        activeRecorder = recorder
-        result.success(null)
+        synchronized(recorderLock) {
+            activeRecorder = recorder
+        }
 
-        val thread = Thread({
-            runCaptureLoop(recorder, sessionId)
+        lateinit var thread: Thread
+        thread = Thread({
+            try {
+                runCaptureLoop(recorder, sessionId)
+            } finally {
+                if (recordingThread === thread) {
+                    recordingThread = null
+                }
+            }
         }, "myou-voice-capture")
         recordingThread = thread
-        thread.start()
+        try {
+            thread.start()
+        } catch (e: Throwable) {
+            recordingThread = null
+            synchronized(recorderLock) {
+                if (activeRecorder === recorder) activeRecorder = null
+            }
+            try {
+                recorder.release()
+            } catch (_: Throwable) {
+                // Recorder release during failed thread startup is best-effort.
+            }
+            result.error("AUDIO_RECORD_FAILED", e.message ?: "Failed to start capture thread", null)
+            return
+        }
+        result.success(null)
     }
 
     private fun runCaptureLoop(recorder: AudioRecord, sessionId: Int) {
@@ -203,7 +280,7 @@ class VoiceInputHelper(private val activity: Activity) {
         val readBuf = ShortArray(SAMPLE_RATE_HZ * READ_CHUNK_MS / 1000)
         val byteBuf = ByteArray(readBuf.size * 2)
 
-        val startMs = System.currentTimeMillis()
+        val startMs = SystemClock.elapsedRealtime()
         var speechAccumMs = 0L
         var speechDetected = false
         var lastVoiceMs = startMs
@@ -214,7 +291,7 @@ class VoiceInputHelper(private val activity: Activity) {
         try {
             while (!stopRequested.get() && !cancelRequested.get() && sessionId == sessionSeq.get()) {
                 val samplesRead = recorder.read(readBuf, 0, readBuf.size)
-                val nowMs = System.currentTimeMillis()
+                val nowMs = SystemClock.elapsedRealtime()
 
                 if (samplesRead < 0) {
                     if (cancelRequested.get() || stopRequested.get()) break
@@ -240,7 +317,11 @@ class VoiceInputHelper(private val activity: Activity) {
                     byteBuf[i * 2] = (s.toInt() and 0xFF).toByte()
                     byteBuf[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
                 }
-                pcmOut.write(byteBuf, 0, samplesRead * 2)
+                val remainingBytes = MAX_PCM_BYTES - pcmOut.size()
+                if (remainingBytes <= 0) break
+                val chunkBytes = (samplesRead * 2).coerceAtMost(remainingBytes)
+                pcmOut.write(byteBuf, 0, chunkBytes)
+                if (pcmOut.size() >= MAX_PCM_BYTES) break
 
                 val rms = sqrt(sumSq / samplesRead)
                 if (nowMs - lastLevelSentMs >= LEVEL_INTERVAL_MS) {
@@ -248,7 +329,7 @@ class VoiceInputHelper(private val activity: Activity) {
                     val normalizedLevel = ((rms - 100.0) / 3500.0).coerceIn(0.0, 1.0)
                     mainHandler.post {
                         if (sessionId == sessionSeq.get() && !cancelRequested.get()) {
-                            channel?.invokeMethod("onVoiceLevel", normalizedLevel)
+                            invokeChannel("onVoiceLevel", normalizedLevel)
                         }
                     }
                 }
@@ -281,18 +362,20 @@ class VoiceInputHelper(private val activity: Activity) {
             failureCode = "AUDIO_RECORD_FAILED"
             failureMessage = e.message ?: "Voice capture error"
         } finally {
-            if (activeRecorder === recorder) {
-                activeRecorder = null
-            }
-            try {
-                recorder.stop()
-            } catch (_: Throwable) {
-                // Best-effort stop during capture teardown.
-            }
-            try {
-                recorder.release()
-            } catch (_: Throwable) {
-                // Best-effort release during capture teardown.
+            synchronized(recorderLock) {
+                if (activeRecorder === recorder) {
+                    activeRecorder = null
+                }
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                    // Recorder may never have entered the recording state.
+                }
+                try {
+                    recorder.release()
+                } catch (_: Exception) {
+                    // Recorder may already be released on teardown.
+                }
             }
         }
 
@@ -305,7 +388,7 @@ class VoiceInputHelper(private val activity: Activity) {
             val msg = failureMessage ?: "Voice capture error"
             mainHandler.post {
                 if (sessionId == sessionSeq.get() && !cancelRequested.get()) {
-                    channel?.invokeMethod("onRecordingError", mapOf("code" to code, "message" to msg))
+                    invokeChannel("onRecordingError", mapOf("code" to code, "message" to msg))
                 }
             }
             return
@@ -318,7 +401,7 @@ class VoiceInputHelper(private val activity: Activity) {
         }
         mainHandler.post {
             if (sessionId == sessionSeq.get() && !cancelRequested.get()) {
-                channel?.invokeMethod("onRecordingComplete", wavBytes)
+                invokeChannel("onRecordingComplete", wavBytes)
             }
         }
     }
@@ -368,16 +451,50 @@ class VoiceInputHelper(private val activity: Activity) {
         return true
     }
 
+    private fun stopActiveRecorder() {
+        synchronized(recorderLock) {
+            try {
+                activeRecorder?.stop()
+            } catch (_: Exception) {
+                // Recorder may not have started or may already be stopped.
+            }
+        }
+    }
+
+    fun cancelForBackground() {
+        if (pendingStartResult != null) return
+        val hadPendingJoin = pendingJoinResult != null
+        if (recordingThread?.isAlive == true || hadPendingJoin) {
+            cancelRequested.set(true)
+            stopRequested.set(true)
+            val cancelledSeq = sessionSeq.incrementAndGet()
+            cancelPendingJoin("Recording cancelled in background")
+            stopActiveRecorder()
+            if (!hadPendingJoin) {
+                mainHandler.post {
+                    if (sessionSeq.get() == cancelledSeq) {
+                        invokeChannel(
+                            "onRecordingError",
+                            mapOf(
+                                "code" to "CANCELLED",
+                                "message" to "Recording cancelled in background"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun dispose() {
         voiceKeyEnabled = false
         cancelRequested.set(true)
         stopRequested.set(true)
         sessionSeq.incrementAndGet()
-        try {
-            activeRecorder?.stop()
-        } catch (_: Throwable) {
-            // Best-effort stop during Activity destroy.
-        }
+        recordingThread = null
+        mainHandler.removeCallbacksAndMessages(null)
+        stopActiveRecorder()
+        cancelPendingJoin("Activity destroyed")
         pendingStartResult?.let {
             pendingStartResult = null
             it.error("CANCELLED", "Activity destroyed", null)

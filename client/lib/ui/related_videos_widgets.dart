@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import 'feed_formatters.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
+import 'app_theme.dart';
 
 /// Shared thumbnail with bottom-right duration or LIVE badge for related video cards.
 class _RelatedThumbnail extends StatelessWidget {
@@ -20,7 +22,7 @@ class _RelatedThumbnail extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            Container(color: const Color(0xFF1E1E24)),
+            Container(color: AppColors.surfaceElevated),
             if (video.thumbnailUrl.isNotEmpty)
               Image.network(
                 video.thumbnailUrl,
@@ -30,9 +32,7 @@ class _RelatedThumbnail extends StatelessWidget {
                 ),
               )
             else
-              const Center(
-                child: Icon(Icons.play_arrow_rounded, color: Colors.white30, size: 28),
-              ),
+              const Center(child: Icon(Icons.play_arrow_rounded, color: Colors.white30, size: 28)),
             if (badgeText.isNotEmpty)
               Positioned(
                 right: 6,
@@ -40,9 +40,7 @@ class _RelatedThumbnail extends StatelessWidget {
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
                   decoration: BoxDecoration(
-                    color: video.isLive
-                        ? const Color(0xFFFF0033)
-                        : Colors.black.withValues(alpha: 0.82),
+                    color: video.isLive ? AppColors.brandRed : Colors.black.withValues(alpha: 0.82),
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(
@@ -88,11 +86,7 @@ class PortraitRelatedVideosSection extends StatelessWidget {
       children: [
         const Text(
           'Up next',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 16,
-            fontWeight: FontWeight.w700,
-          ),
+          style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 10),
         if (loading && videos.isEmpty)
@@ -102,10 +96,7 @@ class PortraitRelatedVideosSection extends StatelessWidget {
               child: SizedBox(
                 width: 24,
                 height: 24,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.5,
-                  color: Color(0xFFFF0033),
-                ),
+                child: CircularProgressIndicator(strokeWidth: 2.5, color: AppColors.brandRed),
               ),
             ),
           )
@@ -114,7 +105,7 @@ class PortraitRelatedVideosSection extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: const Color(0xFF18181F),
+              color: AppColors.surfaceBg,
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: Colors.white10),
             ),
@@ -129,18 +120,12 @@ class PortraitRelatedVideosSection extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                TextButton(
-                  onPressed: onRetry,
-                  child: const Text('Retry'),
-                ),
+                TextButton(onPressed: onRetry, child: const Text('Retry')),
               ],
             ),
           )
         else if (videos.isEmpty)
-          Text(
-            'No related videos found.',
-            style: TextStyle(color: Colors.grey[500], fontSize: 13),
-          )
+          Text('No related videos found.', style: TextStyle(color: Colors.grey[500], fontSize: 13))
         else
           ListView.separated(
             shrinkWrap: true,
@@ -149,9 +134,13 @@ class PortraitRelatedVideosSection extends StatelessWidget {
             separatorBuilder: (_, _) => const SizedBox(height: 12),
             itemBuilder: (_, index) {
               final video = videos[index];
+              final uploadedAgo = formatRelativeUploadTime(
+                uploadTimestamp: video.uploadTimestamp,
+                uploadDate: video.uploadDate,
+              );
               final metaParts = [
                 if (video.channel.isNotEmpty) video.channel,
-                if (video.uploadDate.isNotEmpty) video.uploadDate,
+                if (uploadedAgo.isNotEmpty) uploadedAgo,
               ];
               return Material(
                 color: Colors.transparent,
@@ -162,10 +151,7 @@ class PortraitRelatedVideosSection extends StatelessWidget {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      SizedBox(
-                        width: 128,
-                        child: _RelatedThumbnail(video: video),
-                      ),
+                      SizedBox(width: 128, child: _RelatedThumbnail(video: video)),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -225,8 +211,8 @@ class FullscreenRelatedCarousel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cardWidth = isTv ? 260.0 : 210.0;
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.3);
-    final listHeight = (isTv ? 240.0 : 200.0) * textScale;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+    final listHeight = cardWidth * 9 / 16 + (isTv ? 96.0 : 84.0) * textScale;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
 
     return Positioned(
@@ -236,6 +222,7 @@ class FullscreenRelatedCarousel extends StatelessWidget {
       child: GestureDetector(
         key: const Key('fullscreen_related_carousel'),
         behavior: HitTestBehavior.opaque,
+        // Swallow taps on empty carousel space so the parent viewport doesn't dismiss the overlay.
         onTap: () {},
         onVerticalDragEnd: isTv
             ? null
@@ -291,13 +278,23 @@ class FullscreenRelatedCarousel extends StatelessWidget {
                     ),
                   ),
                   if (isTv)
-                    TvFocusable(
-                      key: const Key('close_related_carousel_button'),
-                      borderRadius: BorderRadius.circular(20),
-                      focusedBorderColor: Colors.white,
-                      padding: const EdgeInsets.all(6),
-                      onTap: onDismiss,
-                      child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
+                    Tooltip(
+                      message: 'Hide related videos',
+                      excludeFromSemantics: true,
+                      child: Semantics(
+                        label: 'Hide related videos',
+                        button: true,
+                        child: TvFocusable(
+                          key: const Key('close_related_carousel_button'),
+                          style: TvFocusableStyle(
+                            borderRadius: BorderRadius.circular(20),
+                            focusedBorderColor: Colors.white,
+                            padding: const EdgeInsets.all(6),
+                          ),
+                          onTap: onDismiss,
+                          child: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
+                        ),
+                      ),
                     )
                   else
                     IconButton(
@@ -340,10 +337,7 @@ class FullscreenRelatedCarousel extends StatelessWidget {
                             video.channel,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: Colors.grey[400],
-                              fontSize: isTv ? 12 : 11,
-                            ),
+                            style: TextStyle(color: Colors.grey[400], fontSize: isTv ? 12 : 11),
                           ),
                         ],
                       ],
@@ -357,10 +351,12 @@ class FullscreenRelatedCarousel extends StatelessWidget {
                           focusNode: index == 0 ? firstCardFocusNode : null,
                           onUp: onDismiss,
                           onTap: () => onSelectVideo(video),
-                          borderRadius: BorderRadius.circular(10),
-                          focusedBorderColor: const Color(0xFF0D7FF2),
-                          focusedBorderWidth: 3.0,
-                          padding: const EdgeInsets.all(6),
+                          style: TvFocusableStyle(
+                            borderRadius: BorderRadius.circular(10),
+                            focusedBorderColor: AppColors.tvFocusBlue,
+                            focusedBorderWidth: 3.0,
+                            padding: const EdgeInsets.all(6),
+                          ),
                           child: cardBody,
                         ),
                       );
@@ -374,10 +370,7 @@ class FullscreenRelatedCarousel extends StatelessWidget {
                           key: Key('related_video_card_${video.id}'),
                           borderRadius: BorderRadius.circular(10),
                           onTap: () => onSelectVideo(video),
-                          child: Padding(
-                            padding: const EdgeInsets.all(4),
-                            child: cardBody,
-                          ),
+                          child: Padding(padding: const EdgeInsets.all(4), child: cardBody),
                         ),
                       ),
                     );

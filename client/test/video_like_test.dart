@@ -5,111 +5,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:myou_client/models/video_models.dart';
-import 'package:myou_client/player/player_backend.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_client/player/player_screen.dart';
-import 'package:myou_client/services/media_service_bridge.dart';
 import 'package:myou_client/services/proxy_client.dart';
+import 'test_helpers/noop_media_service_bridge.dart';
+import 'test_helpers/fake_player_backend.dart';
+import 'test_helpers/fake_proxy_client.dart';
 
-class _NoopMediaBridge extends MediaServiceBridge {
-  _NoopMediaBridge() : super(enabledOverride: false);
-
-  @override
-  Future<void> startOrUpdate({
-    required String title,
-    required String channel,
-    required bool isPlaying,
-  }) async {}
-
-  @override
-  Future<void> stop() async {}
-}
-
-class _FakePlayerBackend implements PlayerBackend {
-  final _playingCtrl = StreamController<bool>.broadcast();
-  final _posCtrl = StreamController<Duration>.broadcast();
-  final _durCtrl = StreamController<Duration>.broadcast();
-  final _bufCtrl = StreamController<bool>.broadcast();
-  final _errCtrl = StreamController<String>.broadcast();
-  bool _playing = false;
-
-  @override
-  bool get isPlaying => _playing;
-  @override
-  Duration get position => Duration.zero;
-  @override
-  Duration get duration => const Duration(seconds: 300);
-  @override
-  Stream<bool> get playingStream => _playingCtrl.stream;
-  @override
-  Stream<Duration> get positionStream => _posCtrl.stream;
-  @override
-  Stream<Duration> get durationStream => _durCtrl.stream;
-  @override
-  Stream<bool> get bufferingStream => _bufCtrl.stream;
-  @override
-  Stream<String> get errorStream => _errCtrl.stream;
-
-  @override
-  Future<void> setProperty(String key, String value) async {}
-  @override
-  Future<void> open(String url, {Duration? start}) async {
-    _durCtrl.add(duration);
-    _posCtrl.add(Duration.zero);
-  }
-  @override
-  Future<void> setExternalAudio(String audioUrl) async {}
-  @override
-  Future<void> play() async {
-    _playing = true;
-    _playingCtrl.add(true);
-  }
-  @override
-  Future<void> pause() async {
-    _playing = false;
-    _playingCtrl.add(false);
-  }
-  @override
-  Future<void> playOrPause() async => _playing ? pause() : play();
-  @override
-  Future<void> seek(Duration position) async {}
-  @override
-  Future<void> stop() async {
-    _playing = false;
-    _playingCtrl.add(false);
-  }
-  @override
-  Widget buildVideoView({
-    required void Function(int wid) onSurfaceCreated,
-    required void Function(int width, int height) onSurfaceChanged,
-    required FutureOr<void> Function() onSurfaceDestroyed,
-  }) =>
-      const SizedBox.expand();
-  @override
-  Future<void> dispose() async {
-    await _playingCtrl.close();
-    await _posCtrl.close();
-    await _durCtrl.close();
-    await _bufCtrl.close();
-    await _errCtrl.close();
-  }
-}
-
-class _FakeLikeProxyClient extends ProxyClient {
+class _VideoLikeProxyClient extends FakeProxyClient {
   final ResolvedStreamData resolved;
   VideoLikeInfo likeInfoToReturn;
   Completer<VideoLikeInfo>? fetchCompleter;
+  final bool queueSetCompleters;
+  final List<Completer<void>> setCompleters = [];
   int fetchLikeCalls = 0;
   final List<({String videoId, VideoLikeStatus status})> setLikeCalls = [];
-  Object? setLikeError;
+  Exception? setLikeError;
 
-  _FakeLikeProxyClient({
+  _VideoLikeProxyClient({
     required this.resolved,
-    required this.likeInfoToReturn,
-  }) : super(
-          baseUrl: 'http://127.0.0.1:8090',
-          httpClient: MockClient((_) async => http.Response('{}', 200)),
-        );
+    this.likeInfoToReturn = const VideoLikeInfo(videoId: ''),
+    this.fetchCompleter,
+    this.queueSetCompleters = false,
+  });
 
   @override
   Future<ResolvedStreamData> resolveVideo(String videoId, {bool refresh = false}) async => resolved;
@@ -119,8 +37,7 @@ class _FakeLikeProxyClient extends ProxyClient {
     String videoId, {
     int limit = 20,
     bool refresh = false,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<VideoLikeInfo> fetchVideoLikeStatus(String videoId) async {
@@ -133,6 +50,11 @@ class _FakeLikeProxyClient extends ProxyClient {
   @override
   Future<void> setVideoLikeStatus(String videoId, VideoLikeStatus status) async {
     setLikeCalls.add((videoId: videoId, status: status));
+    if (queueSetCompleters) {
+      final c = Completer<void>();
+      setCompleters.add(c);
+      return c.future;
+    }
     final err = setLikeError;
     if (err != null) throw err;
   }
@@ -226,11 +148,11 @@ void main() {
       expect(jsonDecode(calls.last.body), {'status': 'like'});
 
       statusCode = 503;
-      expect(
+      await expectLater(
         () => client.fetchVideoLikeStatus('dQw4w9WgXcQ'),
         throwsA(isA<ProxyHttpException>().having((e) => e.statusCode, 'statusCode', 503)),
       );
-      expect(
+      await expectLater(
         () => client.setVideoLikeStatus('dQw4w9WgXcQ', VideoLikeStatus.like),
         throwsA(isA<ProxyHttpException>().having((e) => e.statusCode, 'statusCode', 503)),
       );
@@ -238,14 +160,15 @@ void main() {
   });
 
   group('PlayerScreen portrait Like | Dislike pill', () {
-    testWidgets('renders below channel row, toggles like/dislike, rolls back on error, ignores late fetch',
-        (tester) async {
+    testWidgets('renders below channel row, toggles like/dislike, and rolls back on error', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      final proxy = _FakeLikeProxyClient(
+      final proxy = _VideoLikeProxyClient(
         resolved: resolvedVod,
         likeInfoToReturn: const VideoLikeInfo(
           videoId: 'dQw4w9WgXcQ',
@@ -259,12 +182,10 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PlayerScreen(
-            video: sampleVideo,
-            proxyClient: proxy,
-            isTv: false,
-            playerBackend: _FakePlayerBackend(),
-            mediaServiceBridge: _NoopMediaBridge(),
+          home: PlayerEnvironment(
+            backendFactory: () => FakePlayerBackend(currentDuration: const Duration(seconds: 300)),
+            mediaServiceBridge: NoopMediaServiceBridge(),
+            child: PlayerScreen(video: sampleVideo, proxyClient: proxy, isTv: false),
           ),
         ),
       );
@@ -284,26 +205,38 @@ void main() {
       await tester.pumpAndSettle();
       expect(proxy.setLikeCalls.last.status, VideoLikeStatus.like);
       expect(find.text('42'), findsOneWidget);
-      expect(find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_rounded)), findsOneWidget);
+      expect(
+        find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_rounded)),
+        findsOneWidget,
+      );
 
       // Tap Dislike: like -> dislike (shows 41 & filled thumb_down).
       await tester.tap(dislikeBtn);
       await tester.pumpAndSettle();
       expect(proxy.setLikeCalls.last.status, VideoLikeStatus.dislike);
       expect(find.text('41'), findsOneWidget);
-      expect(find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_rounded)), findsOneWidget);
+      expect(
+        find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_rounded)),
+        findsOneWidget,
+      );
 
       // Tap Dislike again: dislike -> none.
       await tester.tap(dislikeBtn);
       await tester.pumpAndSettle();
       expect(proxy.setLikeCalls.last.status, VideoLikeStatus.none);
-      expect(find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_outlined)), findsOneWidget);
+      expect(
+        find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_outlined)),
+        findsOneWidget,
+      );
 
       // Error rolls back optimistic change and shows SnackBar.
       proxy.setLikeError = const ProxyHttpException(503, 'not logged in');
       await tester.tap(likeBtn);
       await tester.pumpAndSettle();
-      expect(find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_outlined)), findsOneWidget);
+      expect(
+        find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_outlined)),
+        findsOneWidget,
+      );
       expect(find.textContaining('not logged in'), findsOneWidget);
     });
 
@@ -314,7 +247,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
 
       final completer = Completer<VideoLikeInfo>();
-      final proxy = _FakeLikeProxyClient(
+      final proxy = _VideoLikeProxyClient(
         resolved: resolvedVod,
         likeInfoToReturn: const VideoLikeInfo(videoId: 'dQw4w9WgXcQ'),
       )..fetchCompleter = completer;
@@ -322,12 +255,10 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PlayerScreen(
-            video: sampleVideo,
-            proxyClient: proxy,
-            isTv: false,
-            playerBackend: _FakePlayerBackend(),
-            mediaServiceBridge: _NoopMediaBridge(),
+          home: PlayerEnvironment(
+            backendFactory: () => FakePlayerBackend(currentDuration: const Duration(seconds: 300)),
+            mediaServiceBridge: NoopMediaServiceBridge(),
+            child: PlayerScreen(video: sampleVideo, proxyClient: proxy, isTv: false),
           ),
         ),
       );
@@ -344,13 +275,15 @@ void main() {
       );
 
       // Resolve stale initial GET with 'none' — must NOT clobber user's 'like'.
-      completer.complete(const VideoLikeInfo(
-        videoId: 'dQw4w9WgXcQ',
-        status: VideoLikeStatus.none,
-        likeCountText: '10',
-        likedCountText: '11',
-        authenticated: true,
-      ));
+      completer.complete(
+        const VideoLikeInfo(
+          videoId: 'dQw4w9WgXcQ',
+          status: VideoLikeStatus.none,
+          likeCountText: '10',
+          likedCountText: '11',
+          authenticated: true,
+        ),
+      );
       await tester.pumpAndSettle();
       expect(
         find.descendant(
@@ -361,13 +294,13 @@ void main() {
       );
     });
 
-    testWidgets('hidden on phone landscape and Google TV (TV skips fetch)', (tester) async {
+    testWidgets('hidden on phone landscape', (tester) async {
       tester.view.physicalSize = const Size(800, 360);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      final phoneProxy = _FakeLikeProxyClient(
+      final phoneProxy = _VideoLikeProxyClient(
         resolved: resolvedVod,
         likeInfoToReturn: const VideoLikeInfo(videoId: 'dQw4w9WgXcQ'),
       );
@@ -375,21 +308,25 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PlayerScreen(
-            video: sampleVideo,
-            proxyClient: phoneProxy,
-            isTv: false,
-            playerBackend: _FakePlayerBackend(),
-            mediaServiceBridge: _NoopMediaBridge(),
+          home: PlayerEnvironment(
+            backendFactory: () => FakePlayerBackend(currentDuration: const Duration(seconds: 300)),
+            mediaServiceBridge: NoopMediaServiceBridge(),
+            child: PlayerScreen(video: sampleVideo, proxyClient: phoneProxy, isTv: false),
           ),
         ),
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('portrait_like_button')), findsNothing);
       expect(find.byKey(const Key('portrait_dislike_button')), findsNothing);
+    });
 
+    testWidgets('hidden on Google TV and skips initial like fetch', (tester) async {
       tester.view.physicalSize = const Size(1280, 720);
-      final tvProxy = _FakeLikeProxyClient(
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final tvProxy = _VideoLikeProxyClient(
         resolved: resolvedVod,
         likeInfoToReturn: const VideoLikeInfo(videoId: 'dQw4w9WgXcQ'),
       );
@@ -397,13 +334,10 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          key: const ValueKey('tv_player'),
-          home: PlayerScreen(
-            video: sampleVideo,
-            proxyClient: tvProxy,
-            isTv: true,
-            playerBackend: _FakePlayerBackend(),
-            mediaServiceBridge: _NoopMediaBridge(),
+          home: PlayerEnvironment(
+            backendFactory: () => FakePlayerBackend(currentDuration: const Duration(seconds: 300)),
+            mediaServiceBridge: NoopMediaServiceBridge(),
+            child: PlayerScreen(video: sampleVideo, proxyClient: tvProxy, isTv: true),
           ),
         ),
       );
@@ -411,6 +345,196 @@ void main() {
       expect(find.byKey(const Key('portrait_like_button')), findsNothing);
       expect(find.byKey(const Key('portrait_dislike_button')), findsNothing);
       expect(tvProxy.fetchLikeCalls, 0);
+    });
+  });
+
+  group('like status race safety and rollback', () {
+    testWidgets(
+      'early tap before initial GET resolves still rolls back to server liked status on POST error',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final proxy = _VideoLikeProxyClient(
+          resolved: const ResolvedStreamData(
+            youtubeId: 'vidInitLiked',
+            isLive: false,
+            durationSeconds: 120,
+            title: 'Liked Video',
+            channel: 'Chan',
+            channelId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
+            videoStreams: [VideoStreamOption(height: 1080, formatId: '137', url: 'http://p/137')],
+            audioUrl: 'http://p/140',
+          ),
+          fetchCompleter: Completer<VideoLikeInfo>(),
+          queueSetCompleters: true,
+        );
+        final backend = FakePlayerBackend();
+        addTearDown(proxy.dispose);
+        addTearDown(backend.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlayerEnvironment(
+              backendFactory: () => backend,
+              mediaServiceBridge: NoopMediaServiceBridge(),
+              child: PlayerScreen(
+                video: const RecommendedVideo(
+                  id: 'vidInitLiked',
+                  title: 'Liked Video',
+                  channel: 'Chan',
+                  channelId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
+                  thumbnailUrl: '',
+                  durationSeconds: 120,
+                  durationText: '2:00',
+                ),
+                proxyClient: proxy,
+                isTv: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final likeBtn = find.byKey(const Key('portrait_like_button'));
+        final dislikeBtn = find.byKey(const Key('portrait_dislike_button'));
+
+        await tester.tap(dislikeBtn);
+        await tester.pump();
+
+        proxy.fetchCompleter!.complete(
+          const VideoLikeInfo(
+            videoId: 'vidInitLiked',
+            status: VideoLikeStatus.like,
+            likeCountText: '19',
+            likedCountText: '20',
+            authenticated: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        proxy.setCompleters.single.completeError(const ProxyHttpException(503, 'offline'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_rounded)),
+          findsOneWidget,
+        );
+        expect(find.text('20'), findsOneWidget);
+      },
+    );
+
+    Future<_VideoLikeProxyClient> pumpRacePlayer(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const raceVideo = RecommendedVideo(
+        id: 'vidRace123',
+        title: 'Race Video',
+        channel: 'Channel',
+        channelId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
+        thumbnailUrl: '',
+        durationSeconds: 300,
+        durationText: '5:00',
+      );
+      const resolvedRaceVideo = ResolvedStreamData(
+        youtubeId: 'vidRace123',
+        isLive: false,
+        durationSeconds: 300,
+        title: 'Race Video',
+        channel: 'Channel',
+        channelId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
+        description: 'Desc',
+        uploadDate: '20261201',
+        videoStreams: [
+          VideoStreamOption(height: 1080, formatId: '137', url: 'http://proxy/stream/137'),
+        ],
+        audioUrl: 'http://proxy/stream/140',
+      );
+      final proxy = _VideoLikeProxyClient(
+        resolved: resolvedRaceVideo,
+        fetchCompleter: Completer<VideoLikeInfo>(),
+        queueSetCompleters: true,
+      );
+      addTearDown(proxy.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PlayerEnvironment(
+            backendFactory: () => FakePlayerBackend(currentDuration: const Duration(seconds: 300)),
+            mediaServiceBridge: NoopMediaServiceBridge(),
+            child: PlayerScreen(video: raceVideo, proxyClient: proxy, isTv: false),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return proxy;
+    }
+
+    testWidgets('merges counts when initial GET resolves after user tap', (tester) async {
+      final proxy = await pumpRacePlayer(tester);
+      final likeBtn = find.byKey(const Key('portrait_like_button'));
+      final dislikeBtn = find.byKey(const Key('portrait_dislike_button'));
+
+      await tester.tap(likeBtn);
+      await tester.pump();
+      await tester.tap(dislikeBtn);
+      await tester.pump();
+
+      proxy.fetchCompleter!.complete(
+        const VideoLikeInfo(
+          videoId: 'vidRace123',
+          status: VideoLikeStatus.none,
+          likeCountText: '99',
+          likedCountText: '100',
+          authenticated: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('99'), findsOneWidget);
+      expect(
+        find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_rounded)),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('rapid double-failure rolls back to confirmed none', (tester) async {
+      final proxy = await pumpRacePlayer(tester);
+      final likeBtn = find.byKey(const Key('portrait_like_button'));
+      final dislikeBtn = find.byKey(const Key('portrait_dislike_button'));
+
+      await tester.tap(likeBtn);
+      await tester.pump();
+      await tester.tap(dislikeBtn);
+      await tester.pump();
+      proxy.fetchCompleter!.complete(
+        const VideoLikeInfo(
+          videoId: 'vidRace123',
+          status: VideoLikeStatus.none,
+          likeCountText: '99',
+          likedCountText: '100',
+          authenticated: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      proxy.setCompleters[0].completeError(const ProxyHttpException(503, 'fail 1'));
+      await tester.pumpAndSettle();
+      proxy.setCompleters[1].completeError(const ProxyHttpException(503, 'fail 2'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(of: likeBtn, matching: find.byIcon(Icons.thumb_up_outlined)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: dislikeBtn, matching: find.byIcon(Icons.thumb_down_outlined)),
+        findsOneWidget,
+      );
     });
   });
 }

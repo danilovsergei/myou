@@ -1,11 +1,11 @@
-group "com.example.native_surface_view"
+group "io.github.danilovsergei.myou.native_surface_view"
 version "1.0"
 
 apply plugin: "com.android.library"
 apply plugin: "kotlin-android"
 
 android {
-    namespace "com.example.native_surface_view"
+    namespace "io.github.danilovsergei.myou.native_surface_view"
     compileSdkVersion 34
 
     compileOptions {

@@ -1,0 +1,11 @@
+name: myou_protocol
+description: Shared pure-Dart wire DTOs for the Myou proxy server and Flutter client.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+
+dev_dependencies:
+  lints: ^3.0.0
+  test: ^1.24.0

@@ -1,35 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
-import 'package:myou_client/models/video_models.dart';
-import 'package:myou_client/services/proxy_client.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import 'package:myou_client/ui/feed_formatters.dart';
 import 'package:myou_client/ui/channel_screen.dart';
 import 'package:myou_client/ui/feed_screen.dart';
 import 'package:myou_client/ui/video_thumbnail_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _FakeFeedProxyClient extends ProxyClient {
-  List<RecommendedVideo> videosToReturn = [];
-  ChannelVideosData? channelVideosToReturn;
-
-  _FakeFeedProxyClient() : super(httpClient: MockClient((_) async => http.Response('{}', 200)));
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({int limit = 30, bool refresh = false}) async {
-    return videosToReturn;
-  }
-
-  @override
-  Future<ChannelVideosData> fetchChannelVideos(
-    String channelId, {
-    int limit = 30,
-    bool refresh = false,
-  }) async {
-    return channelVideosToReturn ??
-        ChannelVideosData(channelId: channelId, channelName: 'Channel', avatarUrl: '', videos: const []);
-  }
-}
+import 'test_helpers/fake_proxy_client.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -41,20 +19,28 @@ void main() {
   group('formatRelativeUploadTime', () {
     final now = DateTime.utc(2026, 12, 18, 12, 0, 0);
 
-    int epochForAgo(Duration ago) =>
-        now.subtract(ago).millisecondsSinceEpoch ~/ 1000;
+    int epochForAgo(Duration ago) => now.subtract(ago).millisecondsSinceEpoch ~/ 1000;
 
     test('formats seconds, minutes, hours, days, months, and years', () {
       expect(
-        formatRelativeUploadTime(uploadTimestamp: epochForAgo(const Duration(seconds: 30)), now: now),
+        formatRelativeUploadTime(
+          uploadTimestamp: epochForAgo(const Duration(seconds: 30)),
+          now: now,
+        ),
         'Just now',
       );
       expect(
-        formatRelativeUploadTime(uploadTimestamp: epochForAgo(const Duration(minutes: 1)), now: now),
+        formatRelativeUploadTime(
+          uploadTimestamp: epochForAgo(const Duration(minutes: 1)),
+          now: now,
+        ),
         '1 minute ago',
       );
       expect(
-        formatRelativeUploadTime(uploadTimestamp: epochForAgo(const Duration(minutes: 5)), now: now),
+        formatRelativeUploadTime(
+          uploadTimestamp: epochForAgo(const Duration(minutes: 5)),
+          now: now,
+        ),
         '5 minutes ago',
       );
       expect(
@@ -144,7 +130,8 @@ void main() {
 
   group('VideoThumbnailCard & FeedScreen relative upload time UI', () {
     testWidgets('showChannelRow=true shows Channel • N days ago when date exists', (tester) async {
-      final twoDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
+      final twoDaysAgo =
+          DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
       final video = RecommendedVideo(
         id: 'v1',
         title: 'Sample Video',
@@ -167,52 +154,66 @@ void main() {
       expect(find.text(' • 2 days ago'), findsOneWidget);
     });
 
-    testWidgets('showChannelRow=true omits bullet when channel is empty and keeps upload date visible for long channel', (tester) async {
-      final twoDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
-      final emptyChannelVideo = RecommendedVideo(
-        id: 'v_empty_chan',
-        title: 'Sample Video',
-        channel: '',
-        thumbnailUrl: '',
-        durationSeconds: 120,
-        durationText: '2:00',
-        uploadTimestamp: twoDaysAgo,
-      );
+    testWidgets(
+      'showChannelRow=true omits bullet when channel is empty and keeps upload date visible for long channel',
+      (tester) async {
+        final twoDaysAgo =
+            DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
+        final emptyChannelVideo = RecommendedVideo(
+          id: 'v_empty_chan',
+          title: 'Sample Video',
+          channel: '',
+          thumbnailUrl: '',
+          durationSeconds: 120,
+          durationText: '2:00',
+          uploadTimestamp: twoDaysAgo,
+        );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: VideoThumbnailCard(video: emptyChannelVideo, compact: true, showChannelRow: true),
-          ),
-        ),
-      );
-      expect(find.text('2 days ago'), findsOneWidget);
-      expect(find.textContaining('•'), findsNothing);
-
-      final longChannelVideo = RecommendedVideo(
-        id: 'v_long_chan',
-        title: 'Sample Video',
-        channel: 'Extremely Long Channel Name That Would Overflow Single Line Without Flexible',
-        thumbnailUrl: '',
-        durationSeconds: 120,
-        durationText: '2:00',
-        uploadTimestamp: twoDaysAgo,
-      );
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SizedBox(
-              width: 320,
-              child: VideoThumbnailCard(video: longChannelVideo, compact: true, showChannelRow: true),
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VideoThumbnailCard(
+                video: emptyChannelVideo,
+                compact: true,
+                showChannelRow: true,
+              ),
             ),
           ),
-        ),
-      );
-      expect(find.text(' • 2 days ago'), findsOneWidget);
-    });
+        );
+        expect(find.text('2 days ago'), findsOneWidget);
+        expect(find.textContaining('•'), findsNothing);
 
-    testWidgets('showChannelRow=true omits bullet when missing date or live stream', (tester) async {
+        final longChannelVideo = RecommendedVideo(
+          id: 'v_long_chan',
+          title: 'Sample Video',
+          channel: 'Extremely Long Channel Name That Would Overflow Single Line Without Flexible',
+          thumbnailUrl: '',
+          durationSeconds: 120,
+          durationText: '2:00',
+          uploadTimestamp: twoDaysAgo,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 320,
+                child: VideoThumbnailCard(
+                  video: longChannelVideo,
+                  compact: true,
+                  showChannelRow: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(find.text(' • 2 days ago'), findsOneWidget);
+      },
+    );
+
+    testWidgets('showChannelRow=true omits bullet when missing date or live stream', (
+      tester,
+    ) async {
       const noDateVideo = RecommendedVideo(
         id: 'v2',
         title: 'No Date Video',
@@ -232,7 +233,8 @@ void main() {
       expect(find.text('Channel Name'), findsOneWidget);
       expect(find.textContaining('•'), findsNothing);
 
-      final twoDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
+      final twoDaysAgo =
+          DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
       final liveVideo = RecommendedVideo(
         id: 'v3',
         title: 'Live Stream',
@@ -255,54 +257,66 @@ void main() {
       expect(find.textContaining('ago'), findsNothing);
     });
 
-    testWidgets('showChannelRow=false shows relative date under title when present and omits when missing/live', (tester) async {
-      final twoDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
-      final channelVideo = RecommendedVideo(
-        id: 'v4',
-        title: 'Channel Card Video',
-        channel: 'Author',
-        thumbnailUrl: '',
-        durationSeconds: 90,
-        durationText: '1:30',
-        uploadTimestamp: twoDaysAgo,
-      );
+    testWidgets(
+      'showChannelRow=false shows relative date under title when present and omits when missing/live',
+      (tester) async {
+        final twoDaysAgo =
+            DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
+        final channelVideo = RecommendedVideo(
+          id: 'v4',
+          title: 'Channel Card Video',
+          channel: 'Author',
+          thumbnailUrl: '',
+          durationSeconds: 90,
+          durationText: '1:30',
+          uploadTimestamp: twoDaysAgo,
+        );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: VideoThumbnailCard(video: channelVideo, compact: true, showChannelRow: false),
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VideoThumbnailCard(video: channelVideo, compact: true, showChannelRow: false),
+            ),
           ),
-        ),
-      );
-      expect(find.text('Channel Card Video'), findsOneWidget);
-      expect(find.text('2 days ago'), findsOneWidget);
+        );
+        expect(find.text('Channel Card Video'), findsOneWidget);
+        expect(find.text('2 days ago'), findsOneWidget);
 
-      final liveChannelVideo = RecommendedVideo(
-        id: 'v5',
-        title: 'Live Channel Video',
-        channel: 'Author',
-        thumbnailUrl: '',
-        durationSeconds: null,
-        durationText: 'LIVE',
-        isLive: true,
-        uploadTimestamp: twoDaysAgo,
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: VideoThumbnailCard(video: liveChannelVideo, compact: true, showChannelRow: false),
+        final liveChannelVideo = RecommendedVideo(
+          id: 'v5',
+          title: 'Live Channel Video',
+          channel: 'Author',
+          thumbnailUrl: '',
+          durationSeconds: null,
+          durationText: 'LIVE',
+          isLive: true,
+          uploadTimestamp: twoDaysAgo,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VideoThumbnailCard(
+                video: liveChannelVideo,
+                compact: true,
+                showChannelRow: false,
+              ),
+            ),
           ),
-        ),
-      );
-      expect(find.text('Live Channel Video'), findsOneWidget);
-      expect(find.text('2 days ago'), findsNothing);
-    });
+        );
+        expect(find.text('Live Channel Video'), findsOneWidget);
+        expect(find.text('2 days ago'), findsNothing);
+      },
+    );
 
     testWidgets('FeedScreen shows Tech Channel • 3 hours ago on main video list', (tester) async {
       final threeHoursAgo =
-          DateTime.now().toUtc().subtract(const Duration(hours: 3, minutes: 5)).millisecondsSinceEpoch ~/ 1000;
-      final client = _FakeFeedProxyClient()
-        ..videosToReturn = [
+          DateTime.now()
+              .toUtc()
+              .subtract(const Duration(hours: 3, minutes: 5))
+              .millisecondsSinceEpoch ~/
+          1000;
+      final client = FakeProxyClient(
+        onRecommendations: (_, _) async => [
           RecommendedVideo(
             id: 'v_feed',
             title: 'Feed Video Title',
@@ -312,15 +326,13 @@ void main() {
             durationText: '5:00',
             uploadTimestamp: threeHoursAgo,
           ),
-        ];
+        ],
+      );
+      addTearDown(client.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
-          home: FeedScreen(
-            proxyClient: client,
-            isTv: false,
-            onSelectVideo: (_) {},
-          ),
+          home: FeedScreen(proxyClient: client, isTv: false, onSelectVideo: (_) {}),
         ),
       );
       await tester.pumpAndSettle();
@@ -330,32 +342,37 @@ void main() {
       expect(find.text(' • 3 hours ago'), findsOneWidget);
     });
 
-    testWidgets('FeedScreen TV 960x540 grid renders 2-line titles + upload dates without overflow', (tester) async {
+    testWidgets('FeedScreen TV 960x540 grid renders 2-line titles + upload dates without overflow', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(960, 540);
       tester.view.devicePixelRatio = 1.0;
-      addTearDown(() => tester.view.resetPhysicalSize());
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
 
-      final twoDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
-      final client = _FakeFeedProxyClient()
-        ..videosToReturn = [
+      final twoDaysAgo =
+          DateTime.now().toUtc().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/ 1000;
+      final client = FakeProxyClient(
+        onRecommendations: (_, _) async => [
           RecommendedVideo(
             id: 'tv_v1',
-            title: 'A Very Long Two Line Video Title For Standard 960x540 Android TV Logical Viewport',
+            title:
+                'A Very Long Two Line Video Title For Standard 960x540 Android TV Logical Viewport',
             channel: 'TV Channel',
             thumbnailUrl: '',
             durationSeconds: 300,
             durationText: '5:00',
             uploadTimestamp: twoDaysAgo,
           ),
-        ];
+        ],
+      );
+      addTearDown(client.dispose);
 
       await tester.pumpWidget(
         MaterialApp(
-          home: FeedScreen(
-            proxyClient: client,
-            isTv: true,
-            onSelectVideo: (_) {},
-          ),
+          home: FeedScreen(proxyClient: client, isTv: true, onSelectVideo: (_) {}),
         ),
       );
       await tester.pumpAndSettle();
@@ -365,59 +382,87 @@ void main() {
       expect(find.text(' • 2 days ago'), findsOneWidget);
     });
 
-    testWidgets('ChannelScreen phone list & TV 960x540 grid render relative upload dates without overflow', (tester) async {
-      final fiveDaysAgo = DateTime.now().toUtc().subtract(const Duration(days: 5)).millisecondsSinceEpoch ~/ 1000;
-      final client = _FakeFeedProxyClient()
-        ..channelVideosToReturn = ChannelVideosData(
-          channelId: 'UC_CH',
-          channelName: 'Creator Channel',
-          avatarUrl: '',
-          videos: [
-            RecommendedVideo(
-              id: 'ch_1',
-              title: 'Channel Two Line Title Tested At Standard Android TV Logical Resolution 960x540',
-              channel: 'Creator Channel',
-              channelId: 'UC_CH',
-              thumbnailUrl: '',
-              durationSeconds: 240,
-              durationText: '4:00',
-              uploadTimestamp: fiveDaysAgo,
-            ),
-          ],
+    testWidgets(
+      'ChannelScreen phone list & TV 960x540 grid render relative upload dates without overflow',
+      (tester) async {
+        final fiveDaysAgo =
+            DateTime.now().toUtc().subtract(const Duration(days: 5)).millisecondsSinceEpoch ~/ 1000;
+        final client = FakeProxyClient(
+          onChannelVideos: (_, _, _) async => ChannelVideosData(
+            channelId: 'UC_CH',
+            channelName: 'Creator Channel',
+            avatarUrl: '',
+            videos: [
+              RecommendedVideo(
+                id: 'ch_1',
+                title:
+                    'Channel Two Line Title Tested At Standard Android TV Logical Resolution 960x540',
+                channel: 'Creator Channel',
+                channelId: 'UC_CH',
+                thumbnailUrl: '',
+                durationSeconds: 240,
+                durationText: '4:00',
+                uploadTimestamp: fiveDaysAgo,
+              ),
+            ],
+          ),
         );
+        addTearDown(client.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ChannelScreen(
-            channelId: 'UC_CH',
-            initialChannelName: 'Creator Channel',
-            proxyClient: client,
-            isTv: false,
-            onSelectVideo: (_) {},
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ChannelScreen(
+              key: const ValueKey('phone_channel'),
+              channelId: 'UC_CH',
+              initialChannelName: 'Creator Channel',
+              proxyClient: client,
+              isTv: false,
+              onSelectVideo: (_) {},
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('5 days ago'), findsOneWidget);
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('5 days ago'), findsOneWidget);
 
-      tester.view.physicalSize = const Size(960, 540);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() => tester.view.resetPhysicalSize());
+        tester.view.physicalSize = const Size(960, 540);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ChannelScreen(
-            channelId: 'UC_CH',
-            initialChannelName: 'Creator Channel',
-            proxyClient: client,
-            isTv: true,
-            onSelectVideo: (_) {},
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ChannelScreen(
+              key: const ValueKey('tv_channel'),
+              channelId: 'UC_CH',
+              initialChannelName: 'Creator Channel',
+              proxyClient: client,
+              isTv: true,
+              onSelectVideo: (_) {},
+            ),
           ),
-        ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('5 days ago'), findsOneWidget);
+      },
+    );
+  });
+
+  group('upload date formatters', () {
+    test('formatUploadDate formats YYYYMMDD and handles empty or malformed values', () {
+      expect(formatUploadDate('20091025'), 'Oct 25, 2009');
+      expect(formatUploadDate('20260105'), 'Jan 5, 2026');
+      expect(formatUploadDate(''), '');
+      expect(formatUploadDate('invalid'), '');
+    });
+
+    test('formatRelativeUploadTime passes through Innertube relative dates', () {
+      expect(
+        formatRelativeUploadTime(uploadTimestamp: null, uploadDate: 'Streamed 2 days ago'),
+        'Streamed 2 days ago',
       );
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      expect(find.text('5 days ago'), findsOneWidget);
     });
   });
 }

@@ -1,6 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
+
+import 'package:myou_protocol/myou_protocol.dart';
+
+import 'browse_cache.dart';
+import 'http_client_utils.dart';
+import 'myou_server_config.dart';
 
 /// Minimal metadata for a non-Short upload parsed from a YouTube Atom RSS feed.
 class ChannelFeedVideo {
@@ -15,22 +20,17 @@ class ChannelFeedVideo {
 
 typedef FeedGetTransport = Future<({int statusCode, String body})> Function(Uri uri);
 
-class _CachedFeed {
-  final List<ChannelFeedVideo> videos;
-  final DateTime expiresAt;
-
-  const _CachedFeed(this.videos, this.expiresAt);
-}
-
 /// Fetches and caches public YouTube Atom RSS feeds (`videos.xml?channel_id=UC...`)
 /// so the server can surface new non-Short uploads without requiring subscriptions.
 class ChannelFeedChecker {
   static const Duration defaultTtl = Duration(minutes: 15);
+  static const Duration defaultFailureCooldown = Duration(minutes: 5);
   static const int defaultConcurrency = 5;
   static const Duration defaultRequestTimeout = Duration(seconds: 5);
 
-  static final RegExp _ucChannelIdRegex = RegExp(r'^UC[A-Za-z0-9_-]{22}$');
-  static final RegExp _entryRegex = RegExp(r'<entry\b[^>]*>([\s\S]*?)</entry>', caseSensitive: false);
+  static final RegExp _ucChannelIdRegex = kStrictUcChannelIdRegex;
+  static final RegExp _entryRegex =
+      RegExp(r'<entry\b[^>]*>([\s\S]*?)</entry>', caseSensitive: false);
   static final RegExp _videoIdRegex =
       RegExp(r'<yt:videoId>\s*([A-Za-z0-9_-]{3,32})\s*</yt:videoId>', caseSensitive: false);
   static final RegExp _publishedRegex =
@@ -40,33 +40,44 @@ class ChannelFeedChecker {
   static final RegExp _hrefRegex =
       RegExp(r'''\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
 
-  final Duration _ttl;
+  static const int maxCacheEntries = 500;
+  static const int _maxFeedBytes = 2 * 1024 * 1024;
   final int _concurrency;
   final Duration _requestTimeout;
+  final Duration _failureCooldown;
   final DateTime Function() _clock;
   final void Function(String) _logger;
   final FeedGetTransport? _transport;
   final HttpClient? _ownedHttpClient;
-  final Map<String, _CachedFeed> _cache = {};
+  final EpochTtlCache<String, List<ChannelFeedVideo>?> _cache;
+  final Map<String, DateTime> _failedUntil = {};
 
   ChannelFeedChecker({
     Duration ttl = defaultTtl,
+    Duration failureCooldown = defaultFailureCooldown,
     int concurrency = defaultConcurrency,
     Duration requestTimeout = defaultRequestTimeout,
     FeedGetTransport? getTransport,
     DateTime Function()? clock,
     void Function(String)? logger,
-  })  : _ttl = ttl,
-        _concurrency = concurrency < 1 ? 1 : concurrency,
+  })  : _concurrency = concurrency < 1 ? 1 : concurrency,
         _requestTimeout = requestTimeout,
-        _clock = clock ?? (() => DateTime.now().toUtc()),
-        _logger = logger ?? print,
+        _failureCooldown = failureCooldown,
+        _clock = (() => (clock ?? DateTime.now)().toUtc()),
+        _logger = logger ?? _defaultLogger,
+        _cache = EpochTtlCache<String, List<ChannelFeedVideo>?>(
+          defaultTtl: ttl,
+          maxEntries: maxCacheEntries,
+          clock: () => (clock ?? DateTime.now)().toUtc(),
+        ),
         _ownedHttpClient = getTransport == null
             ? (HttpClient()
               ..connectionTimeout = requestTimeout
               ..idleTimeout = const Duration(seconds: 15))
             : null,
         _transport = getTransport;
+
+  static void _defaultLogger(String message) => stderr.writeln(message);
 
   static bool isValidChannelId(String channelId) => _ucChannelIdRegex.hasMatch(channelId.trim());
 
@@ -115,7 +126,6 @@ class ChannelFeedChecker {
     Iterable<String> channelIds, {
     bool forceRefresh = false,
   }) async {
-    final now = _clock().toUtc();
     final uniqueValid = <String>{};
     for (final raw in channelIds) {
       final id = raw.trim();
@@ -124,13 +134,23 @@ class ChannelFeedChecker {
 
     final results = <String, List<ChannelFeedVideo>>{};
     final toFetch = <String>[];
+    final now = _clock();
     for (final id in uniqueValid) {
-      final cached = _cache[id];
-      if (!forceRefresh && cached != null && now.isBefore(cached.expiresAt)) {
-        results[id] = cached.videos;
-      } else {
-        toFetch.add(id);
+      if (!forceRefresh) {
+        final cached = _cache.getFresh(id);
+        if (cached != null && cached.value != null) {
+          results[id] = cached.value!;
+          continue;
+        }
+        final cooldownUntil = _failedUntil[id];
+        if (cooldownUntil != null) {
+          if (now.isBefore(cooldownUntil)) {
+            continue;
+          }
+          _failedUntil.remove(id);
+        }
       }
+      toFetch.add(id);
     }
 
     if (toFetch.isEmpty) return results;
@@ -143,10 +163,24 @@ class ChannelFeedChecker {
         final idx = nextIndex++;
         if (idx >= toFetch.length) return;
         final channelId = toFetch[idx];
-        final videos = await _fetchOne(channelId);
+        final fetched = await _cache.getOrFetch(
+          key: channelId,
+          forceRefresh: forceRefresh,
+          fetch: () => _fetchOne(channelId),
+          shouldCache: (videos) => videos != null,
+        );
+        final videos = fetched.entry.value;
         if (videos != null) {
-          _cache[channelId] = _CachedFeed(videos, _clock().toUtc().add(_ttl));
+          _failedUntil.remove(channelId);
           results[channelId] = videos;
+        } else if (_failureCooldown > Duration.zero &&
+            _cache.getFresh(channelId) == null &&
+            !_cache.hasInFlight(channelId)) {
+          _failedUntil.remove(channelId);
+          while (_failedUntil.length >= maxCacheEntries) {
+            _failedUntil.remove(_failedUntil.keys.first);
+          }
+          _failedUntil[channelId] = _clock().add(_failureCooldown);
         }
       }
     }
@@ -158,29 +192,14 @@ class ChannelFeedChecker {
   Future<List<ChannelFeedVideo>?> _fetchOne(String channelId) async {
     final uri = Uri.https('www.youtube.com', '/feeds/videos.xml', {'channel_id': channelId});
     final transport = _transport;
-    HttpClientRequest? activeRequest;
-    var timedOut = false;
     try {
-      final future = transport != null
-          ? transport(uri)
-          : _httpGet(
-              uri,
-              onRequest: (req) {
-                activeRequest = req;
-                if (timedOut) {
-                  req.abort();
-                }
-              },
-              isCancelled: () => timedOut,
-            );
-      final resp = await future.timeout(
-        _requestTimeout,
-        onTimeout: () {
-          timedOut = true;
-          activeRequest?.abort();
-          throw TimeoutException('RSS feed request timed out', _requestTimeout);
-        },
-      );
+      final resp = transport != null
+          ? await transport(uri).timeout(
+              _requestTimeout,
+              onTimeout: () =>
+                  throw TimeoutException('RSS feed request timed out', _requestTimeout),
+            )
+          : await _httpGet(uri);
       if (resp.statusCode != HttpStatus.ok) {
         _logger('[CHANNEL_FEED] $channelId -> HTTP ${resp.statusCode}');
         return null;
@@ -191,32 +210,40 @@ class ChannelFeedChecker {
       }
       return List.unmodifiable(parseAtomFeed(resp.body));
     } catch (e) {
-      _logger('[CHANNEL_FEED] $channelId fetch failed: $e');
+      _logger('[CHANNEL_FEED] $channelId fetch failed: ${formatSafeUpstreamError(e)}');
       return null;
     }
   }
 
-  Future<({int statusCode, String body})> _httpGet(
-    Uri uri, {
-    required void Function(HttpClientRequest) onRequest,
-    required bool Function() isCancelled,
-  }) async {
+  Future<({int statusCode, String body})> _httpGet(Uri uri) async {
     final client = _ownedHttpClient!;
-    final req = await client.getUrl(uri);
-    onRequest(req);
-    if (isCancelled()) {
-      throw TimeoutException('RSS feed request timed out', _requestTimeout);
-    }
-    req.headers.set(
-      HttpHeaders.userAgentHeader,
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    final deadline = DateTime.now().add(_requestTimeout);
+    final resp = await sendHttpRequestWithTimeout(
+      client,
+      'GET',
+      uri,
+      timeout: remainingUntil(
+        deadline,
+        message: 'RSS feed request timed out',
+        totalTimeout: _requestTimeout,
+      ),
+      timeoutMessage: 'RSS feed request timed out',
+      configure: (req) {
+        req.followRedirects = false;
+        req.headers.set(HttpHeaders.userAgentHeader, kDesktopUserAgent);
+      },
     );
-    final resp = await req.close();
     if (resp.statusCode != HttpStatus.ok) {
-      await resp.drain<void>();
+      await cancelHttpResponse(resp);
       return (statusCode: resp.statusCode, body: '');
     }
-    final body = await utf8.decodeStream(resp);
+    final body = await readUtf8StreamWithTimeout(
+      resp,
+      _requestTimeout,
+      deadline: deadline,
+      timeoutMessage: 'RSS feed request timed out',
+      maxBytes: _maxFeedBytes,
+    );
     return (statusCode: resp.statusCode, body: body);
   }
 

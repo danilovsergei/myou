@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'watch_progress_reporter.dart';
+import 'python_process.dart';
 import 'ytdlp_runner.dart';
 
 /// Cached YouTube cookie credentials held in server RAM only.
@@ -122,6 +122,8 @@ String sha1Hex(String input) {
 }
 
 /// Builds the YouTube `Authorization: SAPISIDHASH <ts>_<sha1>` header value.
+///
+/// Pass [timestampSec] for deterministic RFC/unit-test verification.
 String buildSapisidHash(
   String sapisid, {
   int? timestampSec,
@@ -183,9 +185,9 @@ print(json.dumps({
 ''';
 
   final String browser;
-  final String? ytdlpOverride;
-  final String? pythonOverride;
-  final ProcessRunnerFn? processRunnerOverride;
+  final String? ytdlpPath;
+  final String? pythonPath;
+  final ProcessRunnerFn? processRunner;
   final Duration ttl;
   final Duration failureCooldown;
   final Duration timeout;
@@ -194,12 +196,14 @@ print(json.dumps({
   YouTubeCookieSnapshot? _cached;
   DateTime? _lastFailureAt;
   Future<YouTubeCookieSnapshot?>? _inFlight;
+  bool _inFlightIsRefresh = false;
+  int _generation = 0;
 
   ProcessYouTubeCookieProvider({
     this.browser = 'chrome',
-    this.ytdlpOverride,
-    this.pythonOverride,
-    this.processRunnerOverride,
+    this.ytdlpPath,
+    this.pythonPath,
+    this.processRunner,
     this.ttl = const Duration(minutes: 15),
     this.failureCooldown = const Duration(minutes: 2),
     this.timeout = const Duration(seconds: 20),
@@ -207,31 +211,42 @@ print(json.dumps({
   });
 
   @override
-  Future<YouTubeCookieSnapshot?> getCookies() async {
+  Future<YouTubeCookieSnapshot?> getCookies() => _getCookies(isRefresh: false);
+
+  Future<YouTubeCookieSnapshot?> _getCookies({required bool isRefresh}) {
     final now = DateTime.now();
     final cached = _cached;
     if (cached != null && now.difference(cached.fetchedAt) < ttl) {
-      return cached;
+      return Future.value(cached);
     }
     final lastFailure = _lastFailureAt;
     if (lastFailure != null && now.difference(lastFailure) < failureCooldown) {
-      return null;
+      return Future.value(null);
     }
     final existing = _inFlight;
     if (existing != null) return existing;
 
-    final future = _fetchSnapshot().whenComplete(() {
-      _inFlight = null;
+    final gen = _generation;
+    late final Future<YouTubeCookieSnapshot?> future;
+    future = _fetchSnapshot().then((result) {
+      if (gen == _generation) {
+        if (result != null) {
+          _cached = result;
+          _lastFailureAt = null;
+        } else {
+          _lastFailureAt = DateTime.now();
+        }
+      }
+      return result;
+    }).whenComplete(() {
+      if (identical(_inFlight, future)) {
+        _inFlight = null;
+        _inFlightIsRefresh = false;
+      }
     });
     _inFlight = future;
-    final result = await future;
-    if (result != null) {
-      _cached = result;
-      _lastFailureAt = null;
-    } else {
-      _lastFailureAt = DateTime.now();
-    }
-    return result;
+    _inFlightIsRefresh = isRefresh;
+    return future;
   }
 
   @override
@@ -243,59 +258,55 @@ print(json.dumps({
         DateTime.now().difference(cached.fetchedAt) < ttl) {
       return cached;
     }
-    if (staleSnapshot == null || identical(cached, staleSnapshot)) {
+    if (staleSnapshot != null && cached == null && _inFlight != null && _inFlightIsRefresh) {
+      return _inFlight!;
+    }
+    final lastFailure = _lastFailureAt;
+    if (staleSnapshot != null &&
+        lastFailure != null &&
+        DateTime.now().difference(lastFailure) < failureCooldown &&
+        !lastFailure.isBefore(staleSnapshot.fetchedAt)) {
+      return null;
+    }
+    _generation++;
+    _inFlight = null;
+    _inFlightIsRefresh = false;
+    final isExpired = cached != null && DateTime.now().difference(cached.fetchedAt) >= ttl;
+    if (staleSnapshot == null || identical(cached, staleSnapshot) || isExpired) {
       _cached = null;
     }
     _lastFailureAt = null;
-    return getCookies();
+    return _getCookies(isRefresh: true);
   }
 
-  Future<ProcessResult> _runPython(String exe, List<String> args) async {
-    if (processRunnerOverride != null) {
-      return processRunnerOverride!(exe, args);
-    }
-    final process = await Process.start(exe, args);
-    final stdoutFuture = process.stdout.transform(utf8.decoder).join();
-    final stderrFuture = process.stderr.transform(utf8.decoder).join();
-    try {
-      final exitCode = await process.exitCode.timeout(timeout);
-      return ProcessResult(
-        process.pid,
-        exitCode,
-        await stdoutFuture,
-        await stderrFuture,
+  Future<ProcessResult> _runPython(String exe, List<String> args) => runProcessWithTimeout(
+        exe,
+        args,
+        timeout: timeout,
+        override: processRunner,
       );
-    } on TimeoutException {
-      process.kill(ProcessSignal.sigkill);
-      await Future.wait([
-        stdoutFuture.catchError((_) => ''),
-        stderrFuture.catchError((_) => ''),
-      ]);
-      return ProcessResult(process.pid, -1, '', 'timed out after ${timeout.inSeconds}s');
-    }
-  }
 
   Future<YouTubeCookieSnapshot?> _fetchSnapshot() async {
-    final ytdlpPath = ProcessYtDlpRunner.resolveDefaultYtDlpPath(override: ytdlpOverride);
-    final exe = ProcessWatchSessionExtractor.resolvePythonExecutable(
-      pythonOverride: pythonOverride,
-      ytdlpPath: ytdlpPath,
+    final resolvedYtDlp = ProcessYtDlpRunner.resolveDefaultYtDlpPath(customPath: ytdlpPath);
+    final exe = resolvePythonExecutable(
+      pythonPath: pythonPath,
+      ytdlpPath: resolvedYtDlp,
     );
     final ProcessResult result;
     try {
-      result = await _runPython(exe, ['-c', cookieScript, browser, ytdlpPath ?? '']);
+      result = await _runPython(exe, ['-c', cookieScript, browser, resolvedYtDlp ?? '']);
     } catch (e) {
-      logger?.call('[RELATED] Cookie extract launch failed (${e.runtimeType})');
+      logger?.call('[COOKIES] Cookie extract launch failed (${e.runtimeType})');
       return null;
     }
     if (result.exitCode != 0) {
-      logger?.call('[RELATED] Cookie extract failed (exitCode=${result.exitCode})');
+      logger?.call('[COOKIES] Cookie extract failed (exitCode=${result.exitCode})');
       return null;
     }
     try {
       final decoded = jsonDecode((result.stdout as String? ?? '').trim());
       if (decoded is! Map<String, dynamic>) {
-        logger?.call('[RELATED] Cookie extract returned non-object JSON');
+        logger?.call('[COOKIES] Cookie extract returned non-object JSON');
         return null;
       }
       final cookieHeader = (decoded['cookieHeader'] ?? '').toString();
@@ -307,7 +318,7 @@ print(json.dumps({
       );
     } catch (e) {
       // Never log raw stdout since it may contain cookie values.
-      logger?.call('[RELATED] Invalid cookie JSON (${e.runtimeType})');
+      logger?.call('[COOKIES] Invalid cookie JSON (${e.runtimeType})');
       return null;
     }
   }

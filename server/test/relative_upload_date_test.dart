@@ -28,7 +28,9 @@ void main() {
   });
 
   group('FormatSelector upload timestamp & upload date extraction', () {
-    test('parseRecommendationsNdjson extracts timestamp, release_timestamp fallback, and upload_date', () {
+    test(
+        'parseRecommendationsNdjson extracts timestamp, release_timestamp fallback, and upload_date',
+        () {
       final line1 = jsonEncode({
         'id': 'vid1',
         'title': 'Direct Timestamp Video',
@@ -61,7 +63,8 @@ void main() {
       expect(videos[1].uploadDate, '20261206');
     });
 
-    test('handles fractional timestamps, missing dates, and ignores upcoming release_timestamp', () {
+    test('handles fractional timestamps, missing dates, and ignores upcoming release_timestamp',
+        () {
       final lineFractional = jsonEncode({
         'id': 'vidFrac',
         'title': 'Fractional Timestamp',

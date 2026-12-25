@@ -78,11 +78,7 @@ class FeedPhoneBottomBar extends StatelessWidget {
   final FeedTab activeTab;
   final ValueChanged<FeedTab> onSelectTab;
 
-  const FeedPhoneBottomBar({
-    super.key,
-    required this.activeTab,
-    required this.onSelectTab,
-  });
+  const FeedPhoneBottomBar({super.key, required this.activeTab, required this.onSelectTab});
 
   @override
   Widget build(BuildContext context) {
@@ -133,11 +129,7 @@ class FeedTvNavRail extends StatelessWidget {
   final FeedTab activeTab;
   final ValueChanged<FeedTab> onSelectTab;
 
-  const FeedTvNavRail({
-    super.key,
-    required this.activeTab,
-    required this.onSelectTab,
-  });
+  const FeedTvNavRail({super.key, required this.activeTab, required this.onSelectTab});
 
   @override
   Widget build(BuildContext context) {
@@ -145,7 +137,7 @@ class FeedTvNavRail extends StatelessWidget {
       key: const Key('tv_nav_rail'),
       width: 72,
       decoration: const BoxDecoration(
-        color: Color(0xFF141418),
+        color: AppColors.scaffoldBg,
         border: Border(right: BorderSide(color: Colors.white12)),
       ),
       padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
@@ -163,12 +155,16 @@ class FeedTvNavRail extends StatelessWidget {
                 excludeFromSemantics: true,
                 child: TvFocusable(
                   key: meta.key,
-                  normalBackgroundColor: selected ? const Color(0xFF281217) : Colors.transparent,
-                  normalBorderColor: selected ? AppColors.brandRed : Colors.transparent,
-                  focusedBackgroundColor: const Color(0xFF2A2A35),
-                  focusedBorderColor: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  padding: const EdgeInsets.all(12),
+                  style: TvFocusableStyle(
+                    normalBackgroundColor: selected
+                        ? AppColors.brandRed.withValues(alpha: 0.14)
+                        : Colors.transparent,
+                    normalBorderColor: selected ? AppColors.brandRed : Colors.transparent,
+                    focusedBackgroundColor: AppColors.surfaceHover,
+                    focusedBorderColor: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    padding: const EdgeInsets.all(12),
+                  ),
                   onTap: () => onSelectTab(meta.tab),
                   child: Center(
                     child: Icon(
@@ -215,16 +211,16 @@ class FeedActionIconButton extends StatelessWidget {
           label: tooltip,
           child: TvFocusable(
             key: buttonKey,
-            borderRadius: BorderRadius.circular(20),
-            focusedBackgroundColor: const Color(0xFF2A2A35),
-            focusedBorderColor: Colors.white,
-            margin: const EdgeInsets.symmetric(horizontal: 2),
-            padding: const EdgeInsets.all(8),
-            onTap: onPressed ?? () {},
-            child: Opacity(
-              opacity: onPressed == null ? 0.4 : 1.0,
-              child: icon,
+            allowFocusWhenDisabled: true,
+            style: const TvFocusableStyle(
+              borderRadius: BorderRadius.all(Radius.circular(20)),
+              focusedBackgroundColor: AppColors.surfaceHover,
+              focusedBorderColor: Colors.white,
+              margin: EdgeInsets.symmetric(horizontal: 2),
+              padding: EdgeInsets.all(8),
             ),
+            onTap: onPressed,
+            child: Opacity(opacity: onPressed == null ? 0.4 : 1.0, child: icon),
           ),
         ),
       );
@@ -235,7 +231,7 @@ class FeedActionIconButton extends StatelessWidget {
       tooltip: tooltip,
       onPressed: onPressed,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 38, minHeight: 40),
+      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
       visualDensity: VisualDensity.compact,
       icon: icon,
     );
@@ -267,17 +263,13 @@ class FeedUpdateBanner extends StatelessWidget {
             children: [
               const Text(
                 'Update available — Tap to open update page',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                ),
+                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
               ),
               Text(
                 'Current: ${updateInfo.currentDetails.displayString}  →  New: ${updateInfo.latestVersionDisplay}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Color(0xFFBAE6FD), fontSize: 11),
+                style: const TextStyle(color: AppColors.bannerText, fontSize: 11),
               ),
             ],
           ),
@@ -291,11 +283,13 @@ class FeedUpdateBanner extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(24, 10, 24, 4),
         child: TvFocusable(
           key: const Key('feed_update_banner'),
-          normalBackgroundColor: const Color(0xFF0C2D48),
-          normalBorderColor: AppColors.tvFocusBlue,
-          focusedBackgroundColor: const Color(0xFF103F66),
-          focusedBorderColor: Colors.white,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          style: const TvFocusableStyle(
+            normalBackgroundColor: AppColors.bannerBg,
+            normalBorderColor: AppColors.tvFocusBlue,
+            focusedBackgroundColor: AppColors.bannerBgFocused,
+            focusedBorderColor: Colors.white,
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          ),
           onTap: onTap,
           child: content,
         ),
@@ -305,7 +299,7 @@ class FeedUpdateBanner extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
       child: Material(
-        color: const Color(0xFF0C2D48),
+        color: AppColors.bannerBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
           side: const BorderSide(color: AppColors.tvFocusBlue),
@@ -345,12 +339,16 @@ class FeedTvManageToggle extends StatelessWidget {
         children: [
           TvFocusable(
             key: toggleKey,
-            borderRadius: BorderRadius.circular(20),
-            normalBackgroundColor: manageMode ? const Color(0xFF281217) : const Color(0xFF1A1A22),
-            normalBorderColor: manageMode ? AppColors.brandRed : Colors.white24,
-            focusedBackgroundColor: const Color(0xFF2A2A35),
-            focusedBorderColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            style: TvFocusableStyle(
+              borderRadius: BorderRadius.circular(20),
+              normalBackgroundColor: manageMode
+                  ? AppColors.brandRed.withValues(alpha: 0.14)
+                  : AppColors.surfaceBg,
+              normalBorderColor: manageMode ? AppColors.brandRed : Colors.white24,
+              focusedBackgroundColor: AppColors.surfaceHover,
+              focusedBorderColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            ),
             onTap: onToggle,
             child: Row(
               mainAxisSize: MainAxisSize.min,

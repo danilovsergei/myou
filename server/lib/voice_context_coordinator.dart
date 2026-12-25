@@ -1,20 +1,22 @@
 import 'dart:async';
 
+import 'package:myou_protocol/myou_protocol.dart';
+
 import 'channel_feed_checker.dart';
 import 'channel_stats_store.dart';
-import 'models.dart';
+import 'http_client_utils.dart';
 import 'voice_transcriber.dart';
 
 typedef VoiceRecommendationsFetcher = Future<List<RecommendedVideo>> Function({required int limit});
-typedef VoiceHistoryWithStatusFetcher = Future<({List<RecommendedVideo> videos, bool isPartial})>
-    Function({required int limit});
+typedef VoiceHistoryFetcher = Future<({List<RecommendedVideo> videos, bool isPartial})> Function({
+  required int limit,
+});
 typedef VoiceSubscribedChannelsFetcher = Future<List<String>> Function({required int limit});
-typedef VoiceSubscribedChannelDetailsFetcher = Future<List<ChannelSummary>> Function({
+typedef VoiceSubscribedChannelDetailsFetcher
+    = Future<({List<WatchedChannelSummary> channels, bool isPartial})> Function({
   required int limit,
 });
 
-/// Coordinates periodic background sync of subscribed channels, watch history,
-/// channel RSS upload checks, and the sanitized voice-search vocabulary list.
 class VoiceContextCoordinator {
   static const int subscribedChannelsLimit = 500;
   static const int _historyBackfillLimit = 1000;
@@ -27,16 +29,17 @@ class VoiceContextCoordinator {
   final Duration refreshInterval;
   final void Function(String) log;
 
-  VoiceRecommendationsFetcher? subscriptionsFetcher;
-  VoiceSubscribedChannelsFetcher? subscribedChannelsFetcher;
-  VoiceSubscribedChannelDetailsFetcher? subscribedChannelDetailsFetcher;
-  VoiceRecommendationsFetcher? historyFetcher;
-  VoiceHistoryWithStatusFetcher? historyWithStatusFetcher;
-  ChannelFeedChecker? channelFeedChecker;
+  final VoiceRecommendationsFetcher? subscriptionsFetcher;
+  final VoiceSubscribedChannelsFetcher? subscribedChannelsFetcher;
+  final VoiceSubscribedChannelDetailsFetcher? subscribedChannelDetailsFetcher;
+  final VoiceHistoryFetcher? historyFetcher;
+  final ChannelFeedChecker? channelFeedChecker;
 
   Timer? _refreshTimer;
   Future<void>? _inFlightRefresh;
+  bool _inFlightRefreshIncludesFeeds = false;
   Future<void>? _inFlightFeedRefresh;
+  bool _inFlightFeedRefreshForced = false;
   bool _stopped = false;
   List<String> _vocabulary = const [];
 
@@ -49,7 +52,6 @@ class VoiceContextCoordinator {
     this.subscribedChannelsFetcher,
     this.subscribedChannelDetailsFetcher,
     this.historyFetcher,
-    this.historyWithStatusFetcher,
     this.channelFeedChecker,
   });
 
@@ -59,7 +61,6 @@ class VoiceContextCoordinator {
       subscribedChannelDetailsFetcher != null ||
       subscribedChannelsFetcher != null ||
       subscriptionsFetcher != null ||
-      historyWithStatusFetcher != null ||
       historyFetcher != null;
 
   bool get isVoiceVocabularyActive {
@@ -67,12 +68,14 @@ class VoiceContextCoordinator {
     return transcriber is VocabularyAwareVoiceTranscriber && transcriber.isConfigured;
   }
 
-  bool get isChannelTrackingActive =>
-      isVoiceVocabularyActive || channelStats.storagePath != null;
+  bool get isChannelTrackingActive => isVoiceVocabularyActive || channelStats.storagePath != null;
 
   bool get shouldRefresh => isChannelTrackingActive && hasAnyStatsFetcher;
 
   void start() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _lifecycleEpoch++;
     _stopped = false;
     rebuildVocabulary();
     if (shouldRefresh) {
@@ -87,16 +90,21 @@ class VoiceContextCoordinator {
 
   void stop() {
     _stopped = true;
+    _lifecycleEpoch++;
     _refreshTimer?.cancel();
     _refreshTimer = null;
+    _inFlightRefresh = null;
+    _inFlightFeedRefresh = null;
+    _inFlightFeedRefreshForced = false;
   }
 
   void recordPassiveChannels(
     Iterable<({String channelId, String name, String avatarUrl})> channels,
   ) {
     if (!isChannelTrackingActive) return;
-    channelStats.recordPassiveChannels(channels);
-    rebuildVocabulary();
+    if (channelStats.recordPassiveChannels(channels)) {
+      rebuildVocabulary();
+    }
   }
 
   void rebuildVocabulary() {
@@ -104,9 +112,7 @@ class VoiceContextCoordinator {
       _vocabulary = const [];
       return;
     }
-    final rankedNames = channelStats
-        .orderedChannels(limit: _vocabularyMaxTerms)
-        .map((c) => c.name);
+    final rankedNames = channelStats.orderedChannels(limit: _vocabularyMaxTerms).map((c) => c.name);
     _vocabulary = List.unmodifiable(
       GeminiVoiceTranscriber.sanitizeCustomVocabulary(
         rankedNames,
@@ -118,31 +124,48 @@ class VoiceContextCoordinator {
   Future<void> refresh({bool refreshChannelFeeds = true}) {
     if (_stopped) return Future.value();
     final existing = _inFlightRefresh;
-    if (existing != null) return existing;
+    if (existing != null) {
+      if (refreshChannelFeeds && !_inFlightRefreshIncludesFeeds) {
+        return existing.then((_) => _stopped ? Future.value() : refreshChannelNewVideos());
+      }
+      return existing;
+    }
 
-    final future = _doRefresh(refreshChannelFeeds: refreshChannelFeeds).whenComplete(() {
-      _inFlightRefresh = null;
+    _inFlightRefreshIncludesFeeds = refreshChannelFeeds;
+    late final Future<void> future;
+    future = _doRefresh(refreshChannelFeeds: refreshChannelFeeds).whenComplete(() {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+        _inFlightRefreshIncludesFeeds = false;
+      }
     });
     _inFlightRefresh = future;
     return future;
   }
 
+  int _lifecycleEpoch = 0;
+
   Future<void> _doRefresh({required bool refreshChannelFeeds}) async {
     final sw = Stopwatch()..start();
+    final epoch = _lifecycleEpoch;
+    final subMutationSeq = channelStats.subscriptionMutationSeq;
     final isBackfill = !channelStats.historyBackfillCompleted;
     final historyLimit = isBackfill ? _historyBackfillLimit : _historyIncrementalLimit;
 
-    Future<List<ChannelSummary>> fetchSubscribed() async {
+    Future<({List<WatchedChannelSummary> channels, bool authoritative})> fetchSubscribed() async {
       final detailsFetcher = subscribedChannelDetailsFetcher;
       if (detailsFetcher != null) {
         try {
-          final channels = await detailsFetcher(limit: subscribedChannelsLimit);
-          if (channels.isNotEmpty) {
-            return channels;
+          final result = await detailsFetcher(limit: subscribedChannelsLimit);
+          if (result.channels.isNotEmpty) {
+            return (channels: result.channels, authoritative: !result.isPartial);
           }
           log('[VOICE_CTX] Subscribed channel details returned empty; trying fallback');
         } catch (e) {
-          log('[VOICE_CTX] Subscribed channel details fetch failed ($e); trying fallback');
+          log(
+            '[VOICE_CTX] Subscribed channel details fetch failed (${formatSafeUpstreamError(e)}); '
+            'trying fallback',
+          );
         }
       }
       final subChannelsFetcher = subscribedChannelsFetcher;
@@ -150,58 +173,63 @@ class VoiceContextCoordinator {
         try {
           final names = await subChannelsFetcher(limit: subscribedChannelsLimit);
           if (names.isNotEmpty) {
-            return names.map((name) => ChannelSummary(name: name, isSubscribed: true)).toList();
+            return (
+              channels: names
+                  .map((name) => WatchedChannelSummary(name: name, isSubscribed: true))
+                  .toList(),
+              authoritative: false,
+            );
           }
           log('[VOICE_CTX] Subscribed channels returned empty; trying subscriptions feed fallback');
         } catch (e) {
-          log('[VOICE_CTX] Subscribed channels fetch failed ($e); trying subscriptions feed fallback');
+          log(
+            '[VOICE_CTX] Subscribed channels fetch failed (${formatSafeUpstreamError(e)}); '
+            'trying subscriptions feed fallback',
+          );
         }
       }
       final subsFetcher = subscriptionsFetcher;
       if (subsFetcher != null) {
         try {
           final videos = await subsFetcher(limit: _historyIncrementalLimit);
-          return videos
-              .map((v) => ChannelSummary(channelId: v.channelId, name: v.channel, isSubscribed: true))
-              .toList();
+          return (
+            channels: videos
+                .map((v) => WatchedChannelSummary(
+                    channelId: v.channelId, name: v.channel, isSubscribed: true))
+                .toList(),
+            authoritative: false,
+          );
         } catch (e) {
-          log('[VOICE_CTX] Subscriptions feed fallback failed ($e)');
+          log('[VOICE_CTX] Subscriptions feed fallback failed (${formatSafeUpstreamError(e)})');
         }
       }
-      return const [];
+      return (channels: const <WatchedChannelSummary>[], authoritative: false);
     }
 
     Future<({List<RecommendedVideo> videos, bool isPartial})> fetchHistory() async {
-      final statusFetcher = historyWithStatusFetcher;
-      if (statusFetcher != null) {
-        try {
-          return await statusFetcher(limit: historyLimit);
-        } catch (e) {
-          log('[VOICE_CTX] Watch history fetch failed ($e)');
-          return (videos: const <RecommendedVideo>[], isPartial: true);
-        }
-      }
       final hf = historyFetcher;
       if (hf == null) {
         return (videos: const <RecommendedVideo>[], isPartial: false);
       }
       try {
-        return (videos: await hf(limit: historyLimit), isPartial: false);
+        return await hf(limit: historyLimit);
       } catch (e) {
-        log('[VOICE_CTX] Watch history fetch failed ($e)');
+        log('[VOICE_CTX] Watch history fetch failed (${formatSafeUpstreamError(e)})');
         return (videos: const <RecommendedVideo>[], isPartial: true);
       }
     }
 
-    final results = await Future.wait([fetchSubscribed(), fetchHistory()]);
-    if (_stopped) return;
+    final (subscribedResult, historyResult) = await (fetchSubscribed(), fetchHistory()).wait;
+    if (_stopped || epoch != _lifecycleEpoch) return;
 
-    final subscribed = results[0] as List<ChannelSummary>;
-    final historyResult = results[1] as ({List<RecommendedVideo> videos, bool isPartial});
     final history = historyResult.videos;
     var changed = false;
-    if (subscribed.isNotEmpty) {
-      channelStats.recordSubscribedChannels(subscribed);
+    if (subscribedResult.channels.isNotEmpty) {
+      channelStats.recordSubscribedChannels(
+        subscribedResult.channels,
+        authoritative: subscribedResult.authoritative,
+        sinceSubscriptionMutationSeq: subMutationSeq,
+      );
       changed = true;
     }
     if (history.isNotEmpty) {
@@ -225,7 +253,7 @@ class VoiceContextCoordinator {
       try {
         await refreshChannelNewVideos();
       } catch (e) {
-        log('[CHANNEL_FEED] Refresh failed: $e');
+        log('[CHANNEL_FEED] Refresh failed: ${formatSafeUpstreamError(e)}');
       }
     }
   }
@@ -234,10 +262,22 @@ class VoiceContextCoordinator {
     final checker = channelFeedChecker;
     if (_stopped || checker == null) return Future.value();
     final existing = _inFlightFeedRefresh;
-    if (existing != null) return existing;
+    if (existing != null) {
+      if (forceRefresh && !_inFlightFeedRefreshForced) {
+        return existing.then(
+          (_) => _stopped ? Future.value() : refreshChannelNewVideos(forceRefresh: true),
+        );
+      }
+      return existing;
+    }
 
-    final future = _doRefreshChannelNewVideos(checker, forceRefresh: forceRefresh).whenComplete(() {
-      _inFlightFeedRefresh = null;
+    _inFlightFeedRefreshForced = forceRefresh;
+    late final Future<void> future;
+    future = _doRefreshChannelNewVideos(checker, forceRefresh: forceRefresh).whenComplete(() {
+      if (identical(_inFlightFeedRefresh, future)) {
+        _inFlightFeedRefresh = null;
+        _inFlightFeedRefreshForced = false;
+      }
     });
     _inFlightFeedRefresh = future;
     return future;
@@ -250,7 +290,6 @@ class VoiceContextCoordinator {
     final sw = Stopwatch()..start();
     final eligibleIds = channelStats
         .orderedChannels(
-          limit: subscribedChannelsLimit,
           prioritizeNew: true,
           excludeHidden: true,
         )
@@ -267,8 +306,9 @@ class VoiceContextCoordinator {
       return;
     }
 
+    final epoch = _lifecycleEpoch;
     final feeds = await checker.fetchLatestUploads(eligibleIds, forceRefresh: forceRefresh);
-    if (_stopped) return;
+    if (_stopped || epoch != _lifecycleEpoch) return;
     for (final entry in feeds.entries) {
       channelStats.recordRecentUploads(entry.key, entry.value);
     }

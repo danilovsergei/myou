@@ -1,16 +1,15 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
-import '../player/player_backend.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import '../player/player_screen.dart';
 import '../services/app_settings_service.dart';
-import '../services/media_service_bridge.dart';
+import '../services/log_service.dart';
 import '../services/proxy_client.dart';
 import 'app_theme.dart';
-import '../services/video_share_service.dart';
+import 'media_collection_widgets.dart';
 import 'search_screen.dart';
 import 'tv_focusable.dart';
-import 'video_thumbnail_card.dart';
 
 /// Displays an author's channel header and newest-to-oldest uploads (YouTube Videos tab style).
 class ChannelScreen extends StatefulWidget {
@@ -20,10 +19,6 @@ class ChannelScreen extends StatefulWidget {
   final AppSettingsService? settingsService;
   final bool isTv;
   final ValueChanged<RecommendedVideo>? onSelectVideo;
-  @visibleForTesting
-  final PlayerBackend Function()? playerBackendFactory;
-  @visibleForTesting
-  final MediaServiceBridge? mediaServiceBridgeOverride;
 
   const ChannelScreen({
     super.key,
@@ -33,8 +28,6 @@ class ChannelScreen extends StatefulWidget {
     this.settingsService,
     required this.isTv,
     this.onSelectVideo,
-    this.playerBackendFactory,
-    this.mediaServiceBridgeOverride,
   });
 
   @override
@@ -42,8 +35,6 @@ class ChannelScreen extends StatefulWidget {
 }
 
 class _ChannelScreenState extends State<ChannelScreen> {
-  static final RegExp _ucChannelIdRegex = RegExp(r'^UC[A-Za-z0-9_-]{2,62}$');
-
   ChannelVideosData? _data;
   bool _loading = true;
   String? _error;
@@ -52,35 +43,41 @@ class _ChannelScreenState extends State<ChannelScreen> {
   String _subscriptionChannelId = '';
   bool _subscriptionUpdating = false;
   int _subscriptionFetchSeq = 0;
+  int _subscriptionMutationSeq = 0;
 
   @override
   void initState() {
     super.initState();
     _loadVideos();
     final initialId = widget.channelId.trim();
-    if (_ucChannelIdRegex.hasMatch(initialId)) {
+    if (kUcChannelIdRegex.hasMatch(initialId)) {
       _loadSubscriptionStatus(initialId);
     }
   }
 
   Future<void> _loadSubscriptionStatus(String channelId, {bool refresh = false}) async {
     final trimmed = channelId.trim();
-    if (!_ucChannelIdRegex.hasMatch(trimmed)) return;
+    if (!kUcChannelIdRegex.hasMatch(trimmed) || _subscriptionUpdating) return;
     _subscriptionChannelId = trimmed;
     final seq = ++_subscriptionFetchSeq;
+    final mutationSeq = _subscriptionMutationSeq;
     try {
       final info = await widget.proxyClient.fetchChannelSubscriptionStatus(
         trimmed,
         refresh: refresh,
       );
-      if (!mounted || seq != _subscriptionFetchSeq || _subscriptionUpdating) {
+      if (!mounted ||
+          seq != _subscriptionFetchSeq ||
+          mutationSeq != _subscriptionMutationSeq ||
+          _subscriptionUpdating) {
         return;
       }
       setState(() {
         _subscriptionInfo = info;
       });
-    } catch (_) {
+    } catch (e) {
       // Leave previous subscription state unchanged on failed lookups so channel browsing works.
+      LogService.instance.log('[CHANNEL] fetchChannelSubscriptionStatus($trimmed) failed: $e');
     }
   }
 
@@ -94,11 +91,13 @@ class _ChannelScreenState extends State<ChannelScreen> {
                 TvFocusable(
                   key: const Key('unsubscribe_cancel_button'),
                   autoFocus: true,
-                  borderRadius: BorderRadius.circular(20),
-                  normalBackgroundColor: const Color(0xFF282834),
-                  focusedBackgroundColor: const Color(0xFF3A3A48),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  style: TvFocusableStyle(
+                    borderRadius: BorderRadius.circular(20),
+                    normalBackgroundColor: AppColors.surfaceHover,
+                    focusedBackgroundColor: AppColors.surfaceHover,
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  ),
                   onTap: () => Navigator.of(dialogContext).pop(false),
                   child: const Text(
                     'Cancel',
@@ -108,11 +107,13 @@ class _ChannelScreenState extends State<ChannelScreen> {
                 const SizedBox(width: 8),
                 TvFocusable(
                   key: const Key('unsubscribe_confirm_button'),
-                  borderRadius: BorderRadius.circular(20),
-                  normalBackgroundColor: const Color(0xFFFF0033),
-                  focusedBackgroundColor: const Color(0xFFFF1A47),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  style: TvFocusableStyle(
+                    borderRadius: BorderRadius.circular(20),
+                    normalBackgroundColor: AppColors.brandRed,
+                    focusedBackgroundColor: AppColors.brandRed,
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  ),
                   onTap: () => Navigator.of(dialogContext).pop(true),
                   child: const Text(
                     'Unsubscribe',
@@ -131,12 +132,12 @@ class _ChannelScreenState extends State<ChannelScreen> {
                   onPressed: () => Navigator.of(dialogContext).pop(true),
                   child: const Text(
                     'Unsubscribe',
-                    style: TextStyle(color: Color(0xFFFF5252), fontWeight: FontWeight.w700),
+                    style: TextStyle(color: AppColors.errorRed, fontWeight: FontWeight.w700),
                   ),
                 ),
               ];
         return AlertDialog(
-          backgroundColor: const Color(0xFF1A1A22),
+          backgroundColor: AppColors.surfaceBg,
           title: Text(
             'Unsubscribe from $channelName?',
             style: const TextStyle(color: Colors.white),
@@ -170,6 +171,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
 
     final previous = current;
     _subscriptionFetchSeq++;
+    _subscriptionMutationSeq++;
     setState(() {
       _subscriptionUpdating = true;
       _subscriptionInfo = previous.copyWith(subscribed: targetSubscribed);
@@ -206,7 +208,10 @@ class _ChannelScreenState extends State<ChannelScreen> {
     }
   }
 
+  int _loadSeq = 0;
+
   Future<void> _loadVideos({bool refresh = false}) async {
+    final seq = ++_loadSeq;
     setState(() {
       _loading = true;
       _error = null;
@@ -216,7 +221,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
         widget.channelId,
         refresh: refresh,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       if (refresh) {
         widget.proxyClient.watchProgress.reconcileWithServer(fetched.videos);
       }
@@ -225,29 +230,19 @@ class _ChannelScreenState extends State<ChannelScreen> {
         _loading = false;
       });
       final canonicalId = fetched.channelId.trim();
-      if (_ucChannelIdRegex.hasMatch(canonicalId) &&
+      if (kUcChannelIdRegex.hasMatch(canonicalId) &&
           (_subscriptionChannelId != canonicalId || refresh)) {
-        _loadSubscriptionStatus(canonicalId, refresh: refresh);
+        unawaited(_loadSubscriptionStatus(canonicalId, refresh: refresh));
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       final message = e.toString();
       setState(() {
         _error = message;
         _loading = false;
       });
       if (_data != null && _data!.videos.isNotEmpty) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text('Refresh failed: $message'),
-              action: SnackBarAction(
-                label: 'Retry',
-                onPressed: () => _loadVideos(refresh: true),
-              ),
-            ),
-          );
+        showRefreshFailedSnackBar(context, message, onRetry: () => _loadVideos(refresh: true));
       }
     }
   }
@@ -265,8 +260,6 @@ class _ChannelScreenState extends State<ChannelScreen> {
           proxyClient: widget.proxyClient,
           settingsService: widget.settingsService,
           isTv: widget.isTv,
-          playerBackend: widget.playerBackendFactory?.call(),
-          mediaServiceBridge: widget.mediaServiceBridgeOverride,
         ),
       ),
     );
@@ -278,6 +271,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
       MaterialPageRoute<void>(
         builder: (_) => SearchScreen(
           proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
           isTv: widget.isTv,
           onSelectVideo: _openVideo,
           autoStartVoice: true,
@@ -295,58 +289,32 @@ class _ChannelScreenState extends State<ChannelScreen> {
     return TvLongPressActionScope(
       onLongPress: widget.isTv ? _openVoiceSearch : null,
       child: Scaffold(
-      backgroundColor: AppColors.scaffoldBg,
-      appBar: AppBar(
         backgroundColor: AppColors.scaffoldBg,
-        surfaceTintColor: Colors.transparent,
-        title: Text(
-          channelName,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-        ),
-        actions: [
-          if (widget.isTv)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Tooltip(
-                message: 'Refresh',
-                excludeFromSemantics: true,
-                child: Semantics(
-                  button: true,
-                  enabled: !_loading,
-                  label: 'Refresh',
-                  child: TvFocusable(
-                    key: const Key('channel_refresh_button'),
-                    borderRadius: BorderRadius.circular(24),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.all(8),
-                    onTap: () {
-                      if (!_loading) _loadVideos(refresh: true);
-                    },
-                    child: Opacity(
-                      opacity: _loading ? 0.4 : 1.0,
-                      child: const Icon(Icons.refresh, color: Colors.white),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            IconButton(
-              tooltip: 'Refresh',
-              onPressed: _loading ? null : () => _loadVideos(refresh: true),
-              icon: const Icon(Icons.refresh, color: Colors.white),
+        appBar: AppBar(
+          backgroundColor: AppColors.scaffoldBg,
+          surfaceTintColor: Colors.transparent,
+          title: Text(
+            channelName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+          ),
+          actions: [
+            AppBarRefreshButton(
+              isTv: widget.isTv,
+              buttonKey: const Key('channel_refresh_button'),
+              enabled: !_loading,
+              onPressed: () => _loadVideos(refresh: true),
             ),
-        ],
-      ),
-      body: Column(
-        children: [
-          _buildChannelHeader(channelName),
-          const Divider(height: 1, color: Colors.white12),
-          Expanded(child: _buildBody()),
-        ],
-      ),
+          ],
+        ),
+        body: Column(
+          children: [
+            _buildChannelHeader(channelName),
+            const Divider(height: 1, color: Colors.white12),
+            Expanded(child: _buildBody()),
+          ],
+        ),
       ),
     );
   }
@@ -358,28 +326,11 @@ class _ChannelScreenState extends State<ChannelScreen> {
 
     return Container(
       key: const Key('channel_header'),
-      padding: EdgeInsets.symmetric(
-        horizontal: widget.isTv ? 24 : 16,
-        vertical: 14,
-      ),
-      color: const Color(0xFF141418),
+      padding: EdgeInsets.symmetric(horizontal: widget.isTv ? 24 : 16, vertical: 14),
+      color: AppColors.scaffoldBg,
       child: Row(
         children: [
-          CircleAvatar(
-            radius: 26,
-            backgroundColor: const Color(0xFF2B2B33),
-            child: ClipOval(
-              child: avatarUrl.isNotEmpty
-                  ? Image.network(
-                      avatarUrl,
-                      width: 52,
-                      height: 52,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) => _avatarFallback(channelName),
-                    )
-                  : _avatarFallback(channelName),
-            ),
-          ),
+          ChannelAvatar(imageUrl: avatarUrl, name: channelName, size: 52),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
@@ -396,10 +347,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
                   ),
                 ),
                 const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: TextStyle(color: Colors.grey[400], fontSize: 13),
-                ),
+                Text(subtitle, style: TextStyle(color: Colors.grey[400], fontSize: 13)),
               ],
             ),
           ),
@@ -414,8 +362,8 @@ class _ChannelScreenState extends State<ChannelScreen> {
 
   Widget _buildSubscribeButton(String channelName) {
     final isSubscribed = _subscriptionInfo?.subscribed == true;
-    final bgColor = isSubscribed ? const Color(0xFF27272F) : Colors.white;
-    final fgColor = isSubscribed ? Colors.white : const Color(0xFF0F0F0F);
+    final bgColor = isSubscribed ? AppColors.surfaceElevated : Colors.white;
+    final fgColor = isSubscribed ? Colors.white : AppColors.scaffoldBg;
     final label = isSubscribed ? 'Subscribed' : 'Subscribe';
     final content = Opacity(
       opacity: _subscriptionUpdating ? 0.65 : 1.0,
@@ -428,11 +376,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
           ],
           Text(
             label,
-            style: TextStyle(
-              color: fgColor,
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-            ),
+            style: TextStyle(color: fgColor, fontSize: 13, fontWeight: FontWeight.w700),
           ),
         ],
       ),
@@ -441,13 +385,16 @@ class _ChannelScreenState extends State<ChannelScreen> {
     if (widget.isTv) {
       return TvFocusable(
         key: const Key('channel_subscribe_button'),
-        borderRadius: BorderRadius.circular(20),
-        normalBackgroundColor: bgColor,
-        normalBorderColor: isSubscribed ? Colors.white24 : Colors.transparent,
-        focusedBackgroundColor: isSubscribed ? const Color(0xFF3A3A46) : const Color(0xFFEAEAEA),
-        focusedBorderColor: Colors.white,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        onTap: () => _onSubscribePressed(channelName),
+        allowFocusWhenDisabled: _subscriptionUpdating,
+        style: TvFocusableStyle(
+          borderRadius: BorderRadius.circular(20),
+          normalBackgroundColor: bgColor,
+          normalBorderColor: isSubscribed ? Colors.white24 : Colors.transparent,
+          focusedBackgroundColor: isSubscribed ? AppColors.surfaceHover : Colors.white70,
+          focusedBorderColor: Colors.white,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        ),
+        onTap: _subscriptionUpdating ? null : () => _onSubscribePressed(channelName),
         child: content,
       );
     }
@@ -463,7 +410,7 @@ class _ChannelScreenState extends State<ChannelScreen> {
         borderRadius: BorderRadius.circular(20),
         onTap: _subscriptionUpdating ? null : () => _onSubscribePressed(channelName),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 40),
+          constraints: const BoxConstraints(minHeight: 44),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
             child: Center(widthFactor: 1.0, child: content),
@@ -473,148 +420,39 @@ class _ChannelScreenState extends State<ChannelScreen> {
     );
   }
 
-  Widget _avatarFallback(String channelName) {
-    return Center(
-      child: Text(
-        channelName.isNotEmpty ? channelName[0].toUpperCase() : 'C',
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 20,
-          fontWeight: FontWeight.bold,
-        ),
-      ),
-    );
-  }
-
   Widget _buildBody() {
     final videos = _data?.videos ?? const <RecommendedVideo>[];
 
     if (_loading && videos.isEmpty) {
-      return const Center(
-        child: CircularProgressIndicator(color: Color(0xFFFF0033)),
-      );
+      return const Center(child: CircularProgressIndicator(color: AppColors.brandRed));
     }
 
     if (_error != null && videos.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.error_outline, color: Color(0xFFFF5252), size: 44),
-                const SizedBox(height: 12),
-                Text(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.grey[300], fontSize: 13),
-                ),
-                const SizedBox(height: 16),
-                if (widget.isTv)
-                  TvFocusable(
-                    key: const Key('channel_retry_button'),
-                    autoFocus: true,
-                    borderRadius: BorderRadius.circular(20),
-                    normalBackgroundColor: AppColors.brandRed,
-                    focusedBackgroundColor: AppColors.brandRed,
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                    onTap: () => _loadVideos(refresh: true),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.refresh, color: Colors.white, size: 18),
-                        SizedBox(width: 6),
-                        Text('Retry', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                      ],
-                    ),
-                  )
-                else
-                  ElevatedButton.icon(
-                    onPressed: () => _loadVideos(refresh: true),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.brandRed,
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Retry'),
-                  ),
-              ],
-            ),
-          ),
-        ),
+      return MediaErrorView(
+        isTv: widget.isTv,
+        error: _error!,
+        retryKey: const Key('channel_retry_button'),
+        onRetry: () => _loadVideos(refresh: true),
       );
     }
 
     if (videos.isEmpty) {
-      return Center(
-        child: Text(
-          'No videos found for this channel.',
-          style: TextStyle(color: Colors.grey[400], fontSize: 15),
-        ),
+      return RefreshableEmptyView(
+        message: 'No videos found for this channel.',
+        isTv: widget.isTv,
+        onRefresh: () => _loadVideos(refresh: true),
       );
     }
 
-    return ListenableBuilder(
-      listenable: widget.proxyClient.watchProgress,
-      builder: (context, _) {
-        if (widget.isTv) {
-          return GridView.builder(
-            key: const Key('channel_tv_grid'),
-            padding: const EdgeInsets.all(24),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              mainAxisSpacing: 20,
-              crossAxisSpacing: 20,
-              childAspectRatio: 16 / 14,
-            ),
-            itemCount: videos.length,
-            itemBuilder: (context, index) {
-              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
-              return TvFocusable(
-                autoFocus: index == 0,
-                scaleFactor: 1.03,
-                normalBackgroundColor: const Color(0xFF181818),
-                focusedBackgroundColor: const Color(0xFF22222A),
-                focusedBorderColor: Colors.white,
-                onTap: () => _openVideo(video),
-                child: VideoThumbnailCard(video: video, compact: false, showChannelRow: false),
-              );
-            },
-          );
-        }
-
-        return RefreshIndicator(
-          color: const Color(0xFFFF0033),
-          onRefresh: () => _loadVideos(refresh: true),
-          child: ListView.builder(
-            key: const Key('channel_video_list'),
-            padding: const EdgeInsets.only(bottom: 24),
-            itemCount: videos.length,
-            itemBuilder: (context, index) {
-              final video = widget.proxyClient.watchProgress.applyTo(videos[index]);
-              return InkWell(
-                onTap: () => _openVideo(video),
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: VideoThumbnailCard(
-                    video: video,
-                    compact: true,
-                    showChannelRow: false,
-                    onShare: () => VideoShareService.shareVideoWithFeedback(
-                      context,
-                      videoId: video.id,
-                      title: video.title,
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-        );
-      },
+    return VideoCollectionBody(
+      isTv: widget.isTv,
+      videos: videos,
+      watchProgress: widget.proxyClient.watchProgress,
+      onSelectVideo: _openVideo,
+      onRefresh: () => _loadVideos(refresh: true),
+      gridKey: const Key('channel_tv_grid'),
+      listKey: const Key('channel_video_list'),
+      showChannelRow: false,
     );
   }
 }

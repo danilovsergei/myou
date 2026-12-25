@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+
+import 'package:myou_protocol/myou_protocol.dart';
+
+import 'http_client_utils.dart';
 
 class LogUploadException implements Exception {
   final int statusCode;
@@ -94,103 +97,54 @@ class DpasteLogUploader implements LogUploader {
     required List<int> bodyBytes,
   }) async {
     final deadline = DateTime.now().add(timeout);
-    Duration remaining() {
-      final left = deadline.difference(DateTime.now());
-      if (left <= Duration.zero) {
-        throw TimeoutException('$provider request timed out');
-      }
-      return left;
-    }
-
     try {
-      final req = await _httpClient.postUrl(uri).timeout(remaining());
-      req.headers.set(HttpHeaders.contentTypeHeader, contentType);
-      req.contentLength = bodyBytes.length;
-      req.add(bodyBytes);
-
-      final resp = await req.close().timeout(remaining());
-      final body = await _readBoundedUtf8(resp, remaining);
+      final resp = await sendHttpRequestWithTimeout(
+        _httpClient,
+        'POST',
+        uri,
+        timeout: remainingUntil(
+          deadline,
+          message: '$provider request timed out',
+          totalTimeout: timeout,
+        ),
+        timeoutMessage: '$provider request timed out',
+        configure: (req) {
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.contentTypeHeader, contentType);
+          req.contentLength = bodyBytes.length;
+          req.add(bodyBytes);
+        },
+      );
+      final body = await readUtf8StreamWithTimeout(
+        resp,
+        timeout,
+        deadline: deadline,
+        timeoutMessage: '$provider request timed out',
+        maxBytes: _maxUpstreamResponseBytes,
+        truncateOnOverflow: true,
+      );
 
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final url = _parseValidHttpUrl(body);
+        final url = parseValidHttpUrl(body);
         if (url != null) return url;
         throw LogUploadException(
           HttpStatus.badGateway,
-          'Invalid URL response from $provider (${_summarizeError(resp.statusCode, body)})',
+          'Invalid URL response from $provider (${formatHttpError(resp.statusCode, body)})',
         );
       }
-      throw LogUploadException(HttpStatus.badGateway, _summarizeError(resp.statusCode, body));
+      throw LogUploadException(HttpStatus.badGateway, formatHttpError(resp.statusCode, body));
     } on LogUploadException {
       rethrow;
     } on TimeoutException {
       throw LogUploadException(HttpStatus.badGateway, '$provider timed out');
     } on IOException catch (e) {
-      throw LogUploadException(HttpStatus.badGateway, '$provider network error: $e');
+      throw LogUploadException(
+        HttpStatus.badGateway,
+        '$provider network error: ${formatSafeUpstreamError(e)}',
+      );
     } on FormatException catch (e) {
       throw LogUploadException(HttpStatus.badGateway, '$provider invalid response: ${e.message}');
     }
-  }
-
-  Future<String> _readBoundedUtf8(
-    HttpClientResponse resp,
-    Duration Function() remaining,
-  ) async {
-    final builder = BytesBuilder(copy: false);
-    final iter = StreamIterator<List<int>>(resp);
-    try {
-      while (await iter.moveNext().timeout(remaining())) {
-        final chunk = iter.current;
-        final room = _maxUpstreamResponseBytes - builder.length;
-        if (room <= 0) break;
-        if (chunk.length <= room) {
-          builder.add(chunk);
-        } else {
-          builder.add(chunk.sublist(0, room));
-          break;
-        }
-      }
-    } finally {
-      await iter.cancel();
-    }
-    return utf8.decode(builder.takeBytes(), allowMalformed: true);
-  }
-
-  static String? _parseValidHttpUrl(String raw) {
-    final cleaned = raw.trim().replaceAll(RegExp(r'''^["']+|["']+$'''), '').trim();
-    if (cleaned.isEmpty || RegExp(r'\s').hasMatch(cleaned)) return null;
-    final parsed = Uri.tryParse(cleaned);
-    if (parsed == null) return null;
-    if ((parsed.scheme != 'http' && parsed.scheme != 'https') || parsed.host.isEmpty) {
-      return null;
-    }
-    return cleaned;
-  }
-
-  static String _summarizeError(int statusCode, String body) {
-    final trimmed = body.trim();
-    if (trimmed.isEmpty) return 'HTTP $statusCode';
-
-    final lower = trimmed.toLowerCase();
-    if (lower.startsWith('<!doctype') ||
-        lower.startsWith('<html') ||
-        lower.contains('<head') ||
-        lower.contains('<body')) {
-      final match = RegExp(
-        r'<title[^>]*>(.*?)</title>',
-        caseSensitive: false,
-        dotAll: true,
-      ).firstMatch(trimmed);
-      final title = (match?.group(1) ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (title.isNotEmpty) {
-        final capped = title.length > 80 ? '${title.substring(0, 77)}...' : title;
-        return 'HTTP $statusCode ($capped)';
-      }
-      return 'HTTP $statusCode (HTML error response)';
-    }
-
-    final collapsed = trimmed.replaceAll(RegExp(r'\s+'), ' ');
-    final capped = collapsed.length > 160 ? '${collapsed.substring(0, 157)}...' : collapsed;
-    return 'HTTP $statusCode: $capped';
   }
 
   @override

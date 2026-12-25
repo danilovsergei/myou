@@ -1,22 +1,11 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:myou_server/format_selector.dart';
-import 'package:myou_server/models.dart';
 import 'package:myou_server/myou_proxy_server.dart';
-import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeYtDlpRunner implements YtDlpRunner {
-  Map<String, dynamic> Function(String videoId)? manifestBuilder;
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async =>
-      manifestBuilder!(videoId);
-}
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
 
 void main() {
   group('FormatSelector chapters extraction', () {
@@ -29,7 +18,13 @@ void main() {
           'is_live': false,
           'duration': 300,
           'formats': [
-            {'format_id': '18', 'height': 360, 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': 'https://example.com/v.mp4'},
+            {
+              'format_id': '18',
+              'height': 360,
+              'vcodec': 'avc1',
+              'acodec': 'mp4a',
+              'url': 'https://example.com/v.mp4'
+            },
           ],
           'chapters': [
             {'start_time': 120, 'end_time': 400, 'title': 'Deep Dive'},
@@ -65,7 +60,8 @@ void main() {
       ]);
     });
 
-    test('falls back to description timestamps when structured chapters are missing or invalid', () {
+    test('falls back to description timestamps when structured chapters are missing or invalid',
+        () {
       const description = '''
 Welcome to the tutorial!
 
@@ -109,7 +105,13 @@ See 03:45 for a bonus tip mid-sentence.
             {'start_time': 0, 'title': '   '},
           ],
           'formats': [
-            {'format_id': '18', 'height': 360, 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': 'https://example.com/v.mp4'},
+            {
+              'format_id': '18',
+              'height': 360,
+              'vcodec': 'avc1',
+              'acodec': 'mp4a',
+              'url': 'https://example.com/v.mp4'
+            },
           ],
         },
       );
@@ -179,7 +181,13 @@ See 03:45 for a bonus tip mid-sentence.
             {'start_time': 12.9, 'end_time': double.infinity, 'title': 'Only Valid'},
           ],
           'formats': [
-            {'format_id': '18', 'height': 360, 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': 'https://example.com/v.mp4'},
+            {
+              'format_id': '18',
+              'height': 360,
+              'vcodec': 'avc1',
+              'acodec': 'mp4a',
+              'url': 'https://example.com/v.mp4'
+            },
           ],
         },
       );
@@ -253,8 +261,8 @@ See 03:45 for a bonus tip mid-sentence.
 
   group('MyouProxyServer /api/resolve chapters payload', () {
     test('includes chapters JSON array in resolve response', () async {
-      final runner = _FakeYtDlpRunner()
-        ..manifestBuilder = (videoId) => {
+      final runner = FakeYtDlpRunner()
+        ..manifestBuilder = (videoId, _) => {
               'id': videoId,
               'is_live': false,
               'duration': 240,
@@ -275,28 +283,25 @@ See 03:45 for a bonus tip mid-sentence.
               ],
             };
 
-      final proxy = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: runner,
-        extraAllowedUpstreamHosts: {'127.0.0.1'},
+      final proxy = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+          stream: StreamProxyConfig(extraAllowedUpstreamHosts: {'127.0.0.1'}),
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
       );
       await proxy.start();
-      final client = HttpClient();
       try {
-        final req = await client.getUrl(
-          Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}/api/resolve/abc123def45'),
-        );
-        final res = await req.close();
-        final body = await utf8.decodeStream(res);
+        final res = await getJson(proxy.boundHttpPort, '/api/resolve/abc123def45');
         expect(res.statusCode, HttpStatus.ok);
-        final decoded = jsonDecode(body) as Map<String, dynamic>;
-        expect(decoded['chapters'], [
+        expect(res.json['chapters'], [
           {'title': 'Opening', 'startSeconds': 0, 'endSeconds': 90},
           {'title': 'Wrap Up', 'startSeconds': 90, 'endSeconds': 240},
         ]);
       } finally {
-        client.close(force: true);
         await proxy.stop();
       }
     });

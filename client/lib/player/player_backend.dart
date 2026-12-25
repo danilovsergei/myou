@@ -53,39 +53,21 @@ abstract class PlayerBackend {
     required FutureOr<void> Function() onSurfaceDestroyed,
   });
 
+  bool get tracksFirstFrame => false;
+  Stream<bool> get firstFrameStream => const Stream.empty();
+  Stream<double> get aspectRatioStream => const Stream.empty();
+  Stream<({String prefix, String text})> get mpvLogStream => const Stream.empty();
+  int? get videoHeight => null;
+  Future<String?> getProperty(String key) async => null;
+  void setAndroidHwdec(String hwdec) {}
+  Future<void> setPlaybackSpeed(double speed) => setProperty('speed', '$speed');
+
   Future<void> dispose();
-}
-
-/// Optional interface for backends that signal when the first video frame is rendered.
-abstract interface class FirstFrameAwarePlayerBackend {
-  Stream<bool> get firstFrameStream;
-}
-
-/// Optional interface for backends that expose live MPV diagnostics, aspect ratio,
-/// log events, and Android hwdec configuration for zero-copy fallback.
-abstract interface class DiagnosticsAwarePlayerBackend {
-  Stream<double> get aspectRatioStream;
-  Stream<({String prefix, String text})> get mpvLogStream;
-  int? get videoHeight;
-  Future<String?> getProperty(String key);
-  void setAndroidHwdec(String hwdec);
-}
-
-/// Optional interface for backends that apply playback speed and propagate errors
-/// (unlike [PlayerBackend.setProperty], which logs and swallows exceptions in
-/// [MediaKitPlayerBackend]).
-abstract interface class PlaybackSpeedAwarePlayerBackend {
-  Future<void> setPlaybackSpeed(double speed);
 }
 
 enum VideoTrackWaitResult { ready, aborted, error, timedOut }
 
-class MediaKitPlayerBackend
-    implements
-        PlayerBackend,
-        FirstFrameAwarePlayerBackend,
-        DiagnosticsAwarePlayerBackend,
-        PlaybackSpeedAwarePlayerBackend {
+class MediaKitPlayerBackend extends PlayerBackend {
   late final Player _player;
   VideoController? _videoController;
   final List<StreamSubscription<dynamic>> _logSubs = [];
@@ -96,11 +78,17 @@ class MediaKitPlayerBackend
   String _androidHwdec = AndroidPlaybackPipeline.directSurface.hwdec;
   double _lastAspectRatio = 16 / 9;
   bool _firstFrameNotified = false;
-  bool _configuringOpen = false;
+  int? _configuringOpenEpoch;
+  bool get _configuringOpen => _configuringOpenEpoch != null;
   bool _voDetached = false;
+  bool _disposed = false;
   int _openEpoch = 0;
-  Completer<void>? _openEpochChanged;
+  int _audioAttachSeq = 0;
+  int _inFlightSetAudioTrackCount = 0;
+  Future<void> _audioSwitchQueue = Future<void>.value();
+  final List<Completer<void>> _openEpochWaiters = [];
   String? _activeExternalAudioUrl;
+  String? _pendingExternalAudioUrl;
 
   @visibleForTesting
   static bool isFirstFrameLog(String prefix, String text) {
@@ -118,18 +106,19 @@ class MediaKitPlayerBackend
   }) =>
       !configuringOpen &&
       !voDetached &&
-      ((key == 'vid' && value == 'auto') ||
-          (key == 'vo' && value.isNotEmpty && value != 'null'));
+      ((key == 'vid' && value == 'auto') || (key == 'vo' && value.isNotEmpty && value != 'null'));
 
-  MediaKitPlayerBackend() {
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        osc: false,
-        title: 'Myou',
-        logLevel: MPVLogLevel.v,
-        bufferSize: 32 * 1024 * 1024,
-      ),
-    );
+  MediaKitPlayerBackend({@visibleForTesting Player? player}) {
+    _player =
+        player ??
+        Player(
+          configuration: const PlayerConfiguration(
+            osc: false,
+            title: 'Myou',
+            logLevel: MPVLogLevel.v,
+            bufferSize: 32 * 1024 * 1024,
+          ),
+        );
     _logSubs.addAll([
       _player.stream.log.listen((event) {
         LogService.instance.log('[MPV] ${event.prefix}: ${event.text}');
@@ -163,7 +152,7 @@ class MediaKitPlayerBackend
       }),
     ]);
 
-    if (kIsWeb || !Platform.isAndroid) {
+    if (player == null && (kIsWeb || !Platform.isAndroid)) {
       _videoController = VideoController(_player);
     }
   }
@@ -186,6 +175,8 @@ class MediaKitPlayerBackend
   @override
   Stream<String> get errorStream => _player.stream.error;
   @override
+  bool get tracksFirstFrame => true;
+  @override
   Stream<bool> get firstFrameStream => _firstFrameCtrl.stream;
   @override
   Stream<double> get aspectRatioStream => _aspectRatioCtrl.stream;
@@ -201,6 +192,7 @@ class MediaKitPlayerBackend
 
   @override
   Future<String?> getProperty(String key) async {
+    if (_disposed) return null;
     try {
       final platform = _player.platform;
       if (platform is NativePlayer) {
@@ -252,6 +244,7 @@ class MediaKitPlayerBackend
 
   @override
   Future<void> setProperty(String key, String value) async {
+    if (_disposed) return;
     if (key == 'vo' && value == 'null') {
       _voDetached = true;
     } else if (key == 'vo' && value.isNotEmpty && value != 'null') {
@@ -279,66 +272,74 @@ class MediaKitPlayerBackend
   static List<(String, String)> buildMpvDefaultProperties({
     required bool isAndroid,
     required String androidHwdec,
-  }) =>
-      [
-        ('load-scripts', 'no'),
-        ('ytdl', 'no'),
-        ('tls-verify', 'no'),
-        ('cache', 'yes'),
-        ('cache-on-disk', 'no'),
-        ('force-seekable', 'yes'),
-        ('demuxer-max-bytes', '33554432'),
-        ('demuxer-max-back-bytes', '8388608'),
-        ('demuxer-readahead-secs', '20'),
-        ('network-timeout', '12'),
-        ('stream-lavf-o', 'reconnect=1,reconnect_delay_max=5'),
-        if (isAndroid) ...[
-          ('ao', 'aaudio,audiotrack,opensles'),
-          ('hwdec', androidHwdec),
-          ('hwdec-codecs', 'all'),
-        ],
-      ];
+  }) => [
+    ('load-scripts', 'no'),
+    ('ytdl', 'no'),
+    ('cache', 'yes'),
+    ('cache-on-disk', 'no'),
+    ('force-seekable', 'yes'),
+    ('demuxer-max-bytes', '33554432'),
+    ('demuxer-max-back-bytes', '8388608'),
+    ('demuxer-readahead-secs', '20'),
+    ('network-timeout', '12'),
+    ('stream-lavf-o', 'reconnect=1,reconnect_delay_max=5'),
+    if (isAndroid) ...[
+      ('ao', 'aaudio,audiotrack,opensles'),
+      ('hwdec', androidHwdec),
+      ('hwdec-codecs', 'all'),
+    ],
+  ];
 
-  Future<void> _configureMpvDefaults() async {
+  Future<void> _configureMpvDefaults(int epoch) async {
     final props = buildMpvDefaultProperties(
       isAndroid: !kIsWeb && Platform.isAndroid,
       androidHwdec: _androidHwdec,
     );
     for (final (key, value) in props) {
+      if (_disposed || epoch != _openEpoch) return;
       await setProperty(key, value);
     }
   }
 
   void _bumpOpenEpoch() {
     _openEpoch++;
-    final prev = _openEpochChanged;
-    _openEpochChanged = null;
-    if (prev != null && !prev.isCompleted) {
-      prev.complete();
+    _audioAttachSeq++;
+    _pendingExternalAudioUrl = null;
+    final waiters = List<Completer<void>>.of(_openEpochWaiters);
+    _openEpochWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) {
+        waiter.complete();
+      }
     }
   }
 
   @override
   Future<void> open(String url, {Duration? start}) async {
+    if (_disposed) return;
     _bumpOpenEpoch();
+    final epoch = _openEpoch;
     LogService.instance.log('[MYOU_PLAYER] mpv open: $url (start=${start?.inSeconds ?? 0}s)');
     // Suppress stale first-frame logs from any previous stream while configuring options.
     _activeExternalAudioUrl = null;
-    _configuringOpen = true;
+    _configuringOpenEpoch = epoch;
     _firstFrameNotified = true;
     if (!_firstFrameCtrl.isClosed) {
       _firstFrameCtrl.add(false);
     }
     try {
-      await _configureMpvDefaults();
+      await _configureMpvDefaults(epoch);
     } finally {
-      _configuringOpen = false;
+      if (_configuringOpenEpoch == epoch) {
+        _configuringOpenEpoch = null;
+      }
     }
+    if (_disposed || epoch != _openEpoch) return;
+    await _audioSwitchQueue;
+    if (_disposed || epoch != _openEpoch) return;
+    await _player.open(Media(url, start: start), play: false);
+    if (_disposed || epoch != _openEpoch) return;
     _firstFrameNotified = false;
-    await _player.open(
-      Media(url, start: start),
-      play: false,
-    );
   }
 
   static bool _hasRealVideoTrack(Tracks tracks) =>
@@ -350,31 +351,31 @@ class MediaKitPlayerBackend
     required Stream<Tracks> tracksStream,
     required Stream<String> errorStream,
     required Future<void> abortSignal,
-    bool Function(String)? isFatalError,
+    void Function(String error)? onFatalError,
     Duration timeout = const Duration(seconds: 3),
   }) async {
     if (_hasRealVideoTrack(initialTracks)) return VideoTrackWaitResult.ready;
-    final fatalCheck = isFatalError ?? isFatalMpvOpenError;
     final completer = Completer<VideoTrackWaitResult>();
     void finish(VideoTrackWaitResult result) {
       if (!completer.isCompleted) completer.complete(result);
     }
 
-    abortSignal.then((_) => finish(VideoTrackWaitResult.aborted));
-    final tracksSub = tracksStream.listen(
-      (tracks) {
-        if (_hasRealVideoTrack(tracks)) finish(VideoTrackWaitResult.ready);
-      },
-      onDone: () => finish(VideoTrackWaitResult.aborted),
+    unawaited(
+      abortSignal.then(
+        (_) => finish(VideoTrackWaitResult.aborted),
+        onError: (_) => finish(VideoTrackWaitResult.aborted),
+      ),
     );
-    final errSub = errorStream.listen(
-      (err) {
-        if (err.trim().isNotEmpty && fatalCheck(err)) {
-          finish(VideoTrackWaitResult.error);
-        }
-      },
-      onDone: () => finish(VideoTrackWaitResult.aborted),
-    );
+    final tracksSub = tracksStream.listen((tracks) {
+      if (_hasRealVideoTrack(tracks)) finish(VideoTrackWaitResult.ready);
+    }, onDone: () => finish(VideoTrackWaitResult.aborted));
+    final errSub = errorStream.listen((err) {
+      final trimmed = err.trim();
+      if (trimmed.isNotEmpty && isFatalMpvOpenError(trimmed)) {
+        onFatalError?.call(trimmed);
+        finish(VideoTrackWaitResult.error);
+      }
+    }, onDone: () => finish(VideoTrackWaitResult.aborted));
     try {
       return await completer.future.timeout(
         timeout,
@@ -388,82 +389,136 @@ class MediaKitPlayerBackend
 
   @override
   Future<void> setExternalAudio(String audioUrl) async {
-    if (audioUrl.isEmpty || audioUrl == _activeExternalAudioUrl) return;
-    final epoch = _openEpoch;
-    final isLiveSwitch = _activeExternalAudioUrl != null;
-    if (!isLiveSwitch) {
-      final abortCompleter = _openEpochChanged ??= Completer<void>();
-      final waitResult = await waitForLoadedVideoTrack(
-        initialTracks: _player.state.tracks,
-        tracksStream: _player.stream.tracks,
-        errorStream: _player.stream.error,
-        abortSignal: abortCompleter.future,
-      );
-      if (epoch != _openEpoch ||
-          waitResult == VideoTrackWaitResult.aborted ||
-          waitResult == VideoTrackWaitResult.error) {
-        LogService.instance.log(
-          '[MYOU_PLAYER] Skipping audio-add for $audioUrl (result=${waitResult.name})',
-        );
+    if (_disposed || audioUrl.isEmpty) return;
+    if (audioUrl == _activeExternalAudioUrl) {
+      // Only short-circuit when no libmpv setAudioTrack call is currently in flight;
+      // otherwise re-queue A so libmpv switches back to A and removes B.
+      if (_inFlightSetAudioTrackCount == 0) {
+        if (_pendingExternalAudioUrl != null) {
+          _audioAttachSeq++;
+          _pendingExternalAudioUrl = null;
+        }
         return;
       }
-      if (waitResult == VideoTrackWaitResult.timedOut) {
-        LogService.instance.log('[MYOU_PLAYER] Timed out waiting for video track before audio-add');
-      }
     }
-    final oldExternalIds = isLiveSwitch
-        ? _player.state.tracks.audio
-            .where((t) => t.id != 'auto' && t.id != 'no' && t.title == 'external')
-            .map((t) => t.id)
-            .toList()
-        : const <String>[];
-    LogService.instance.log('[MYOU_PLAYER] mpv setExternalAudio: $audioUrl (replace=$isLiveSwitch)');
-    await _player.setAudioTrack(AudioTrack.uri(audioUrl));
-    if (epoch != _openEpoch) return;
-    _activeExternalAudioUrl = audioUrl;
-    if (oldExternalIds.isNotEmpty) {
-      final platform = _player.platform;
-      if (platform is NativePlayer) {
-        for (final id in oldExternalIds) {
-          try {
-            await platform.command(['audio-remove', id]);
-          } catch (e) {
-            LogService.instance.log('[MPV] audio-remove($id) error: $e');
+    final epoch = _openEpoch;
+    final attachSeq = ++_audioAttachSeq;
+    _pendingExternalAudioUrl = audioUrl;
+    final isLiveSwitch = _activeExternalAudioUrl != null || _inFlightSetAudioTrackCount > 0;
+    try {
+      if (!isLiveSwitch) {
+        final abortCompleter = Completer<void>();
+        _openEpochWaiters.add(abortCompleter);
+        final VideoTrackWaitResult waitResult;
+        String? fatalError;
+        try {
+          waitResult = await waitForLoadedVideoTrack(
+            initialTracks: _player.state.tracks,
+            tracksStream: _player.stream.tracks,
+            errorStream: _player.stream.error,
+            abortSignal: abortCompleter.future,
+            onFatalError: (err) => fatalError = err,
+          );
+        } finally {
+          _openEpochWaiters.remove(abortCompleter);
+        }
+        if (_disposed || epoch != _openEpoch || attachSeq != _audioAttachSeq) {
+          LogService.instance.log(
+            '[MYOU_PLAYER] Skipping stale audio-add for $audioUrl (epoch changed)',
+          );
+          return;
+        }
+        if (waitResult == VideoTrackWaitResult.aborted ||
+            waitResult == VideoTrackWaitResult.error) {
+          final detail = fatalError != null ? ': $fatalError' : ' (${waitResult.name})';
+          LogService.instance.log(
+            '[MYOU_PLAYER] External audio attach failed for $audioUrl$detail',
+          );
+          throw StateError('External audio attach failed$detail');
+        }
+        if (waitResult == VideoTrackWaitResult.timedOut) {
+          LogService.instance.log(
+            '[MYOU_PLAYER] Timed out waiting for video track before audio-add',
+          );
+        }
+      }
+      final queuedSwitch = _audioSwitchQueue.then((_) async {
+        if (_disposed || epoch != _openEpoch || attachSeq != _audioAttachSeq) return;
+        final oldExternalIds = isLiveSwitch
+            ? _player.state.tracks.audio
+                  .where((t) => t.id != 'auto' && t.id != 'no' && t.title == 'external')
+                  .map((t) => t.id)
+                  .toList()
+            : const <String>[];
+        LogService.instance.log(
+          '[MYOU_PLAYER] mpv setExternalAudio: $audioUrl (replace=$isLiveSwitch)',
+        );
+        _inFlightSetAudioTrackCount++;
+        try {
+          await _player.setAudioTrack(AudioTrack.uri(audioUrl, title: 'external'));
+        } finally {
+          _inFlightSetAudioTrackCount--;
+        }
+        if (_disposed || epoch != _openEpoch || attachSeq != _audioAttachSeq) return;
+        _activeExternalAudioUrl = audioUrl;
+        if (oldExternalIds.isNotEmpty) {
+          final platform = _player.platform;
+          if (platform is NativePlayer) {
+            for (final id in oldExternalIds) {
+              if (_disposed || epoch != _openEpoch || attachSeq != _audioAttachSeq) return;
+              try {
+                await platform.command(['audio-remove', id]);
+              } catch (e) {
+                LogService.instance.log('[MPV] audio-remove($id) error: $e');
+              }
+            }
           }
         }
+      });
+      _audioSwitchQueue = queuedSwitch.catchError((_) {});
+      await queuedSwitch;
+    } finally {
+      if (attachSeq == _audioAttachSeq) {
+        _pendingExternalAudioUrl = null;
       }
     }
   }
 
   @override
   Future<void> play() {
+    if (_disposed) return Future<void>.value();
     LogService.instance.log('[MYOU_PLAYER] mpv play()');
     return _player.play();
   }
 
   @override
   Future<void> pause() {
+    if (_disposed) return Future<void>.value();
     LogService.instance.log('[MYOU_PLAYER] mpv pause()');
     return _player.pause();
   }
 
   @override
   Future<void> playOrPause() {
+    if (_disposed) return Future<void>.value();
     LogService.instance.log('[MYOU_PLAYER] mpv playOrPause()');
     return _player.playOrPause();
   }
 
   @override
-  Future<void> setPlaybackSpeed(double speed) => _player.setRate(speed);
+  Future<void> setPlaybackSpeed(double speed) =>
+      _disposed ? Future<void>.value() : _player.setRate(speed);
 
   @override
   Future<void> seek(Duration position) {
+    if (_disposed) return Future<void>.value();
     LogService.instance.log('[MYOU_PLAYER] mpv seek(${position.inSeconds}s)');
     return _player.seek(position);
   }
 
   @override
   Future<void> stop() {
+    if (_disposed) return Future<void>.value();
     _bumpOpenEpoch();
     _activeExternalAudioUrl = null;
     LogService.instance.log('[MYOU_PLAYER] mpv stop()');
@@ -478,8 +533,6 @@ class MediaKitPlayerBackend
   }) {
     if (!kIsWeb && Platform.isAndroid) {
       return NativeSurfaceView(
-        player: _player,
-        controls: NoVideoControls,
         onSurfaceCreated: onSurfaceCreated,
         onSurfaceChanged: onSurfaceChanged,
         onSurfaceDestroyed: onSurfaceDestroyed,
@@ -492,9 +545,15 @@ class MediaKitPlayerBackend
 
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
     _bumpOpenEpoch();
     for (final sub in _logSubs) {
-      await sub.cancel();
+      try {
+        await sub.cancel();
+      } catch (_) {
+        // Subscription teardown must not block closing controllers or disposing libmpv.
+      }
     }
     _logSubs.clear();
     await _firstFrameCtrl.close();

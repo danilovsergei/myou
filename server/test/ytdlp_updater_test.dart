@@ -1,7 +1,5 @@
-import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/watch_progress_reporter.dart';
 import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
@@ -91,7 +89,9 @@ void main() {
       expect(result.exitCode, 0, reason: 'stderr: ${result.stderr}');
     });
 
-    test('downloads, verifies SHA-256, smoke-tests zipapp, installs executable, and detects up-to-date', () async {
+    test(
+        'downloads, verifies SHA-256, smoke-tests zipapp, installs executable, and detects up-to-date',
+        () async {
       final app = await _buildFakeZipapp(
         tempDir,
         filename: 'source_v1',
@@ -146,7 +146,8 @@ void main() {
       expect(existing.readAsStringSync(), 'OLD_GOOD_BINARY');
     });
 
-    test('rejects smoke-test failure (missing _mark_watched) without overwriting existing binary', () async {
+    test('rejects smoke-test failure (missing _mark_watched) without overwriting existing binary',
+        () async {
       final existing = File('${tempDir.path}/yt-dlp')..writeAsStringSync('OLD_GOOD_BINARY');
       final app = await _buildFakeZipapp(
         tempDir,
@@ -222,48 +223,13 @@ void main() {
 
       expect(
         ProcessYtDlpRunner.resolveDefaultYtDlpPath(
-          override: '/custom/yt-dlp',
+          customPath: '/custom/yt-dlp',
           resolvedExecutablePath: '${execDir.path}/myou-proxy-server',
           currentDirPath: cwdDir.path,
           homeDir: homeDir.path,
         ),
         '/custom/yt-dlp',
       );
-    });
-  });
-
-  group('ProcessWatchSessionExtractor zipapp sys.path import', () {
-    test('extractorScript imports yt_dlp from zipapp passed as argv[3]', () async {
-      final tempDir = await Directory.systemTemp.createTemp('myou_zipapp_import_');
-      try {
-        final outPath = '${tempDir.path}/yt-dlp';
-        final buildScript = r'''
-import io, sys, zipfile
-buf = io.BytesIO()
-with zipfile.ZipFile(buf, 'w') as zf:
-    zf.writestr('yt_dlp/__init__.py', "from yt_dlp.extractor.youtube._video import YoutubeIE\nclass YoutubeDL:\n    def __init__(self, opts): self.params = {}; self.cookiejar = self\n    def __enter__(self): return self\n    def __exit__(self, *a): pass\n    def extract_info(self, url, download=False):\n        YoutubeIE()._mark_watched('v1', [{'playbackTracking': {'videostatsPlaybackUrl': {'baseUrl': 'https://s.youtube.com/api/stats/playback?len=60'}, 'videostatsWatchtimeUrl': {'baseUrl': 'https://s.youtube.com/api/stats/watchtime?len=60'}}}])\n    def add_cookie_header(self, req): pass\n")
-    zf.writestr('yt_dlp/extractor/__init__.py', '')
-    zf.writestr('yt_dlp/extractor/youtube/__init__.py', '')
-    zf.writestr('yt_dlp/extractor/youtube/_video.py', "class YoutubeIE:\n    def _mark_watched(self, vid, pr): pass\n")
-    zf.writestr('yt_dlp/utils/__init__.py', "def get_first(objs, keys, expected_type=None):\n    cur = objs[0]\n    for k in keys: cur = cur[k]\n    return cur\ndef url_or_none(v): return v\n")
-with open(sys.argv[1], 'wb') as f:
-    f.write(b'#!/usr/bin/env python3\n' + buf.getvalue())
-''';
-        final buildRes = await Process.run('python3', ['-c', buildScript, outPath]);
-        expect(buildRes.exitCode, 0, reason: 'stderr: ${buildRes.stderr}');
-
-        final res = await Process.run(
-          'python3',
-          ['-c', ProcessWatchSessionExtractor.extractorScript, 'chrome', 'vid1', outPath],
-        );
-        expect(res.exitCode, 0, reason: 'stdout: ${res.stdout}\nstderr: ${res.stderr}');
-        final parsed = jsonDecode((res.stdout as String).trim()) as Map<String, dynamic>;
-        expect(parsed['playbackUrl'], contains('s.youtube.com/api/stats/playback'));
-        expect(parsed['watchtimeUrl'], contains('s.youtube.com/api/stats/watchtime'));
-        expect(parsed['lengthSec'], 60.0);
-      } finally {
-        await tempDir.delete(recursive: true);
-      }
     });
   });
 }

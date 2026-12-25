@@ -2,151 +2,31 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:myou_server/format_selector.dart';
-import 'package:myou_server/models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_server/myou_proxy_server.dart';
 import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeChannelAndManifestRunner implements YtDlpRunner, ChannelVideosRunner {
-  int manifestCalls = 0;
-  int channelCalls = 0;
-  String? lastChannelId;
-  int? lastLimit;
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async {
-    manifestCalls++;
-    return {
-      'id': videoId,
-      'title': 'Manifest Video Title',
-      'channel': 'Creator Channel',
-      'channel_id': 'UC_CREATOR_123',
-      'description': 'Full video description\nLine 2',
-      'upload_date': '20250412',
-      'is_live': false,
-      'duration': 185,
-      'formats': [
-        {
-          'format_id': '137',
-          'height': 1080,
-          'vcodec': 'avc1.640028',
-          'acodec': 'none',
-          'protocol': 'https',
-          'url': 'https://rr1.googlevideo.com/v1080',
-        },
-        {
-          'format_id': '140',
-          'vcodec': 'none',
-          'acodec': 'mp4a.40.2',
-          'abr': 128.0,
-          'protocol': 'https',
-          'url': 'https://rr1.googlevideo.com/a140',
-        },
-      ],
-    };
-  }
-
-  @override
-  Future<ChannelVideosData> fetchChannelVideos(String channelId, {int limit = 30}) async {
-    channelCalls++;
-    lastChannelId = channelId;
-    lastLimit = limit;
-    return ChannelVideosData(
-      channelId: channelId,
-      channelName: 'Creator Channel',
-      avatarUrl: 'https://yt3.googleusercontent.com/avatar=s900',
-      videos: const [
-        RecommendedVideo(
-          id: 'newestVid',
-          title: 'Newest Upload',
-          channel: 'Creator Channel',
-          channelId: 'UC_CREATOR_123',
-          thumbnailUrl: 'https://i.ytimg.com/vi/newestVid/hq720.jpg',
-          durationSeconds: 300,
-          durationText: '5:00',
-        ),
-        RecommendedVideo(
-          id: 'olderVid',
-          title: 'Older Upload',
-          channel: 'Creator Channel',
-          channelId: 'UC_CREATOR_123',
-          thumbnailUrl: 'https://i.ytimg.com/vi/olderVid/hq720.jpg',
-          durationSeconds: 120,
-          durationText: '2:00',
-        ),
-      ],
-    );
-  }
-}
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
 
 void main() {
   group('Metadata extraction & channel parsing', () {
-    test('FormatSelector.selectStreams extracts title, channel, channelId, description, uploadDate', () {
-      final resolved = FormatSelector.selectStreams(
-        videoId: 'dQw4w9WgXcQ',
-        baseUrl: 'http://127.0.0.1:8090',
-        manifest: {
-          'title': 'Never Gonna Give You Up',
-          'channel': 'Rick Astley',
-          'channel_id': 'UCuAXFkgsw1L7xaCfnd5JJOw',
-          'description': 'Official video description.',
-          'upload_date': '20091025',
-          'duration': 213,
-          'formats': [
-            {
-              'format_id': '18',
-              'height': 360,
-              'vcodec': 'avc1.42001E',
-              'acodec': 'mp4a.40.2',
-              'protocol': 'https',
-              'url': 'https://example.com/18',
-            },
-          ],
-        },
-      );
-
-      expect(resolved.title, 'Never Gonna Give You Up');
-      expect(resolved.channel, 'Rick Astley');
-      expect(resolved.channelId, 'UCuAXFkgsw1L7xaCfnd5JJOw');
-      expect(resolved.description, 'Official video description.');
-      expect(resolved.uploadDate, '20091025');
-    });
-
-    test('FormatSelector.parseRecommendationsNdjson includes channelId with uploader_id fallback', () {
-      final ndjson = [
-        jsonEncode({
-          'id': 'v1',
-          'title': 'First',
-          'channel': 'Ch One',
-          'channel_id': 'UC_ONE',
-          'duration': 60,
-        }),
-        jsonEncode({
-          'id': 'v2',
-          'title': 'Second',
-          'uploader': 'Ch Two',
-          'uploader_id': '@ch_two',
-          'duration': 90,
-        }),
-      ].join('\n');
-
-      final list = FormatSelector.parseRecommendationsNdjson(ndjson);
-      expect(list.length, 2);
-      expect(list[0].channelId, 'UC_ONE');
-      expect(list[1].channelId, '@ch_two');
-    });
-
-    test('FormatSelector.parseChannelVideosJson strips - Videos, picks avatar over banner, and preserves order', () {
+    test(
+        'FormatSelector.parseChannelVideosJson strips - Videos, picks avatar over banner, and preserves order',
+        () {
       final raw = jsonEncode({
         'id': 'UC_CH',
         'channel_id': 'UC_CH',
         'title': 'My Awesome Channel - Videos',
         'thumbnails': [
           {'id': 'banner_uncropped', 'url': 'https://yt3.googleusercontent.com/banner'},
-          {'id': '7', 'width': 900, 'height': 900, 'url': 'https://yt3.googleusercontent.com/sq900'},
+          {
+            'id': '7',
+            'width': 900,
+            'height': 900,
+            'url': 'https://yt3.googleusercontent.com/sq900'
+          },
           {'id': 'avatar_uncropped', 'url': 'https://yt3.googleusercontent.com/avatar_best'},
         ],
         'entries': [
@@ -182,7 +62,9 @@ void main() {
       expect(parsed.videos.first.channelId, 'UC_CH');
     });
 
-    test('ProcessYtDlpRunner.buildChannelVideosArgs targets /channel/<id>/videos and /@handle/videos', () {
+    test(
+        'ProcessYtDlpRunner.buildChannelVideosArgs targets /channel/<id>/videos and /@handle/videos',
+        () {
       final ucArgs = ProcessYtDlpRunner.buildChannelVideosArgs(
         channelId: 'UCuAXFkgsw1L7xaCfnd5JJOw',
         limit: 20,
@@ -201,13 +83,15 @@ void main() {
       expect(handleArgs.last, 'https://www.youtube.com/@RickAstleyYT/videos');
     });
 
-    test('ProcessYtDlpRunner.fetchChannelVideos falls back to cookies on cookieless error or bad JSON and throws ProcessException if both fail', () async {
+    test(
+        'ProcessYtDlpRunner.fetchChannelVideos falls back to cookies on cookieless error or bad JSON and throws ProcessException if both fail',
+        () async {
       final calls = <List<String>>[];
       final fallbackRunner = ProcessYtDlpRunner(
         browser: 'chrome',
-        ytdlpOverride: '/usr/bin/yt-dlp',
-        denoOverride: '/usr/bin/deno',
-        processRunnerOverride: (exe, args) async {
+        ytdlpPath: '/usr/bin/yt-dlp',
+        denoPath: '/usr/bin/deno',
+        processRunner: (exe, args) async {
           calls.add(args);
           if (calls.length == 1) {
             return ProcessResult(0, 0, 'not valid json', '');
@@ -236,9 +120,9 @@ void main() {
 
       final failingRunner = ProcessYtDlpRunner(
         browser: 'chrome',
-        ytdlpOverride: '/usr/bin/yt-dlp',
-        denoOverride: '/usr/bin/deno',
-        processRunnerOverride: (_, __) async => ProcessResult(0, 1, '', 'boom'),
+        ytdlpPath: '/usr/bin/yt-dlp',
+        denoPath: '/usr/bin/deno',
+        processRunner: (_, __) async => ProcessResult(0, 1, '', 'boom'),
       );
       await expectLater(
         () => failingRunner.fetchChannelVideos('UC_FAIL'),
@@ -247,14 +131,48 @@ void main() {
     });
   });
 
-  group('MyouProxyServer channel & resolve metadata API', () {
-    late _FakeChannelAndManifestRunner runner;
+  group('MyouProxyServer GET /api/channel/<id>/videos', () {
+    late FakeChannelVideosRunner runner;
     late MyouProxyServer proxy;
     late HttpClient http;
 
     setUp(() async {
-      runner = _FakeChannelAndManifestRunner();
-      proxy = MyouProxyServer(httpPort: 0, udpPort: 0, runner: runner);
+      runner = FakeChannelVideosRunner(
+        onFetchChannelVideos: (channelId, limit) async => ChannelVideosData(
+          channelId: channelId,
+          channelName: 'Creator Channel',
+          avatarUrl: 'https://yt3.googleusercontent.com/avatar=s900',
+          videos: const [
+            RecommendedVideo(
+              id: 'newestVid',
+              title: 'Newest Upload',
+              channel: 'Creator Channel',
+              channelId: 'UC_CREATOR_123',
+              thumbnailUrl: 'https://i.ytimg.com/vi/newestVid/hq720.jpg',
+              durationSeconds: 300,
+              durationText: '5:00',
+            ),
+            RecommendedVideo(
+              id: 'olderVid',
+              title: 'Older Upload',
+              channel: 'Creator Channel',
+              channelId: 'UC_CREATOR_123',
+              thumbnailUrl: 'https://i.ytimg.com/vi/olderVid/hq720.jpg',
+              durationSeconds: 120,
+              durationText: '2:00',
+            ),
+          ],
+        ),
+      );
+      proxy = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
+      );
       await proxy.start();
       http = HttpClient();
     });
@@ -264,53 +182,54 @@ void main() {
       await proxy.stop();
     });
 
-    Future<(int, Map<String, dynamic>)> getJson(String path) async {
-      final req = await http.getUrl(Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}$path'));
-      final resp = await req.close();
-      final body = await utf8.decodeStream(resp);
-      return (resp.statusCode, jsonDecode(body) as Map<String, dynamic>);
-    }
-
-    test('GET /api/resolve/<id> returns title, channel, channelId, description, uploadDate', () async {
-      final (status, json) = await getJson('/api/resolve/vidMeta1');
-      expect(status, HttpStatus.ok);
-      expect(json['title'], 'Manifest Video Title');
-      expect(json['channel'], 'Creator Channel');
-      expect(json['channelId'], 'UC_CREATOR_123');
-      expect(json['description'], 'Full video description\nLine 2');
-      expect(json['uploadDate'], '20250412');
-    });
-
-    test('GET /api/channel/<id>/videos returns newest-to-oldest videos, caches, refreshes, and validates ID', () async {
-      final (status, json) = await getJson('/api/channel/UC_CREATOR_123/videos?limit=15');
-      expect(status, HttpStatus.ok);
-      expect(json['channelId'], 'UC_CREATOR_123');
-      expect(json['channelName'], 'Creator Channel');
-      expect(json['avatarUrl'], 'https://yt3.googleusercontent.com/avatar=s900');
-      final videos = (json['videos'] as List).cast<Map<String, dynamic>>();
+    test(
+        'GET /api/channel/<id>/videos returns newest-to-oldest videos, caches, refreshes, and validates ID',
+        () async {
+      final res = await getJson(
+        proxy.boundHttpPort,
+        '/api/channel/UC_CREATOR_123/videos?limit=15',
+        client: http,
+      );
+      expect(res.statusCode, HttpStatus.ok);
+      expect(res.json['channelId'], 'UC_CREATOR_123');
+      expect(res.json['channelName'], 'Creator Channel');
+      expect(res.json['avatarUrl'], 'https://yt3.googleusercontent.com/avatar=s900');
+      final videos = (res.json['videos'] as List).cast<Map<String, dynamic>>();
       expect(videos.map((v) => v['id']).toList(), ['newestVid', 'olderVid']);
       expect(runner.channelCalls, 1);
-      expect(runner.lastLimit, 15);
+      expect(runner.lastChannelLimit, 15);
 
       // Cached hit
-      final (s2, _) = await getJson('/api/channel/UC_CREATOR_123/videos?limit=15');
-      expect(s2, HttpStatus.ok);
+      final r2 = await getJson(
+        proxy.boundHttpPort,
+        '/api/channel/UC_CREATOR_123/videos?limit=15',
+        client: http,
+      );
+      expect(r2.statusCode, HttpStatus.ok);
       expect(runner.channelCalls, 1);
 
       // Forced refresh
-      final (s3, _) = await getJson('/api/channel/UC_CREATOR_123/videos?limit=15&refresh=1');
-      expect(s3, HttpStatus.ok);
+      final r3 = await getJson(
+        proxy.boundHttpPort,
+        '/api/channel/UC_CREATOR_123/videos?limit=15&refresh=1',
+        client: http,
+      );
+      expect(r3.statusCode, HttpStatus.ok);
       expect(runner.channelCalls, 2);
 
       // URL-encoded @handle route decodes cleanly
-      final (sHandle, handleJson) = await getJson('/api/channel/%40RickAstleyYT/videos?limit=5');
-      expect(sHandle, HttpStatus.ok);
+      final rHandle = await getJson(
+        proxy.boundHttpPort,
+        '/api/channel/%40RickAstleyYT/videos?limit=5',
+        client: http,
+      );
+      expect(rHandle.statusCode, HttpStatus.ok);
       expect(runner.lastChannelId, '@RickAstleyYT');
-      expect(handleJson['channelId'], '@RickAstleyYT');
+      expect(rHandle.json['channelId'], '@RickAstleyYT');
 
       // Invalid channelId rejected with 400
-      final (sBad, _) = await getJson('/api/channel/bad!id/videos');
-      expect(sBad, HttpStatus.badRequest);
+      final rBad = await getJson(proxy.boundHttpPort, '/api/channel/bad!id/videos', client: http);
+      expect(rBad.statusCode, HttpStatus.badRequest);
     });
   });
 }

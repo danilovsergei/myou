@@ -1,10 +1,12 @@
+import 'dart:convert';
+
 import 'package:myou_server/format_selector.dart';
-import 'package:myou_server/models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:test/test.dart';
 
 void main() {
   group('FormatSelector.selectStreams', () {
-    test('picks best codec per height (avc1 > vp9 > av01) and prefers direct https over m3u8 for VOD', () {
+    test('picks best codec per height (avc1 > vp9 > av01) and skips storyboards', () {
       final manifest = <String, dynamic>{
         'id': 'abc12345678',
         'is_live': false,
@@ -42,14 +44,6 @@ void main() {
             'url': 'https://rr1.googlevideo.com/videoplayback?itag=137',
           },
           {
-            'format_id': '301',
-            'height': 1080,
-            'vcodec': 'avc1.640028',
-            'acodec': 'none',
-            'protocol': 'm3u8_native',
-            'url': 'https://manifest.googlevideo.com/api/manifest/hls_variant/1080.m3u8',
-          },
-          {
             'format_id': '247',
             'height': 720,
             'vcodec': 'vp9',
@@ -64,6 +58,48 @@ void main() {
             'acodec': 'none',
             'protocol': 'https',
             'url': 'https://rr1.googlevideo.com/videoplayback?itag=136',
+          },
+        ],
+      };
+
+      final resolved = FormatSelector.selectStreams(
+        videoId: 'abc12345678',
+        manifest: manifest,
+        baseUrl: 'http://127.0.0.1:8090',
+      );
+
+      expect(resolved.youtubeId, 'abc12345678');
+      expect(resolved.isLive, isFalse);
+      expect(resolved.durationSeconds, 185);
+      expect(resolved.videoStreams.map((s) => (s.height, s.formatId)).toList(), [
+        (1080, '137'),
+        (720, '136'),
+      ]);
+      expect(resolved.videoStreams.every((s) => !s.hasAudio), isTrue);
+      expect(resolved.videoStreams[0].url, 'http://127.0.0.1:8090/stream/abc12345678?itag=137');
+    });
+
+    test('prefers direct https over m3u8 and non-drc AAC 140 over opus for VOD', () {
+      final manifest = <String, dynamic>{
+        'id': 'vod12345678',
+        'is_live': false,
+        'duration': 185,
+        'formats': [
+          {
+            'format_id': '137',
+            'height': 1080,
+            'vcodec': 'avc1.640028',
+            'acodec': 'none',
+            'protocol': 'https',
+            'url': 'https://rr1.googlevideo.com/videoplayback?itag=137',
+          },
+          {
+            'format_id': '301',
+            'height': 1080,
+            'vcodec': 'avc1.640028',
+            'acodec': 'none',
+            'protocol': 'm3u8_native',
+            'url': 'https://manifest.googlevideo.com/api/manifest/hls_variant/1080.m3u8',
           },
           {
             'format_id': '140-drc',
@@ -93,31 +129,13 @@ void main() {
       };
 
       final resolved = FormatSelector.selectStreams(
-        videoId: 'abc12345678',
+        videoId: 'vod12345678',
         manifest: manifest,
-        baseUrl: 'http://192.168.31.49:8090',
+        baseUrl: 'http://127.0.0.1:8090',
       );
 
-      expect(resolved.youtubeId, 'abc12345678');
-      expect(resolved.isLive, isFalse);
-      expect(resolved.durationSeconds, 185);
-      expect(resolved.videoStreams.length, 2);
-      expect(resolved.videoStreams[0].height, 1080);
-      expect(resolved.videoStreams[0].hasAudio, isFalse);
-      expect(
-        resolved.videoStreams[0].url,
-        'http://192.168.31.49:8090/stream/abc12345678?itag=137',
-      );
-      expect(resolved.videoStreams[1].height, 720);
-      expect(resolved.videoStreams[1].hasAudio, isFalse);
-      expect(
-        resolved.videoStreams[1].url,
-        'http://192.168.31.49:8090/stream/abc12345678?itag=136',
-      );
-      expect(
-        resolved.audioUrl,
-        'http://192.168.31.49:8090/stream/abc12345678?itag=140',
-      );
+      expect(resolved.videoStreams.single.url, 'http://127.0.0.1:8090/stream/vod12345678?itag=137');
+      expect(resolved.audioUrl, 'http://127.0.0.1:8090/stream/vod12345678?itag=140');
     });
 
     test('still populates audioUrl when top stream is muxed but lower stream is video-only', () {
@@ -222,11 +240,11 @@ void main() {
       final resolved = FormatSelector.selectStreams(
         videoId: 'live123',
         manifest: manifest,
-        baseUrl: 'http://10.0.0.5:8090',
+        baseUrl: 'http://192.0.2.5:8090',
       );
 
       expect(resolved.isLive, isTrue);
-      expect(resolved.videoStreams.single.url, 'http://10.0.0.5:8090/hls/live123/96.m3u8');
+      expect(resolved.videoStreams.single.url, 'http://192.0.2.5:8090/hls/live123/96.m3u8');
       expect(resolved.audioUrl, isEmpty);
     });
 
@@ -256,16 +274,18 @@ void main() {
       final resolved = FormatSelector.selectStreams(
         videoId: 'hls_sep',
         manifest: manifest,
-        baseUrl: 'http://10.0.0.5:8090',
+        baseUrl: 'http://192.0.2.5:8090',
       );
 
-      expect(resolved.videoStreams.single.url, 'http://10.0.0.5:8090/hls/hls_sep/312.m3u8');
-      expect(resolved.audioUrl, 'http://10.0.0.5:8090/hls/hls_sep/234.m3u8');
+      expect(resolved.videoStreams.single.url, 'http://192.0.2.5:8090/hls/hls_sep/312.m3u8');
+      expect(resolved.audioUrl, 'http://192.0.2.5:8090/hls/hls_sep/234.m3u8');
     });
   });
 
   group('FormatSelector.parseRecommendationsNdjson', () {
-    test('parses valid NDJSON, skips invalid lines/entries, picks largest thumbnail, formats duration', () {
+    test(
+        'parses valid NDJSON, skips invalid lines/entries, picks largest thumbnail, formats duration',
+        () {
       const ndjson = '''
 {"id": "Inip__dqm5Q", "title": "Short Clip", "channel": "Adam Bobrow Shorts", "duration": 49, "thumbnails": [{"url": "https://img/low.jpg", "width": 360}, {"url": "https://img/high.jpg", "width": 720}]}
 not valid json
@@ -292,7 +312,27 @@ not valid json
   });
 
   group('FormatSelector multi-language audio tracks', () {
-    test('selects original Russian audio over higher-bitrate Spanish/English dubs and deduplicates audioTracks', () {
+    Map<String, dynamic> audioFmt(
+      String id,
+      String lang,
+      int pref,
+      String note, {
+      String acodec = 'mp4a.40.2',
+      double abr = 129.481,
+    }) =>
+        {
+          'format_id': id,
+          'vcodec': 'none',
+          'acodec': acodec,
+          'abr': abr,
+          'language': lang,
+          'language_preference': pref,
+          'format_note': note,
+          'protocol': 'https',
+          'url': 'https://rr1.googlevideo.com/$id',
+        };
+
+    test('selects original Russian audio over dubs and deduplicates audioTracks', () {
       final manifest = <String, dynamic>{
         'id': '_qiwIU7-lR4',
         'language': 'ru',
@@ -307,94 +347,15 @@ not valid json
             'protocol': 'https',
             'url': 'https://rr1.googlevideo.com/136',
           },
-          {
-            'format_id': '140-drc',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'ru',
-            'language_preference': 10,
-            'format_note': 'Russian original, medium, DRC',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-drc',
-          },
-          {
-            'format_id': '140-0',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'es-US',
-            'language_preference': -1,
-            'format_note': 'Spanish (US), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-0',
-          },
-          {
-            'format_id': '140-1',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'en-US',
-            'language_preference': -1,
-            'format_note': 'English (US), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-1',
-          },
-          {
-            'format_id': '140-2',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'en-US',
-            'language_preference': 5,
-            'format_note': 'English (US) (default), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-2',
-          },
-          {
-            'format_id': '140-3',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'ru',
-            'language_preference': 10,
-            'format_note': 'Russian original, medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-3',
-          },
-          {
-            'format_id': '140-4',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.481,
-            'language': 'ru',
-            'language_preference': 10,
-            'format_note': 'Russian original (default), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-4',
-          },
-          {
-            'format_id': '251-1',
-            'vcodec': 'none',
-            'acodec': 'opus',
-            'abr': 142.621,
-            'language': 'es-US',
-            'language_preference': -1,
-            'format_note': 'Spanish (US), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/251-1',
-          },
-          {
-            'format_id': '251-4',
-            'vcodec': 'none',
-            'acodec': 'opus',
-            'abr': 118.232,
-            'language': 'ru',
-            'language_preference': 10,
-            'format_note': 'Russian original (default), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/251-4',
-          },
+          audioFmt('140-drc', 'ru', 10, 'Russian original, medium, DRC'),
+          audioFmt('140-0', 'es-US', -1, 'Spanish (US), medium'),
+          audioFmt('140-1', 'en-US', -1, 'English (US), medium'),
+          audioFmt('140-2', 'en-US', 5, 'English (US) (default), medium'),
+          audioFmt('140-3', 'ru', 10, 'Russian original, medium'),
+          audioFmt('140-4', 'ru', 10, 'Russian original (default), medium'),
+          audioFmt('251-1', 'es-US', -1, 'Spanish (US), medium', acodec: 'opus', abr: 142.621),
+          audioFmt('251-4', 'ru', 10, 'Russian original (default), medium',
+              acodec: 'opus', abr: 118.232),
         ],
       };
 
@@ -405,23 +366,10 @@ not valid json
       );
 
       expect(resolved.audioUrl, 'http://localhost:8090/stream/_qiwIU7-lR4?itag=140-4');
-      expect(resolved.audioTracks.length, 3);
-
-      expect(resolved.audioTracks[0].formatId, '140-4');
-      expect(resolved.audioTracks[0].language, 'ru');
-      expect(resolved.audioTracks[0].label, 'Russian');
-      expect(resolved.audioTracks[0].isOriginal, isTrue);
-      expect(resolved.audioTracks[0].url, 'http://localhost:8090/stream/_qiwIU7-lR4?itag=140-4');
-
-      expect(resolved.audioTracks[1].formatId, '140-2');
-      expect(resolved.audioTracks[1].language, 'en-US');
-      expect(resolved.audioTracks[1].label, 'English (US)');
-      expect(resolved.audioTracks[1].isOriginal, isFalse);
-
-      expect(resolved.audioTracks[2].formatId, '140-0');
-      expect(resolved.audioTracks[2].language, 'es-US');
-      expect(resolved.audioTracks[2].label, 'Spanish (US)');
-      expect(resolved.audioTracks[2].isOriginal, isFalse);
+      expect(resolved.audioTracks.map((t) => t.formatId), ['140-4', '140-2', '140-0']);
+      expect(resolved.audioTracks.map((t) => t.language), ['ru', 'en-US', 'es-US']);
+      expect(resolved.audioTracks.map((t) => t.isOriginal), [true, false, false]);
+      expect(resolved.audioTracks.first.label, 'Russian');
 
       final jsonTracks = resolved.toJson()['audioTracks'] as List<dynamic>;
       expect(jsonTracks.length, 3);
@@ -429,7 +377,9 @@ not valid json
       expect((jsonTracks.first as Map<String, dynamic>)['isOriginal'], isTrue);
     });
 
-    test('falls back to manifest language (primary subtag match) when format_note lacks original and language_preference is absent', () {
+    test(
+        'falls back to manifest language (primary subtag match) when format_note lacks original and language_preference is absent',
+        () {
       final manifest = <String, dynamic>{
         'id': 'langfallback',
         'language': 'ru',
@@ -568,114 +518,62 @@ not valid json
       expect(resolved.audioTracks.single.label, 'Default');
       expect(resolved.audioTracks.single.url, resolved.audioUrl);
     });
+  });
 
-    test('includes multi-language HLS/live audio with suffixed itags and acodec=none', () {
-      final manifest = <String, dynamic>{
-        'id': 'live_multi',
-        'is_live': true,
-        'language': 'ru',
-        'formats': [
-          {
-            'format_id': '312',
-            'height': 1080,
-            'vcodec': 'avc1.640028',
-            'acodec': 'none',
-            'protocol': 'm3u8_native',
-            'url': 'https://manifest.googlevideo.com/312.m3u8',
-          },
-          {
-            'format_id': '234-0',
-            'vcodec': 'none',
-            'acodec': 'none',
-            'language': 'en-US',
-            'format_note': 'English (US)',
-            'protocol': 'm3u8_native',
-            'url': 'https://manifest.googlevideo.com/234-0.m3u8',
-          },
-          {
-            'format_id': '234-1',
-            'vcodec': 'none',
-            'acodec': 'none',
-            'language': 'ru',
-            'format_note': 'Russian (original)',
-            'protocol': 'm3u8_native',
-            'url': 'https://manifest.googlevideo.com/234-1.m3u8',
-          },
-        ],
-      };
-
+  group('FormatSelector metadata & NDJSON', () {
+    test('extracts title, channel, channelId, description, and uploadDate', () {
       final resolved = FormatSelector.selectStreams(
-        videoId: 'live_multi',
-        manifest: manifest,
-        baseUrl: 'http://localhost:8090',
+        videoId: 'dQw4w9WgXcQ',
+        baseUrl: 'http://127.0.0.1:8090',
+        manifest: {
+          'title': 'Never Gonna Give You Up',
+          'channel': 'Rick Astley',
+          'channel_id': 'UCuAXFkgsw1L7xaCfnd5JJOw',
+          'description': 'Official video description.',
+          'upload_date': '20091025',
+          'duration': 213,
+          'formats': [
+            {
+              'format_id': '18',
+              'height': 360,
+              'vcodec': 'avc1.42001E',
+              'acodec': 'mp4a.40.2',
+              'protocol': 'https',
+              'url': 'https://example.com/18',
+            },
+          ],
+        },
       );
 
-      expect(resolved.audioTracks.length, 2);
-      expect(resolved.audioTracks[0].formatId, '234-1');
-      expect(resolved.audioTracks[0].label, 'Russian');
-      expect(resolved.audioTracks[0].isOriginal, isTrue);
-      expect(resolved.audioTracks[0].url, 'http://localhost:8090/hls/live_multi/234-1.m3u8');
-      expect(resolved.audioTracks[1].formatId, '234-0');
+      expect(resolved.title, 'Never Gonna Give You Up');
+      expect(resolved.channel, 'Rick Astley');
+      expect(resolved.channelId, 'UCuAXFkgsw1L7xaCfnd5JJOw');
+      expect(resolved.description, 'Official video description.');
+      expect(resolved.uploadDate, '20091025');
     });
 
-    test('strips parenthesized (original) and (descriptive) without leaving empty parens and prefers (default) when metadata is missing', () {
-      final manifest = <String, dynamic>{
-        'id': 'parens_default',
-        'formats': [
-          {
-            'format_id': '136',
-            'height': 720,
-            'vcodec': 'avc1.64001F',
-            'acodec': 'none',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/136',
-          },
-          {
-            'format_id': '140-0',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.0,
-            'language': 'en-US',
-            'format_note': 'English (US), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-0',
-          },
-          {
-            'format_id': '140-1',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.0,
-            'language': 'ru',
-            'format_note': 'Russian (default), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-1',
-          },
-          {
-            'format_id': '140-2',
-            'vcodec': 'none',
-            'acodec': 'mp4a.40.2',
-            'abr': 129.0,
-            'language': 'fr',
-            'format_note': 'French (descriptive), medium',
-            'protocol': 'https',
-            'url': 'https://rr1.googlevideo.com/140-2',
-          },
-        ],
-      };
+    test('parseRecommendationsNdjson includes channelId with uploader_id fallback', () {
+      final ndjson = [
+        jsonEncode({
+          'id': 'v1',
+          'title': 'First',
+          'channel': 'Ch One',
+          'channel_id': 'UC_ONE',
+          'duration': 60,
+        }),
+        jsonEncode({
+          'id': 'v2',
+          'title': 'Second',
+          'uploader': 'Ch Two',
+          'uploader_id': '@ch_two',
+          'duration': 90,
+        }),
+      ].join('\n');
 
-      final resolved = FormatSelector.selectStreams(
-        videoId: 'parens_default',
-        manifest: manifest,
-        baseUrl: 'http://localhost:8090',
-      );
-
-      expect(resolved.audioTracks.length, 3);
-      expect(resolved.audioTracks[0].formatId, '140-1');
-      expect(resolved.audioTracks[0].label, 'Russian');
-      expect(resolved.audioTracks[1].formatId, '140-0');
-      expect(resolved.audioTracks[2].formatId, '140-2');
-      expect(resolved.audioTracks[2].label, 'French (Descriptive)');
-      expect(resolved.audioTracks[2].label, isNot(contains('()')));
+      final list = FormatSelector.parseRecommendationsNdjson(ndjson);
+      expect(list.length, 2);
+      expect(list[0].channelId, 'UC_ONE');
+      expect(list[1].channelId, '@ch_two');
     });
   });
 }

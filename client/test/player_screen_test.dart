@@ -2,154 +2,23 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
-import 'package:myou_client/models/video_models.dart';
-import 'package:myou_client/player/player_backend.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_client/player/player_screen.dart';
-import 'package:myou_client/services/media_service_bridge.dart';
-import 'package:myou_client/services/proxy_client.dart';
+import 'package:myou_client/player/player_top_bar.dart';
 import 'package:myou_client/ui/diagnostics_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'test_helpers/fake_player_backend.dart';
+import 'test_helpers/fake_proxy_client.dart';
+import 'test_helpers/noop_media_service_bridge.dart';
 
-class _FakeProxyClient extends ProxyClient {
-  ResolvedStreamData? resolved;
-  Completer<ResolvedStreamData>? pendingResolve;
-
-  _FakeProxyClient() : super(httpClient: MockClient((_) async => http.Response('{}', 200)));
-
-  @override
-  Future<ResolvedStreamData> resolveVideo(String videoId, {bool refresh = false}) async {
-    if (pendingResolve != null) {
-      return pendingResolve!.future;
-    }
-    return resolved!;
-  }
-}
-
-class _RecordingMediaBridge extends MediaServiceBridge {
-  final List<String> events = [];
-
-  _RecordingMediaBridge() : super(enabledOverride: false);
-
-  @override
-  Future<void> startOrUpdate({
-    required String title,
-    required String channel,
-    required bool isPlaying,
-  }) async {
-    events.add('startOrUpdate:$title:$channel:$isPlaying');
-  }
+class _ThrowingStopBackend extends FakePlayerBackend {
+  _ThrowingStopBackend({super.currentPosition});
 
   @override
   Future<void> stop() async {
-    events.add('stop');
-  }
-}
-
-class _FakePlayerBackend implements PlayerBackend {
-  final _playingCtrl = StreamController<bool>.broadcast();
-  final _posCtrl = StreamController<Duration>.broadcast();
-  final _durCtrl = StreamController<Duration>.broadcast();
-  final _bufCtrl = StreamController<bool>.broadcast();
-  final _errCtrl = StreamController<String>.broadcast();
-
-  bool _playing = false;
-  Duration _position = const Duration(seconds: 30);
-  final Duration _duration = const Duration(seconds: 120);
-  bool throwOnStop = false;
-  final List<String> calls = [];
-
-  @override
-  bool get isPlaying => _playing;
-  @override
-  Duration get position => _position;
-  @override
-  Duration get duration => _duration;
-  @override
-  Stream<bool> get playingStream => _playingCtrl.stream;
-  @override
-  Stream<Duration> get positionStream => _posCtrl.stream;
-  @override
-  Stream<Duration> get durationStream => _durCtrl.stream;
-  @override
-  Stream<bool> get bufferingStream => _bufCtrl.stream;
-  @override
-  Stream<String> get errorStream => _errCtrl.stream;
-
-  @override
-  Future<void> setProperty(String key, String value) async {
-    calls.add('prop:$key=$value');
-  }
-
-  @override
-  Future<void> open(String url, {Duration? start}) async {
-    calls.add('open:$url');
-    _durCtrl.add(_duration);
-    _posCtrl.add(_position);
-  }
-
-  @override
-  Future<void> setExternalAudio(String audioUrl) async {
-    calls.add('audio:$audioUrl');
-  }
-
-  @override
-  Future<void> play() async {
-    _playing = true;
-    _playingCtrl.add(true);
-    calls.add('play');
-  }
-
-  @override
-  Future<void> pause() async {
-    _playing = false;
-    _playingCtrl.add(false);
-    calls.add('pause');
-  }
-
-  @override
-  Future<void> playOrPause() async {
-    if (_playing) {
-      await pause();
-    } else {
-      await play();
-    }
-  }
-
-  @override
-  Future<void> seek(Duration position) async {
-    _position = position;
-    _posCtrl.add(position);
-    calls.add('seek:${position.inSeconds}');
-  }
-
-  @override
-  Future<void> stop() async {
-    _playing = false;
-    _playingCtrl.add(false);
-    calls.add('stop');
-    if (throwOnStop) {
-      throw StateError('native stop failed');
-    }
-  }
-
-  @override
-  Widget buildVideoView({
-    required void Function(int wid) onSurfaceCreated,
-    required void Function(int width, int height) onSurfaceChanged,
-    required FutureOr<void> Function() onSurfaceDestroyed,
-  }) {
-    return const SizedBox.expand(key: Key('fake_video_surface'));
-  }
-
-  @override
-  Future<void> dispose() async {
-    await _playingCtrl.close();
-    await _posCtrl.close();
-    await _durCtrl.close();
-    await _bufCtrl.close();
-    await _errCtrl.close();
+    stopCalls++;
+    ops.add('stop');
+    throw StateError('stop failed');
   }
 }
 
@@ -180,87 +49,100 @@ void main() {
     audioUrl: 'http://proxy/stream/vid123?itag=140',
   );
 
-  testWidgets('Phone player resolves stream, attaches audio, toggles play/pause, seeks, and stops on back', (tester) async {
-    final proxy = _FakeProxyClient()..resolved = resolved;
-    final backend = _FakePlayerBackend();
-    final mediaBridge = _RecordingMediaBridge();
+  testWidgets(
+    'Phone player resolves stream, attaches audio, toggles play/pause, seeks, and stops on back',
+    (tester) async {
+      final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+      addTearDown(proxy.dispose);
+      final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+      addTearDown(backend.dispose);
+      final mediaBridge = RecordingMediaServiceBridge();
+      addTearDown(mediaBridge.dispose);
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: Center(
-              child: ElevatedButton(
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => PlayerScreen(
-                        video: video,
-                        proxyClient: proxy,
-                        isTv: false,
-                        playerBackend: backend,
-                        mediaServiceBridge: mediaBridge,
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PlayerEnvironment(
+                          backendFactory: () => backend,
+                          mediaServiceBridge: mediaBridge,
+                          child: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
+                        ),
                       ),
-                    ),
-                  );
-                },
-                child: const Text('Open'),
+                    );
+                  },
+                  child: const Text('Open'),
+                ),
               ),
             ),
           ),
         ),
-      ),
-    );
+      );
 
-    await tester.tap(find.text('Open'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
 
-    expect(backend.calls, contains('open:http://proxy/stream/vid123?itag=137'));
-    expect(backend.calls, contains('audio:http://proxy/stream/vid123?itag=140'));
-    expect(backend.isPlaying, isTrue);
-    expect(mediaBridge.events, contains('startOrUpdate:Test Match Highlights:Table Tennis TV:true'));
+      expect(backend.ops, contains('open:http://proxy/stream/vid123?itag=137'));
+      expect(backend.ops, contains('audio:http://proxy/stream/vid123?itag=140'));
+      expect(backend.isPlaying, isTrue);
+      expect(
+        mediaBridge.events,
+        contains('startOrUpdate:Test Match Highlights:Table Tennis TV:true'),
+      );
 
-    // Progress bar & time text present
-    expect(find.byType(Slider), findsOneWidget);
-    expect(find.text('0:30'), findsOneWidget);
-    expect(find.text('2:00'), findsOneWidget);
+      // Progress bar & time text present
+      expect(find.byType(Slider), findsOneWidget);
+      expect(find.text('0:30'), findsOneWidget);
+      expect(find.text('2:00'), findsOneWidget);
 
-    // Toggle play/pause via center button
-    await tester.tap(find.byKey(const Key('player_play_pause_button')));
-    await tester.pump();
-    expect(backend.isPlaying, isFalse);
+      // Toggle play/pause via center button
+      await tester.tap(find.byKey(const Key('player_play_pause_button')));
+      await tester.pump();
+      expect(backend.isPlaying, isFalse);
 
-    // Incoming notification command resumes playback
-    mediaBridge.emitCommandForTest('play');
-    await tester.pump();
-    expect(backend.isPlaying, isTrue);
+      // Incoming notification command resumes playback
+      mediaBridge.emitCommandForTest('play');
+      await tester.pump();
+      expect(backend.isPlaying, isTrue);
 
-    // Back button stops player & foreground service and returns to list
-    await tester.tap(find.byKey(const Key('player_back_button')));
-    await tester.pumpAndSettle();
+      // Back button stops player & foreground service and returns to list
+      await tester.tap(find.byKey(const Key('player_back_button')));
+      await tester.pumpAndSettle();
 
-    expect(backend.calls, contains('stop'));
-    expect(mediaBridge.events, contains('stop'));
-    expect(find.text('Open'), findsOneWidget);
-  });
+      expect(backend.ops, contains('stop'));
+      expect(mediaBridge.events, contains('stop'));
+      expect(find.text('Open'), findsOneWidget);
+    },
+  );
 
-  testWidgets('TV player supports D-pad Left/Right progressive seek on progress bar', (tester) async {
+  testWidgets('TV player supports D-pad Left/Right progressive seek on progress bar', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1920, 1080);
     tester.view.devicePixelRatio = 1.0;
-    addTearDown(() => tester.view.resetPhysicalSize());
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
 
-    final proxy = _FakeProxyClient()..resolved = resolved;
-    final backend = _FakePlayerBackend();
-    final mediaBridge = _RecordingMediaBridge();
+    final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+    addTearDown(proxy.dispose);
+    final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
-        home: PlayerScreen(
-          video: video,
-          proxyClient: proxy,
-          isTv: true,
-          playerBackend: backend,
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
           mediaServiceBridge: mediaBridge,
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: true),
         ),
       ),
     );
@@ -276,34 +158,39 @@ void main() {
     await tester.pump();
     // Focus directly and send ArrowRight
     FocusManager.instance.primaryFocus?.unfocus();
-    final focusNode = tester.widget<Focus>(
-      find.descendant(of: progressFinder, matching: find.byType(Focus)).first,
-    ).focusNode!;
+    final focusNode = tester
+        .widget<Focus>(find.descendant(of: progressFinder, matching: find.byType(Focus)).first)
+        .focusNode!;
     focusNode.requestFocus();
     await tester.pump();
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
 
-    expect(backend.calls.any((c) => c.startsWith('seek:')), isTrue);
+    expect(backend.ops.any((c) => c.startsWith('seek:')), isTrue);
   });
 
   testWidgets('TV controls auto-hide after 4s and wake back up on D-pad key', (tester) async {
     tester.view.physicalSize = const Size(1920, 1080);
     tester.view.devicePixelRatio = 1.0;
-    addTearDown(() => tester.view.resetPhysicalSize());
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
 
-    final proxy = _FakeProxyClient()..resolved = resolved;
-    final backend = _FakePlayerBackend();
+    final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+    addTearDown(proxy.dispose);
+    final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
-        home: PlayerScreen(
-          video: video,
-          proxyClient: proxy,
-          isTv: true,
-          playerBackend: backend,
-          mediaServiceBridge: _RecordingMediaBridge(),
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
+          mediaServiceBridge: mediaBridge,
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: true),
         ),
       ),
     );
@@ -321,8 +208,8 @@ void main() {
     expect(find.byKey(const Key('player_play_pause_button')), findsOneWidget);
   });
 
-  testWidgets('Muxed stream skips setExternalAudio and exit still pops when backend.stop throws', (tester) async {
-    final muxedResolved = const ResolvedStreamData(
+  testWidgets('Muxed stream skips setExternalAudio', (tester) async {
+    const muxedResolved = ResolvedStreamData(
       youtubeId: 'vid123',
       isLive: false,
       durationSeconds: 120,
@@ -336,9 +223,32 @@ void main() {
       ],
       audioUrl: 'http://proxy/stream/vid123?itag=140',
     );
-    final proxy = _FakeProxyClient()..resolved = muxedResolved;
-    final backend = _FakePlayerBackend()..throwOnStop = true;
-    final mediaBridge = _RecordingMediaBridge();
+    final proxy = FakeProxyClient(onResolve: (_, _) async => muxedResolved);
+    addTearDown(proxy.dispose);
+    final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
+          mediaServiceBridge: NoopMediaServiceBridge(),
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(backend.ops.any((c) => c.startsWith('audio:')), isFalse);
+  });
+
+  testWidgets('Exit still pops and stops mediaBridge when backend.stop throws', (tester) async {
+    final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+    addTearDown(proxy.dispose);
+    final backend = _ThrowingStopBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
@@ -348,12 +258,10 @@ void main() {
               onPressed: () {
                 Navigator.of(context).push(
                   MaterialPageRoute<void>(
-                    builder: (_) => PlayerScreen(
-                      video: video,
-                      proxyClient: proxy,
-                      isTv: false,
-                      playerBackend: backend,
+                    builder: (_) => PlayerEnvironment(
+                      backendFactory: () => backend,
                       mediaServiceBridge: mediaBridge,
+                      child: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
                     ),
                   ),
                 );
@@ -368,8 +276,6 @@ void main() {
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
-    expect(backend.calls.any((c) => c.startsWith('audio:')), isFalse);
-
     await tester.tap(find.byKey(const Key('player_back_button')));
     await tester.pumpAndSettle();
 
@@ -379,17 +285,19 @@ void main() {
 
   testWidgets('TV mode defers play when app backgrounds during resolveVideo', (tester) async {
     final pending = Completer<ResolvedStreamData>();
-    final proxy = _FakeProxyClient()..pendingResolve = pending;
-    final backend = _FakePlayerBackend();
+    final proxy = FakeProxyClient(onResolve: (_, _) => pending.future);
+    addTearDown(proxy.dispose);
+    final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
-        home: PlayerScreen(
-          video: video,
-          proxyClient: proxy,
-          isTv: true,
-          playerBackend: backend,
-          mediaServiceBridge: _RecordingMediaBridge(),
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
+          mediaServiceBridge: mediaBridge,
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: true),
         ),
       ),
     );
@@ -402,7 +310,7 @@ void main() {
     pending.complete(resolved);
     await tester.pumpAndSettle();
 
-    expect(backend.calls, contains('open:http://proxy/stream/vid123?itag=137'));
+    expect(backend.ops, contains('open:http://proxy/stream/vid123?itag=137'));
     expect(backend.isPlaying, isFalse);
 
     // Resuming starts deferred playback
@@ -411,19 +319,23 @@ void main() {
     expect(backend.isPlaying, isTrue);
   });
 
-  testWidgets('PlayerScreen Logs button opens DiagnosticsScreen while loading/spinning', (tester) async {
+  testWidgets('PlayerScreen Logs button opens DiagnosticsScreen while loading/spinning', (
+    tester,
+  ) async {
     final pending = Completer<ResolvedStreamData>();
-    final proxy = _FakeProxyClient()..pendingResolve = pending;
-    final backend = _FakePlayerBackend();
+    final proxy = FakeProxyClient(onResolve: (_, _) => pending.future);
+    addTearDown(proxy.dispose);
+    final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+    addTearDown(backend.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
-        home: PlayerScreen(
-          video: video,
-          proxyClient: proxy,
-          isTv: false,
-          playerBackend: backend,
-          mediaServiceBridge: _RecordingMediaBridge(),
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
+          mediaServiceBridge: mediaBridge,
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
         ),
       ),
     );
@@ -434,40 +346,119 @@ void main() {
     expect(find.byType(DiagnosticsScreen), findsOneWidget);
   });
 
-  testWidgets('TV mode D-pad Up from progress bar while loading focuses Logs button instead of trapping', (tester) async {
-    tester.view.physicalSize = const Size(1920, 1080);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(() => tester.view.resetPhysicalSize());
+  testWidgets(
+    'TV mode D-pad Up from progress bar while loading focuses Logs button instead of trapping',
+    (tester) async {
+      tester.view.physicalSize = const Size(1920, 1080);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
 
-    final pending = Completer<ResolvedStreamData>();
-    final proxy = _FakeProxyClient()..pendingResolve = pending;
-    final backend = _FakePlayerBackend();
+      final pending = Completer<ResolvedStreamData>();
+      final proxy = FakeProxyClient(onResolve: (_, _) => pending.future);
+      addTearDown(proxy.dispose);
+      final backend = FakePlayerBackend(currentPosition: const Duration(seconds: 30));
+      addTearDown(backend.dispose);
+      final mediaBridge = RecordingMediaServiceBridge();
+      addTearDown(mediaBridge.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PlayerEnvironment(
+            backendFactory: () => backend,
+            mediaServiceBridge: mediaBridge,
+            child: PlayerScreen(video: video, proxyClient: proxy, isTv: true),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final progressFinder = find.byKey(const Key('tv_progress_bar_focusable'));
+      final progressFocus = tester
+          .widget<Focus>(find.descendant(of: progressFinder, matching: find.byType(Focus)).first)
+          .focusNode!;
+      progressFocus.requestFocus();
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DiagnosticsScreen), findsOneWidget);
+    },
+  );
+
+  testWidgets('position ticks update progress bar timestamp without rebuilding PlayerTopBar', (
+    tester,
+  ) async {
+    final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+    final backend = FakePlayerBackend(currentDuration: const Duration(seconds: 120));
+    addTearDown(backend.dispose);
+    addTearDown(proxy.dispose);
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
 
     await tester.pumpWidget(
       MaterialApp(
-        home: PlayerScreen(
-          video: video,
-          proxyClient: proxy,
-          isTv: true,
-          playerBackend: backend,
-          mediaServiceBridge: _RecordingMediaBridge(),
+        home: PlayerEnvironment(
+          backendFactory: () => backend,
+          mediaServiceBridge: mediaBridge,
+          child: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
         ),
       ),
     );
-    await tester.pump();
-
-    final progressFinder = find.byKey(const Key('tv_progress_bar_focusable'));
-    final progressFocus = tester.widget<Focus>(
-      find.descendant(of: progressFinder, matching: find.byType(Focus)).first,
-    ).focusNode!;
-    progressFocus.requestFocus();
-    await tester.pump();
-
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await tester.pumpAndSettle();
 
-    expect(find.byType(DiagnosticsScreen), findsOneWidget);
+    expect(find.byType(PlayerTopBar), findsOneWidget);
+
+    var topBarRebuilds = 0;
+    final prevCallback = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (Element e, bool builtOnce) {
+      if (e.widget is PlayerTopBar || e.widget is Scaffold) {
+        topBarRebuilds++;
+      }
+      prevCallback?.call(e, builtOnce);
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = prevCallback);
+
+    backend.emitPosition(const Duration(seconds: 42));
+    await tester.pump();
+    backend.emitPosition(const Duration(seconds: 43));
+    await tester.pump();
+
+    expect(find.text('0:43'), findsOneWidget);
+    expect(topBarRebuilds, 0);
+  });
+
+  testWidgets('disposes backend created via PlayerEnvironment when PlayerScreen disposes', (
+    tester,
+  ) async {
+    final proxy = FakeProxyClient(onResolve: (_, _) async => resolved);
+    addTearDown(proxy.dispose);
+    late FakePlayerBackend createdBackend;
+    final mediaBridge = RecordingMediaServiceBridge();
+    addTearDown(mediaBridge.dispose);
+
+    await tester.pumpWidget(
+      PlayerEnvironment(
+        backendFactory: () {
+          createdBackend = FakePlayerBackend(currentDuration: const Duration(seconds: 120));
+          return createdBackend;
+        },
+        mediaServiceBridge: mediaBridge,
+        child: MaterialApp(
+          home: PlayerScreen(video: video, proxyClient: proxy, isTv: false),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(createdBackend.disposed, isFalse);
+
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    await tester.pumpAndSettle();
+    expect(createdBackend.disposed, isTrue);
   });
 }

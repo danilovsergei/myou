@@ -18,6 +18,8 @@ dependencies:
   wakelock_plus: ^1.8.0
   package_info_plus: ^10.2.2
   qr_flutter: ^4.1.0
+  myou_protocol:
+    path: ../packages/myou_protocol
   native_surface_view:
     path: packages/native_surface_view
 

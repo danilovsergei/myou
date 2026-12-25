@@ -7,7 +7,8 @@ import 'package:test/test.dart';
 
 void main() {
   group('FormatSelector non-video entry filtering', () {
-    test('skips YoutubeTab channel/playlist entries, bare UC channel IDs, and keeps real videos', () {
+    test('skips YoutubeTab channel/playlist entries, bare UC channel IDs, and keeps real videos',
+        () {
       final ndjson = [
         // Exact Pongfinity channel entry observed in live yt-dlp search output
         jsonEncode({
@@ -84,7 +85,8 @@ void main() {
       ]);
     });
 
-    test('ProcessYtDlpRunner.searchVideos filters out channel entries from yt-dlp output', () async {
+    test('ProcessYtDlpRunner.searchVideos filters out channel entries from yt-dlp output',
+        () async {
       final ndjson = [
         jsonEncode({
           'id': 'UCcILXXthGExGeKAQLAIUaFQ',
@@ -105,11 +107,35 @@ void main() {
       ].join('\n');
 
       final runner = ProcessYtDlpRunner(
-        processRunnerOverride: (_, __) async => ProcessResult(0, 0, ndjson, ''),
+        processRunner: (_, __) async => ProcessResult(0, 0, ndjson, ''),
       );
 
       final videos = await runner.searchVideos('Pongfinity', limit: 5);
       expect(videos.map((v) => v.id).toList(), ['-IHzsbRSabE']);
+    });
+
+    test('ProcessYtDlpRunner.searchAll redacts query in fallback logs and ProcessException',
+        () async {
+      const secretQuery = 'secret_fallback_tok';
+      final logs = <String>[];
+      final runner = ProcessYtDlpRunner(
+        logger: logs.add,
+        processRunner: (_, __) async => ProcessResult(0, 1, '', 'Sign in to confirm'),
+      );
+
+      ProcessException? caught;
+      try {
+        await runner.searchAll(secretQuery, limit: 5);
+      } on ProcessException catch (e) {
+        caught = e;
+      }
+
+      expect(caught, isNotNull);
+      expect(caught!.arguments, ['search', 'queryLen=${secretQuery.length}']);
+      expect(caught.toString(), isNot(contains(secretQuery)));
+      expect(logs, hasLength(1));
+      expect(logs.single, contains('queryLen=${secretQuery.length}'));
+      expect(logs.single, isNot(contains(secretQuery)));
     });
   });
 }

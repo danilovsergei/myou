@@ -2,8 +2,9 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:myou_protocol/myou_protocol.dart';
+
 import 'channel_feed_checker.dart';
-import 'models.dart';
 
 class _ChannelRecord {
   String channelId;
@@ -14,6 +15,7 @@ class _ChannelRecord {
   DateTime? lastWatchedAt;
   int subscribedOrder;
   int passiveOrder;
+  int subscriptionMutationSeq;
   bool isHidden;
   int? pinnedOrder;
   List<ChannelFeedVideo> recentUploads;
@@ -27,16 +29,17 @@ class _ChannelRecord {
         lastWatchedAt = null,
         subscribedOrder = ChannelStatsStore._unsetOrder,
         passiveOrder = 0,
+        subscriptionMutationSeq = 0,
         isHidden = false,
         pinnedOrder = null,
         recentUploads = const [];
 
-  ChannelSummary toSummary({
+  WatchedChannelSummary toSummary({
     bool hasNewVideos = false,
     int newVideoCount = 0,
     DateTime? latestUploadAt,
   }) =>
-      ChannelSummary(
+      WatchedChannelSummary(
         channelId: channelId,
         name: name,
         avatarUrl: avatarUrl,
@@ -56,7 +59,8 @@ class _ChannelRecord {
         'isSubscribed': isSubscribed,
         'watchCount': watchCount,
         'lastWatchedAt': lastWatchedAt?.toUtc().toIso8601String(),
-        'subscribedOrder': subscribedOrder == ChannelStatsStore._unsetOrder ? null : subscribedOrder,
+        'subscribedOrder':
+            subscribedOrder == ChannelStatsStore._unsetOrder ? null : subscribedOrder,
         'passiveOrder': passiveOrder,
         'isHidden': isHidden,
         'pinnedOrder': pinnedOrder,
@@ -81,8 +85,14 @@ class ChannelStatsStore {
   DateTime? updatedAt;
 
   final List<_ChannelRecord> _records = [];
+  int _subscriptionMutationSeq = 0;
+
+  int get subscriptionMutationSeq => _subscriptionMutationSeq;
+
+  static int? _asInt(Object? raw) => raw is num ? raw.toInt() : null;
   final Map<String, _ChannelRecord> _byChannelId = {};
   final Map<String, _ChannelRecord> _byLowerName = {};
+  final Set<String> _ambiguousLowerNames = {};
   final LinkedHashSet<String> _seenVideoIds = LinkedHashSet<String>();
   final LinkedHashSet<String> _recentlyWatchedVideoIds = LinkedHashSet<String>();
   int _passiveOrderCounter = 0;
@@ -90,7 +100,9 @@ class ChannelStatsStore {
   ChannelStatsStore({
     this.storagePath,
     void Function(String)? logger,
-  }) : _logger = logger ?? print;
+  }) : _logger = logger ?? _defaultLogger;
+
+  static void _defaultLogger(String message) => stderr.writeln(message);
 
   /// Resolves the default XDG persistence path for server channel statistics.
   static String? defaultStoragePath({Map<String, String>? environment}) {
@@ -128,6 +140,7 @@ class ChannelStatsStore {
       _records.clear();
       _byChannelId.clear();
       _byLowerName.clear();
+      _ambiguousLowerNames.clear();
       _seenVideoIds.clear();
       _recentlyWatchedVideoIds.clear();
       _passiveOrderCounter = 0;
@@ -155,16 +168,18 @@ class ChannelStatsStore {
           final channelId = (entry['channelId'] ?? '').toString().trim();
           final avatarUrl = (entry['avatarUrl'] ?? '').toString().trim();
           final isSubscribed = entry['isSubscribed'] == true;
-          final watchCount = (entry['watchCount'] as num?)?.toInt() ?? 0;
+          final rawWatchCount = _asInt(entry['watchCount']) ?? 0;
+          final watchCount = rawWatchCount < 0 ? 0 : rawWatchCount;
           final lastRaw = entry['lastWatchedAt'];
           final lastWatchedAt = lastRaw is String ? DateTime.tryParse(lastRaw) : null;
-          final subOrder = (entry['subscribedOrder'] as num?)?.toInt() ?? _unsetOrder;
-          final passiveOrder = (entry['passiveOrder'] as num?)?.toInt() ?? 0;
+          final rawSubOrder = _asInt(entry['subscribedOrder']) ?? _unsetOrder;
+          final subOrder = rawSubOrder < 0 ? _unsetOrder : rawSubOrder;
+          final rawPassiveOrder = _asInt(entry['passiveOrder']) ?? 0;
+          final passiveOrder = rawPassiveOrder < 0 ? 0 : rawPassiveOrder;
           final isHidden = entry['isHidden'] == true;
-          final rawPinnedOrder = (entry['pinnedOrder'] as num?)?.toInt();
-          final pinnedOrder = (!isHidden && rawPinnedOrder != null && rawPinnedOrder >= 0)
-              ? rawPinnedOrder
-              : null;
+          final rawPinnedOrder = _asInt(entry['pinnedOrder']);
+          final pinnedOrder =
+              (!isHidden && rawPinnedOrder != null && rawPinnedOrder >= 0) ? rawPinnedOrder : null;
           if (passiveOrder > _passiveOrderCounter) {
             _passiveOrderCounter = passiveOrder;
           }
@@ -203,6 +218,7 @@ class ChannelStatsStore {
       _records.clear();
       _byChannelId.clear();
       _byLowerName.clear();
+      _ambiguousLowerNames.clear();
       _seenVideoIds.clear();
       _recentlyWatchedVideoIds.clear();
       _passiveOrderCounter = 0;
@@ -234,7 +250,7 @@ class ChannelStatsStore {
       try {
         if (tmpFile.existsSync()) tmpFile.deleteSync();
       } catch (_) {
-        // Best-effort temp file cleanup inside outer catch that already logs.
+        // Temp file cleanup must not mask the original persistence error logged below.
       }
       _logger('[VOICE_CTX] Failed to save channel stats to $path ($e)');
     }
@@ -242,8 +258,19 @@ class ChannelStatsStore {
 
   /// Updates subscription flags and metadata from a fresh `FEchannels` scan.
   /// No-op on empty input so transient fetch failures never clear subscriptions.
-  void recordSubscribedChannels(List<ChannelSummary> channels, {DateTime? now}) {
+  /// When [authoritative] is false (partial feed fallback), existing subscribed
+  /// channels not present in [channels] are preserved.
+  void recordSubscribedChannels(
+    List<WatchedChannelSummary> channels, {
+    DateTime? now,
+    bool authoritative = true,
+    int? sinceSubscriptionMutationSeq,
+  }) {
     if (channels.isEmpty) return;
+    final hasConcurrentSubMutation = sinceSubscriptionMutationSeq != null &&
+        sinceSubscriptionMutationSeq != _subscriptionMutationSeq;
+    bool isMutatedSinceScan(_ChannelRecord record) =>
+        hasConcurrentSubMutation && record.subscriptionMutationSeq > sinceSubscriptionMutationSeq;
 
     final seenSubscribed = <_ChannelRecord>{};
     for (var i = 0; i < channels.length; i++) {
@@ -255,17 +282,24 @@ class ChannelStatsStore {
         name: name,
         avatarUrl: ch.avatarUrl.trim(),
       );
-      record.isSubscribed = true;
-      record.subscribedOrder = i;
+      if (!isMutatedSinceScan(record)) {
+        record.isSubscribed = true;
+        if (authoritative || record.subscribedOrder == _unsetOrder) {
+          record.subscribedOrder = i;
+        }
+      }
       seenSubscribed.add(record);
     }
 
     if (seenSubscribed.isEmpty) return;
-    for (final record in _records) {
-      if (!seenSubscribed.contains(record)) {
-        record.isSubscribed = false;
-        record.subscribedOrder = _unsetOrder;
+    if (authoritative) {
+      for (final record in _records) {
+        if (!seenSubscribed.contains(record) && !isMutatedSinceScan(record)) {
+          record.isSubscribed = false;
+          record.subscribedOrder = _unsetOrder;
+        }
       }
+      _evictPassiveOverflow();
     }
     updatedAt = now ?? DateTime.now().toUtc();
   }
@@ -284,9 +318,12 @@ class ChannelStatsStore {
     final sanitizedName = _sanitizeName(name);
     var record = _byChannelId[trimmedId];
     if (record == null && !subscribed && sanitizedName != null) {
-      final byName = _byLowerName[sanitizedName.toLowerCase()];
-      if (byName != null && byName.channelId.isEmpty) {
-        record = byName;
+      final lower = sanitizedName.toLowerCase();
+      if (!_ambiguousLowerNames.contains(lower)) {
+        final byName = _byLowerName[lower];
+        if (byName != null && byName.channelId.isEmpty) {
+          record = byName;
+        }
       }
     }
     if (record == null && (!subscribed || sanitizedName == null)) {
@@ -304,7 +341,9 @@ class ChannelStatsStore {
     record!.isSubscribed = subscribed;
     if (!subscribed) {
       record.subscribedOrder = _unsetOrder;
+      record.passiveOrder = ++_passiveOrderCounter;
     }
+    record.subscriptionMutationSeq = ++_subscriptionMutationSeq;
     updatedAt = now ?? DateTime.now().toUtc();
     _evictPassiveOverflow();
   }
@@ -325,7 +364,8 @@ class ChannelStatsStore {
     for (var i = videos.length - 1; i >= 0; i--) {
       final v = videos[i];
       final name = _sanitizeName(v.channel);
-      if (name == null) continue;
+      final videoId = v.id.trim();
+      if (name == null || videoId.isEmpty) continue;
       recordedAny = true;
       final record = _upsertRecord(
         channelId: v.channelId.trim(),
@@ -333,8 +373,6 @@ class ChannelStatsStore {
         avatarUrl: '',
       );
 
-      final videoId = v.id.trim();
-      if (videoId.isEmpty) continue;
       if (_seenVideoIds.contains(videoId)) {
         // Refresh LRU position so re-watched videos stay at the tail.
         _seenVideoIds.remove(videoId);
@@ -357,20 +395,35 @@ class ChannelStatsStore {
   }
 
   /// Folds passively browsed channels (Home / channel pages) into metadata & LRU order.
-  void recordPassiveChannels(
+  /// Returns true when the channel set, display names, or passive evictions changed.
+  bool recordPassiveChannels(
     Iterable<({String channelId, String name, String avatarUrl})> channels,
   ) {
+    var changed = false;
     for (final ch in channels) {
       final name = _sanitizeName(ch.name);
       if (name == null) continue;
+      final id = ch.channelId.trim();
+      final lowerName = name.toLowerCase();
+      final existing = id.isNotEmpty
+          ? _byChannelId[id]
+          : (!_ambiguousLowerNames.contains(lowerName) ? _byLowerName[lowerName] : null);
+      final prevName = existing?.name;
+      final prevLength = _records.length;
       final record = _upsertRecord(
-        channelId: ch.channelId.trim(),
+        channelId: id,
         name: name,
         avatarUrl: ch.avatarUrl.trim(),
       );
+      if (_records.length != prevLength || prevName != record.name) {
+        changed = true;
+      }
       record.passiveOrder = ++_passiveOrderCounter;
     }
-    _evictPassiveOverflow();
+    if (_evictPassiveOverflow()) {
+      changed = true;
+    }
+    return changed;
   }
 
   /// Returns whether [videoId] has been seen in `FEhistory` or reported via watch progress.
@@ -409,7 +462,9 @@ class ChannelStatsStore {
       record = _byChannelId[id];
     } else {
       final trimmedName = _sanitizeName(name);
-      record = trimmedName != null ? _byLowerName[trimmedName.toLowerCase()] : null;
+      final lower = trimmedName?.toLowerCase();
+      record =
+          (lower != null && !_ambiguousLowerNames.contains(lower)) ? _byLowerName[lower] : null;
     }
     if (record == null) return false;
     record.isHidden = true;
@@ -430,7 +485,9 @@ class ChannelStatsStore {
     for (final raw in channelKeys) {
       final key = _sanitizeName(raw);
       if (key == null) continue;
-      final record = _byChannelId[key] ?? _byLowerName[key.toLowerCase()];
+      final lower = key.toLowerCase();
+      final record =
+          _byChannelId[key] ?? (!_ambiguousLowerNames.contains(lower) ? _byLowerName[lower] : null);
       if (record == null || record.isHidden || record.pinnedOrder != null) continue;
       record.pinnedOrder = nextRank++;
     }
@@ -448,37 +505,32 @@ class ChannelStatsStore {
   /// Returns channels ordered by watch frequency (`prioritizeNew: false`, used by voice
   /// search), or three-tier for the Channels tab (`prioritizeNew: true`):
   /// Tier 0 pinned (exact manual order) -> Tier 1 eligible with NEW videos -> Tier 2 rest.
-  List<ChannelSummary> orderedChannels({
+  List<WatchedChannelSummary> orderedChannels({
     int? limit,
     bool prioritizeNew = false,
     bool excludeHidden = false,
     DateTime? now,
   }) {
     final cutoff = (now ?? DateTime.now().toUtc()).subtract(newVideoWindow);
-    final entries = _records
-        .where((record) => !excludeHidden || !record.isHidden)
-        .map((record) {
-          final info = _computeNewVideos(record, cutoff);
-          final isPinned = record.pinnedOrder != null;
-          final int tier;
-          if (!prioritizeNew) {
-            tier = 0;
-          } else if (isPinned) {
-            tier = 0;
-          } else if (info.hasNew && (record.watchCount >= 2 || record.isSubscribed)) {
-            tier = 1;
-          } else {
-            tier = 2;
-          }
-          return (
-            record: record,
-            hasNew: info.hasNew,
-            newCount: info.count,
-            latestUploadAt: info.latest,
-            tier: tier,
-          );
-        })
-        .toList();
+    final entries = _records.where((record) => !excludeHidden || !record.isHidden).map((record) {
+      final info = _computeNewVideos(record, cutoff);
+      final isPinned = record.pinnedOrder != null;
+      final int tier;
+      if (!prioritizeNew || isPinned) {
+        tier = 0;
+      } else if (info.hasNew && (record.watchCount >= 2 || record.isSubscribed)) {
+        tier = 1;
+      } else {
+        tier = 2;
+      }
+      return (
+        record: record,
+        hasNew: info.hasNew,
+        newCount: info.count,
+        latestUploadAt: info.latest,
+        tier: tier,
+      );
+    }).toList();
 
     entries.sort((a, b) {
       if (prioritizeNew) {
@@ -580,18 +632,20 @@ class ChannelStatsStore {
     _ChannelRecord record;
     if (byId != null) {
       record = byId;
-      if (byName != null && !identical(byName, byId) && byName.channelId.isEmpty) {
+      if (byName != null &&
+          !identical(byName, byId) &&
+          byName.channelId.isEmpty &&
+          !_ambiguousLowerNames.contains(lowerName)) {
         _mergeInto(target: byId, source: byName);
       }
       final oldLower = record.name.toLowerCase();
-      if (oldLower != lowerName) {
-        if (identical(_byLowerName[oldLower], record)) {
-          _byLowerName.remove(oldLower);
-        }
-        _byLowerName[lowerName] = record;
-      }
       record.name = name;
-    } else if (byName != null && (channelId.isEmpty || byName.channelId.isEmpty)) {
+      if (oldLower != lowerName) {
+        _rebuildNameIndex();
+      }
+    } else if (byName != null &&
+        !_ambiguousLowerNames.contains(lowerName) &&
+        (channelId.isEmpty || byName.channelId.isEmpty)) {
       record = byName;
       if (channelId.isNotEmpty && record.channelId.isEmpty) {
         record.channelId = channelId;
@@ -607,7 +661,12 @@ class ChannelStatsStore {
       if (channelId.isNotEmpty) {
         _byChannelId[channelId] = record;
       }
-      _byLowerName[lowerName] = record;
+      final existingAtNew = _byLowerName[lowerName];
+      if (existingAtNew == null) {
+        _byLowerName[lowerName] = record;
+      } else if (!identical(existingAtNew, record)) {
+        _ambiguousLowerNames.add(lowerName);
+      }
     }
 
     if (avatarUrl.isNotEmpty) {
@@ -629,6 +688,9 @@ class ChannelStatsStore {
     if (source.passiveOrder > target.passiveOrder) {
       target.passiveOrder = source.passiveOrder;
     }
+    if (source.subscriptionMutationSeq > target.subscriptionMutationSeq) {
+      target.subscriptionMutationSeq = source.subscriptionMutationSeq;
+    }
     if (target.avatarUrl.isEmpty && source.avatarUrl.isNotEmpty) {
       target.avatarUrl = source.avatarUrl;
     }
@@ -646,13 +708,13 @@ class ChannelStatsStore {
     }
   }
 
-  void _evictPassiveOverflow() {
+  bool _evictPassiveOverflow() {
     final passiveOnly = _records
         .where((r) => !r.isSubscribed && r.watchCount == 0 && !r.isHidden && r.pinnedOrder == null)
         .toList()
       ..sort((a, b) => a.passiveOrder.compareTo(b.passiveOrder));
     final excess = passiveOnly.length - maxPassiveChannels;
-    if (excess <= 0) return;
+    if (excess <= 0) return false;
 
     for (var i = 0; i < excess; i++) {
       final victim = passiveOnly[i];
@@ -660,9 +722,21 @@ class ChannelStatsStore {
       if (victim.channelId.isNotEmpty && identical(_byChannelId[victim.channelId], victim)) {
         _byChannelId.remove(victim.channelId);
       }
-      final lower = victim.name.toLowerCase();
-      if (identical(_byLowerName[lower], victim)) {
-        _byLowerName.remove(lower);
+    }
+    _rebuildNameIndex();
+    return true;
+  }
+
+  void _rebuildNameIndex() {
+    _byLowerName.clear();
+    _ambiguousLowerNames.clear();
+    for (final record in _records) {
+      final lower = record.name.toLowerCase();
+      final existing = _byLowerName[lower];
+      if (existing == null) {
+        _byLowerName[lower] = record;
+      } else if (!identical(existing, record)) {
+        _ambiguousLowerNames.add(lower);
       }
     }
   }

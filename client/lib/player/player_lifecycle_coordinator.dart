@@ -1,24 +1,20 @@
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 
+import '../services/log_service.dart';
 import 'android_playback_pipeline.dart';
+import 'player_backend.dart';
 
-typedef SetPlayerPropertyFn = Future<void> Function(String key, String value);
-typedef VoidAsyncFn = Future<void> Function();
-
-/// Coordinates Android native surface attach/detach and background audio lifecycle
-/// so swiping up on a phone keeps audio playing while cleanly detaching the VO.
+/// Attaches/detaches the Android native SurfaceView across background transitions
+/// so phone mode keeps audio playing without dropping to software decode.
 class PlayerLifecycleCoordinator {
-  final bool Function() isAndroidProvider;
-  final bool Function() isPlayingProvider;
-  final bool allowBackgroundAudio;
-  final AndroidPlaybackPipeline Function()? pipelineProvider;
-  final SetPlayerPropertyFn setProperty;
-  final VoidAsyncFn pausePlayer;
-  final void Function(bool enabled) onSetScreenWakelock;
-  final Duration backgroundVideoDisableDelay;
-  final VoidCallback? onWillReenableVideo;
-  final void Function(String message)? logger;
+  final bool _isAndroid;
+  final PlayerBackend _backend;
+  bool _allowBackgroundAudio;
+  AndroidPlaybackPipeline? _pipeline;
+  final void Function(bool enabled) _onSetScreenWakelock;
+  final Duration _backgroundVideoDisableDelay;
+  final VoidCallback? _onWillReenableVideo;
 
   int? _nativeSurfaceWid;
   int? _appliedSurfaceWid;
@@ -35,25 +31,33 @@ class PlayerLifecycleCoordinator {
   bool _disposed = false;
   Timer? _backgroundVideoDisableTimer;
   Completer<void>? _surfaceReadyCompleter;
-  int _surfaceWidth = 1920;
-  int _surfaceHeight = 1080;
+  Size _surfaceSize = const Size(1920, 1080);
   Future<void> _opChain = Future<void>.value();
 
   PlayerLifecycleCoordinator({
-    required this.isAndroidProvider,
-    required this.isPlayingProvider,
-    required this.allowBackgroundAudio,
-    this.pipelineProvider,
-    required this.setProperty,
-    required this.pausePlayer,
-    required this.onSetScreenWakelock,
-    this.backgroundVideoDisableDelay = const Duration(seconds: 60),
-    this.onWillReenableVideo,
-    this.logger,
-  });
+    required bool isAndroid,
+    required PlayerBackend backend,
+    required bool allowBackgroundAudio,
+    AndroidPlaybackPipeline? initialPipeline,
+    required void Function(bool enabled) onSetScreenWakelock,
+    Duration backgroundVideoDisableDelay = const Duration(seconds: 60),
+    VoidCallback? onWillReenableVideo,
+  }) : _isAndroid = isAndroid,
+       _backend = backend,
+       _allowBackgroundAudio = allowBackgroundAudio,
+       _pipeline = initialPipeline,
+       _onSetScreenWakelock = onSetScreenWakelock,
+       _backgroundVideoDisableDelay = backgroundVideoDisableDelay,
+       _onWillReenableVideo = onWillReenableVideo;
 
+  bool get isAndroid => _isAndroid;
+  bool get allowBackgroundAudio => _allowBackgroundAudio;
+  void setAllowBackgroundAudio(bool value) => _allowBackgroundAudio = value;
+  void setPipeline(AndroidPlaybackPipeline pipeline) => _pipeline = pipeline;
   bool get isBackgrounded => _isBackgrounded;
   bool get isSurfaceHidden => _surfaceHidden;
+
+  void _log(String msg) => LogService.instance.log('[LIFECYCLE] $msg');
 
   void _cancelBackgroundVideoDisableTimer() {
     _backgroundVideoDisableTimer?.cancel();
@@ -61,29 +65,33 @@ class PlayerLifecycleCoordinator {
   }
 
   void _scheduleBackgroundVideoDisableTimer() {
-    if (!allowBackgroundAudio ||
-        !isAndroidProvider() ||
+    if (!_allowBackgroundAudio ||
+        !_isAndroid ||
         _disposed ||
         _detachedForExit ||
         _videoDisabledInBackground ||
         _backgroundVideoDisableTimer != null) {
       return;
     }
-    _backgroundVideoDisableTimer = Timer(backgroundVideoDisableDelay, () {
+    _backgroundVideoDisableTimer = Timer(_backgroundVideoDisableDelay, () {
       _backgroundVideoDisableTimer = null;
-      _serialize(() async {
-        if (_disposed ||
-            _detachedForExit ||
-            !_isBackgrounded ||
-            !_surfaceHidden ||
-            _appliedSurfaceWid != null ||
-            _videoDisabledInBackground) {
-          return;
-        }
-        _videoDisabledInBackground = true;
-        await setProperty('vid', 'no');
-        logger?.call('Background grace expired: vid=no');
-      });
+      unawaited(
+        _serialize(() async {
+          if (_disposed ||
+              _detachedForExit ||
+              !_isBackgrounded ||
+              !_surfaceHidden ||
+              _appliedSurfaceWid != null ||
+              _videoDisabledInBackground) {
+            return;
+          }
+          await _backend.setProperty('vid', 'no');
+          _videoDisabledInBackground = true;
+          _log('Background grace expired: vid=no');
+        }).catchError((Object e) {
+          _log('Background grace timer failed: $e');
+        }),
+      );
     });
   }
 
@@ -112,8 +120,8 @@ class PlayerLifecycleCoordinator {
   }
 
   Future<void> _attachSurfaceLocked(int wid) async {
-    if (_disposed || _surfaceHidden) return;
-    final pipeline = pipelineProvider?.call();
+    if (_disposed || _surfaceHidden || _detachedForExit) return;
+    final pipeline = _pipeline;
     final vo = pipeline?.vo ?? 'gpu';
     final hwdec = pipeline?.hwdec ?? 'auto';
     if (_appliedSurfaceWid == wid && (pipeline == null || _appliedPipeline == pipeline)) {
@@ -124,31 +132,37 @@ class PlayerLifecycleCoordinator {
         _appliedSurfaceWid != null &&
         (_appliedSurfaceWid != wid || _appliedPipeline != pipeline)) {
       // Disconnect the previous Surface producer (MediaCodec vs EGL) before attaching the new VO.
-      await setProperty('vo', 'null');
+      await _backend.setProperty('vo', 'null');
       _appliedSurfaceWid = null;
       _appliedPipeline = null;
-      if (_disposed || _surfaceHidden || _nativeSurfaceWid != wid) return;
+      if (_disposed || _surfaceHidden || _detachedForExit || _nativeSurfaceWid != wid) return;
     }
     final isPipelineSwitch =
         pipeline != null && _lastConfiguredPipeline != null && _lastConfiguredPipeline != pipeline;
     final needsVideoReenable = _videoDisabledInBackground;
     final isInitialAttach = !_hasAttachedOnce;
     if (needsVideoReenable) {
-      onWillReenableVideo?.call();
+      _onWillReenableVideo?.call();
     }
-    await setProperty('android-surface-size', '${_surfaceWidth}x$_surfaceHeight');
-    await setProperty('wid', wid.toString());
+    await _backend.setProperty(
+      'android-surface-size',
+      '${_surfaceSize.width.toInt()}x${_surfaceSize.height.toInt()}',
+    );
+    if (_disposed || _surfaceHidden || _detachedForExit || _nativeSurfaceWid != wid) return;
+    await _backend.setProperty('wid', wid.toString());
     _widBound = true;
+    if (_disposed || _surfaceHidden || _detachedForExit || _nativeSurfaceWid != wid) return;
     if (isInitialAttach || isPipelineSwitch) {
-      await setProperty('hwdec', hwdec);
-      await setProperty('hwdec-codecs', 'all');
-      await setProperty('vo', vo);
-      await setProperty('vid', 'auto');
+      await _backend.setProperty('hwdec', hwdec);
+      await _backend.setProperty('hwdec-codecs', 'all');
+      if (_disposed || _surfaceHidden || _detachedForExit || _nativeSurfaceWid != wid) return;
+      await _backend.setProperty('vo', vo);
+      await _backend.setProperty('vid', 'auto');
     } else if (needsVideoReenable) {
-      await setProperty('vid', 'auto');
-      await setProperty('vo', vo);
+      await _backend.setProperty('vo', vo);
+      await _backend.setProperty('vid', 'auto');
     } else {
-      await setProperty('vo', vo);
+      await _backend.setProperty('vo', vo);
     }
     _hasAttachedOnce = true;
     _appliedSurfaceWid = wid;
@@ -160,28 +174,27 @@ class PlayerLifecycleCoordinator {
     final mode = isInitialAttach
         ? 'initial'
         : (isPipelineSwitch
-            ? 'pipeline switch'
-            : (needsVideoReenable ? 're-enabled video' : 'fast re-attach'));
+              ? 'pipeline switch'
+              : (needsVideoReenable ? 're-enabled video' : 'fast re-attach'));
     final pipelineInfo = pipeline != null ? ', vo=$vo, hwdec=$hwdec' : '';
-    logger?.call('Attached surface wid=$wid (${_surfaceWidth}x$_surfaceHeight, $mode$pipelineInfo)');
+    _log(
+      'Attached surface wid=$wid (${_surfaceSize.width.toInt()}x${_surfaceSize.height.toInt()}, $mode$pipelineInfo)',
+    );
   }
 
   Future<void> _detachSurfaceLocked() async {
-    if (_disposed) return;
-    if (!allowBackgroundAudio && isPlayingProvider()) {
-      await pausePlayer();
+    if (_disposed || _detachedForExit) return;
+    if (!_allowBackgroundAudio && _backend.isPlaying) {
+      await _backend.pause();
     }
     if (_disposed) return;
     if (_appliedSurfaceWid == null && !_widBound) {
-      if (allowBackgroundAudio &&
-          _isBackgrounded &&
-          !_videoDisabledInBackground &&
-          isAndroidProvider()) {
-        final activePipeline = _appliedPipeline ?? pipelineProvider?.call();
+      if (_allowBackgroundAudio && _isBackgrounded && !_videoDisabledInBackground && _isAndroid) {
+        final activePipeline = _appliedPipeline ?? _pipeline;
         if (!_hasAttachedOnce || activePipeline == AndroidPlaybackPipeline.directSurface) {
           _videoDisabledInBackground = true;
-          await setProperty('vid', 'no');
-          logger?.call(
+          await _backend.setProperty('vid', 'no');
+          _log(
             !_hasAttachedOnce
                 ? 'Backgrounded before surface attach: vid=no'
                 : 'Backgrounded on directSurface without bound wid: vid=no',
@@ -192,14 +205,14 @@ class PlayerLifecycleCoordinator {
       }
       return;
     }
-    final activePipeline = _appliedPipeline ?? pipelineProvider?.call();
+    final activePipeline = _appliedPipeline ?? _pipeline;
     // Zero-copy mediacodec_embed cannot decode without a surface and would fall back to CPU SW decode.
     final disableVideoImmediately =
-        !allowBackgroundAudio || activePipeline == AndroidPlaybackPipeline.directSurface;
+        !_allowBackgroundAudio || activePipeline == AndroidPlaybackPipeline.directSurface;
     if (disableVideoImmediately) {
       _videoDisabledInBackground = true;
       final voAlreadyDisconnected = await _disconnectSurfaceLocked(disableVideo: true);
-      logger?.call(
+      _log(
         voAlreadyDisconnected
             ? 'Detached surface after interrupted switch (vid=no, wid=0)'
             : 'Detached surface (vid=no, vo=null, wid=0)',
@@ -207,10 +220,10 @@ class PlayerLifecycleCoordinator {
     } else {
       final voAlreadyDisconnected = await _disconnectSurfaceLocked(disableVideo: false);
       _scheduleBackgroundVideoDisableTimer();
-      logger?.call(
+      _log(
         voAlreadyDisconnected
-            ? 'Detached surface after interrupted switch (wid=0; keeping video warm for ${backgroundVideoDisableDelay.inSeconds}s)'
-            : 'Detached surface (vo=null, wid=0; keeping video warm for ${backgroundVideoDisableDelay.inSeconds}s)',
+            ? 'Detached surface after interrupted switch (wid=0; keeping video warm for ${_backgroundVideoDisableDelay.inSeconds}s)'
+            : 'Detached surface (vo=null, wid=0; keeping video warm for ${_backgroundVideoDisableDelay.inSeconds}s)',
       );
     }
   }
@@ -218,12 +231,12 @@ class PlayerLifecycleCoordinator {
   Future<bool> _disconnectSurfaceLocked({required bool disableVideo}) async {
     final voAlreadyDisconnected = _appliedSurfaceWid == null && _widBound;
     if (disableVideo) {
-      await setProperty('vid', 'no');
+      await _backend.setProperty('vid', 'no');
     }
     if (!voAlreadyDisconnected) {
-      await setProperty('vo', 'null');
+      await _backend.setProperty('vo', 'null');
     }
-    await setProperty('wid', '0');
+    await _backend.setProperty('wid', '0');
     _appliedSurfaceWid = null;
     _appliedPipeline = null;
     _widBound = false;
@@ -231,56 +244,91 @@ class PlayerLifecycleCoordinator {
   }
 
   Future<void> disableVideoForBackground() {
-    if (_disposed || !isAndroidProvider()) return Future<void>.value();
+    if (_disposed || !_isAndroid) return Future<void>.value();
     return _serialize(() async {
       if (_disposed || !_isBackgrounded || _appliedSurfaceWid != null) return;
       _cancelBackgroundVideoDisableTimer();
       if (_videoDisabledInBackground) return;
       _videoDisabledInBackground = true;
-      await setProperty('vid', 'no');
-      logger?.call('Disabled video for background: vid=no');
+      await _backend.setProperty('vid', 'no');
+      _log('Disabled video for background: vid=no');
     });
   }
 
   Future<void> detachForExit() {
-    logger?.call('detachForExit');
+    _log('detachForExit');
     _detachedForExit = true;
     _cancelBackgroundVideoDisableTimer();
     _completeSurfaceReadyWaiters();
-    if (_disposed || !isAndroidProvider()) return Future<void>.value();
+    if (_disposed || !_isAndroid) return Future<void>.value();
     _nativeSurfaceWid = null;
     return _serialize(() async {
       _cancelBackgroundVideoDisableTimer();
       if (_disposed || (_appliedSurfaceWid == null && !_widBound)) return;
       await _disconnectSurfaceLocked(disableVideo: true);
-      logger?.call('Detached surface for exit');
+      _log('Detached surface for exit');
     });
   }
 
   Future<void> onSurfaceCreated(int wid) {
-    logger?.call('onSurfaceCreated wid=$wid (bg=$_isBackgrounded, hidden=$_surfaceHidden)');
-    if (_disposed || wid <= 0) return Future<void>.value();
+    _log('onSurfaceCreated wid=$wid (bg=$_isBackgrounded, hidden=$_surfaceHidden)');
+    if (_disposed || _detachedForExit || wid <= 0) return Future<void>.value();
     _nativeSurfaceWid = wid;
     _completeSurfaceReadyWaiters();
     if (_surfaceHidden) return Future<void>.value();
     return _serialize(() async {
       final currentWid = _nativeSurfaceWid;
-      if (_disposed || _surfaceHidden || currentWid == null || currentWid <= 0) return;
+      if (_disposed ||
+          _detachedForExit ||
+          _surfaceHidden ||
+          currentWid == null ||
+          currentWid <= 0) {
+        return;
+      }
       await _attachSurfaceLocked(currentWid);
     });
   }
 
   void onSurfaceChanged(int width, int height) {
-    if (width != _surfaceWidth || height != _surfaceHeight) {
-      logger?.call('onSurfaceChanged ${width}x$height');
+    final nextWidth = width > 0 ? width.toDouble() : _surfaceSize.width;
+    final nextHeight = height > 0 ? height.toDouble() : _surfaceSize.height;
+    final changed =
+        nextWidth.toInt() != _surfaceSize.width.toInt() ||
+        nextHeight.toInt() != _surfaceSize.height.toInt();
+    if (changed) {
+      _log('onSurfaceChanged ${width}x$height');
     }
-    if (width > 0) _surfaceWidth = width;
-    if (height > 0) _surfaceHeight = height;
+    _surfaceSize = Size(nextWidth, nextHeight);
+    if (changed &&
+        _widBound &&
+        !_disposed &&
+        !_detachedForExit &&
+        !_surfaceHidden &&
+        _appliedSurfaceWid != null) {
+      unawaited(
+        _serialize(() async {
+          if (_disposed || _detachedForExit || _surfaceHidden || _appliedSurfaceWid == null) return;
+          await _backend.setProperty(
+            'android-surface-size',
+            '${_surfaceSize.width.toInt()}x${_surfaceSize.height.toInt()}',
+          );
+        }).catchError((Object e) {
+          _log('onSurfaceChanged resize failed: $e');
+        }),
+      );
+    }
   }
 
   Future<void> onSurfaceDestroyed() {
-    logger?.call('onSurfaceDestroyed');
-    if (_disposed) return Future<void>.value();
+    _log('onSurfaceDestroyed');
+    if (_disposed) {
+      if (_detachedForExit) {
+        return _opChain;
+      }
+      return Future<void>.error(
+        StateError('PlayerLifecycleCoordinator disposed before surface destroy'),
+      );
+    }
     _nativeSurfaceWid = null;
     return _serialize(() async {
       await _detachSurfaceLocked();
@@ -288,48 +336,48 @@ class PlayerLifecycleCoordinator {
   }
 
   Future<void> ensureSurfaceAttached() {
-    if (_disposed || _surfaceHidden || _nativeSurfaceWid == null) {
+    if (_disposed || _detachedForExit || _surfaceHidden || _nativeSurfaceWid == null) {
       return Future<void>.value();
     }
     return _serialize(() async {
       final currentWid = _nativeSurfaceWid;
-      if (_disposed || _surfaceHidden || currentWid == null) return;
+      if (_disposed || _detachedForExit || _surfaceHidden || currentWid == null) return;
       await _attachSurfaceLocked(currentWid);
     });
   }
 
-  /// Waits for the initial Android native surface to be created and attached
-  /// before opening a media stream, avoiding libmpv `vid=no` startup races
-  /// when manifest resolution finishes faster than SurfaceView creation.
+  /// Waits for the initial Android native surface before opening a stream, avoiding
+  /// libmpv `vid=no` startup races when manifest resolution beats SurfaceView creation.
   Future<void> waitForSurfaceAttached({
     Duration timeout = const Duration(milliseconds: 1500),
   }) async {
-    if (_disposed || _surfaceHidden || _detachedForExit || !isAndroidProvider()) {
+    if (_disposed || _surfaceHidden || _detachedForExit || !_isAndroid) {
       return;
     }
     if (_nativeSurfaceWid == null) {
       final completer = _surfaceReadyCompleter ??= Completer<void>();
-      logger?.call(
-        'Waiting for Android surface before open (timeout=${timeout.inMilliseconds}ms)',
+      _log('Waiting for Android surface before open (timeout=${timeout.inMilliseconds}ms)');
+      await completer.future.timeout(
+        timeout,
+        onTimeout: () {
+          _log('Timed out waiting for Android surface; proceeding with open');
+        },
       );
-      await completer.future.timeout(timeout, onTimeout: () {
-        logger?.call('Timed out waiting for Android surface; proceeding with open');
-      });
     }
     if (_disposed || _surfaceHidden || _detachedForExit) return;
     await ensureSurfaceAttached();
   }
 
   Future<void> reapplyPipeline() {
-    if (_disposed || _surfaceHidden || !isAndroidProvider() || pipelineProvider == null) {
+    if (_disposed || _detachedForExit || _surfaceHidden || !_isAndroid || _pipeline == null) {
       return Future<void>.value();
     }
     return ensureSurfaceAttached();
   }
 
   Future<void> onAppLifecycleStateChanged(AppLifecycleState state) {
-    if (_disposed) return Future<void>.value();
-    logger?.call('onAppLifecycleStateChanged $state (playing=${isPlayingProvider()})');
+    if (_disposed || _detachedForExit) return Future<void>.value();
+    _log('onAppLifecycleStateChanged $state (playing=${_backend.isPlaying})');
 
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
@@ -337,12 +385,13 @@ class PlayerLifecycleCoordinator {
       _isBackgrounded = true;
       _surfaceHidden = true;
       _completeSurfaceReadyWaiters();
-      onSetScreenWakelock(false);
+      _onSetScreenWakelock(false);
       return _serialize(() async {
-        if (isAndroidProvider()) {
+        if (_detachedForExit || !_surfaceHidden) return;
+        if (_isAndroid) {
           await _detachSurfaceLocked();
-        } else if (!allowBackgroundAudio && isPlayingProvider()) {
-          await pausePlayer();
+        } else if (!_allowBackgroundAudio && _backend.isPlaying) {
+          await _backend.pause();
         }
       });
     }
@@ -351,8 +400,9 @@ class PlayerLifecycleCoordinator {
       _surfaceHidden = false;
       _cancelBackgroundVideoDisableTimer();
       return _serialize(() async {
+        if (_detachedForExit) return;
         final wid = _nativeSurfaceWid;
-        if (isAndroidProvider() && wid != null) {
+        if (_isAndroid && wid != null) {
           await _attachSurfaceLocked(wid);
         }
       });
@@ -362,12 +412,13 @@ class PlayerLifecycleCoordinator {
       _isBackgrounded = false;
       _surfaceHidden = false;
       _cancelBackgroundVideoDisableTimer();
-      if (isPlayingProvider()) {
-        onSetScreenWakelock(true);
+      if (_backend.isPlaying) {
+        _onSetScreenWakelock(true);
       }
       return _serialize(() async {
+        if (_detachedForExit) return;
         final wid = _nativeSurfaceWid;
-        if (isAndroidProvider() && wid != null) {
+        if (_isAndroid && wid != null) {
           await _attachSurfaceLocked(wid);
         }
       });

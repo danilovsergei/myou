@@ -2,16 +2,14 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../services/external_link_service.dart';
+import 'app_theme.dart';
 
 /// A slice of plain text or a clickable HTTP/HTTPS link within a description.
 class DescriptionSegment {
   final String text;
   final String? url;
 
-  const DescriptionSegment({
-    required this.text,
-    this.url,
-  });
+  const DescriptionSegment({required this.text, this.url});
 
   bool get isLink => url != null;
 }
@@ -33,7 +31,8 @@ String _stripTrailingPunctuation(String candidate) {
     final ch = candidate[end - 1];
     final current = candidate.substring(0, end);
     final isUnconditional = _alwaysStripTrailing.contains(ch);
-    final isUnbalancedClosing = (ch == ')' && _countChar(current, ')') > _countChar(current, '(')) ||
+    final isUnbalancedClosing =
+        (ch == ')' && _countChar(current, ')') > _countChar(current, '(')) ||
         (ch == ']' && _countChar(current, ']') > _countChar(current, '[')) ||
         (ch == '}' && _countChar(current, '}') > _countChar(current, '{'));
     if (!isUnconditional && !isUnbalancedClosing) break;
@@ -52,7 +51,7 @@ List<DescriptionSegment> parseHttpLinkSegments(String text) {
   for (final match in _httpUrlCandidateRe.allMatches(text)) {
     final raw = match.group(0)!;
     final cleaned = _stripTrailingPunctuation(raw);
-    if (!ExternalLinkService.isAllowedHttpUrl(cleaned)) {
+    if (!isAllowedHttpUrl(cleaned)) {
       continue;
     }
 
@@ -145,17 +144,15 @@ class _LinkifiedSelectableTextState extends State<LinkifiedSelectableText> {
   Widget build(BuildContext context) {
     final hasLinks = _segments.any((s) => s.isLink);
     if (!hasLinks) {
-      return SelectableText(
-        widget.text,
-        style: widget.style,
-      );
+      return SelectableText(widget.text, style: widget.style);
     }
 
-    final effectiveLinkStyle = widget.linkStyle ??
+    final effectiveLinkStyle =
+        widget.linkStyle ??
         (widget.style ?? const TextStyle()).copyWith(
-          color: const Color(0xFF5EA8FF),
+          color: AppColors.accentSky,
           decoration: TextDecoration.underline,
-          decorationColor: const Color(0xFF5EA8FF),
+          decorationColor: AppColors.accentSky,
         );
 
     final children = <InlineSpan>[];
@@ -163,22 +160,13 @@ class _LinkifiedSelectableTextState extends State<LinkifiedSelectableText> {
       final segment = _segments[i];
       if (segment.isLink) {
         children.add(
-          TextSpan(
-            text: segment.text,
-            style: effectiveLinkStyle,
-            recognizer: _recognizers[i],
-          ),
+          TextSpan(text: segment.text, style: effectiveLinkStyle, recognizer: _recognizers[i]),
         );
       } else {
         children.add(TextSpan(text: segment.text));
       }
     }
 
-    return SelectableText.rich(
-      TextSpan(
-        style: widget.style,
-        children: children,
-      ),
-    );
+    return SelectableText.rich(TextSpan(style: widget.style, children: children));
   }
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/app_update_service.dart';
 import '../services/proxy_client.dart';
 import 'app_theme.dart';
+import 'media_collection_widgets.dart';
 import 'tv_focusable.dart';
 
 class UpdateScreen extends StatefulWidget {
@@ -47,10 +48,6 @@ class _UpdateScreenState extends State<UpdateScreen> {
       _error = null;
     });
     try {
-      final details = await widget.updateService.getVersionDetails();
-      if (mounted) {
-        setState(() => _currentDetails = details);
-      }
       final info = await widget.updateService.checkForUpdates(widget.proxyClient.baseUrl);
       if (!mounted) return;
       setState(() {
@@ -81,6 +78,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
     try {
       await widget.updateService.downloadAndInstallUpdate(
         info.downloadUrl,
+        proxyBaseUrl: widget.proxyClient.baseUrl,
         targetApkName: info.apkName,
         onProgress: (progress, status) {
           if (!mounted) return;
@@ -115,38 +113,13 @@ class _UpdateScreenState extends State<UpdateScreen> {
         surfaceTintColor: Colors.transparent,
         title: const Text('App Updates', style: TextStyle(color: Colors.white)),
         actions: [
-          if (widget.isTv)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Tooltip(
-                message: 'Check Again',
-                excludeFromSemantics: true,
-                child: Semantics(
-                  button: true,
-                  enabled: !_checking && !_installing,
-                  label: 'Check Again',
-                  child: TvFocusable(
-                    key: const Key('update_refresh_button'),
-                    borderRadius: BorderRadius.circular(24),
-                    focusedBorderColor: Colors.white,
-                    padding: const EdgeInsets.all(8),
-                    onTap: () {
-                      if (!_checking && !_installing) _checkNow();
-                    },
-                    child: Opacity(
-                      opacity: (_checking || _installing) ? 0.4 : 1.0,
-                      child: const Icon(Icons.refresh, color: Colors.white),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            IconButton(
-              tooltip: 'Check Again',
-              onPressed: (_checking || _installing) ? null : _checkNow,
-              icon: const Icon(Icons.refresh, color: Colors.white),
-            ),
+          AppBarRefreshButton(
+            isTv: widget.isTv,
+            buttonKey: const Key('update_refresh_button'),
+            tooltip: 'Check Again',
+            enabled: !_checking && !_installing,
+            onPressed: _checkNow,
+          ),
         ],
       ),
       body: Center(
@@ -159,8 +132,8 @@ class _UpdateScreenState extends State<UpdateScreen> {
               children: [
                 _buildCard(
                   borderColor: hasUpdate
-                      ? const Color(0xFF0D7FF2)
-                      : const Color(0xFF22C55E).withValues(alpha: 0.45),
+                      ? AppColors.tvFocusBlue
+                      : AppColors.successGreen.withValues(alpha: 0.45),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -168,7 +141,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                         children: [
                           Icon(
                             hasUpdate ? Icons.new_releases_rounded : Icons.check_circle_rounded,
-                            color: hasUpdate ? const Color(0xFF38BDF8) : const Color(0xFF4ADE80),
+                            color: hasUpdate ? AppColors.accentSky : AppColors.successGreen,
                             size: 26,
                           ),
                           const SizedBox(width: 10),
@@ -186,7 +159,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                               decoration: BoxDecoration(
-                                color: (hasUpdate ? const Color(0xFF0284C7) : const Color(0xFF16A34A))
+                                color: (hasUpdate ? AppColors.tvFocusBlue : AppColors.successGreen)
                                     .withValues(alpha: 0.22),
                                 borderRadius: BorderRadius.circular(14),
                               ),
@@ -195,7 +168,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.bold,
-                                  color: hasUpdate ? const Color(0xFF38BDF8) : const Color(0xFF4ADE80),
+                                  color: hasUpdate ? AppColors.accentSky : AppColors.successGreen,
                                 ),
                               ),
                             ),
@@ -217,7 +190,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                       ),
                       if (_checking) ...[
                         const SizedBox(height: 18),
-                        const LinearProgressIndicator(color: Color(0xFF0D7FF2)),
+                        const LinearProgressIndicator(color: AppColors.tvFocusBlue),
                         const SizedBox(height: 8),
                         Text(
                           'Checking GitHub Releases and ${widget.proxyClient.baseUrl}...',
@@ -233,7 +206,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                         Text(
                           info.latestVersionDisplay,
                           style: TextStyle(
-                            color: hasUpdate ? const Color(0xFF38BDF8) : Colors.white70,
+                            color: hasUpdate ? AppColors.accentSky : Colors.white70,
                             fontSize: 14,
                             fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.normal,
                             fontFamily: 'monospace',
@@ -259,10 +232,10 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 if (_error != null) ...[
                   const SizedBox(height: 16),
                   _buildCard(
-                    borderColor: const Color(0xFFFF5252),
+                    borderColor: AppColors.errorRed,
                     child: Text(
                       _error!,
-                      style: const TextStyle(color: Color(0xFFFFCDD2), fontSize: 13),
+                      style: const TextStyle(color: AppColors.accentPinkSoft, fontSize: 13),
                     ),
                   ),
                 ],
@@ -270,15 +243,15 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 if (_installing || _statusText.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   _buildCard(
-                    borderColor: const Color(0xFF0D7FF2),
+                    borderColor: AppColors.tvFocusBlue,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         if (_installing) ...[
                           LinearProgressIndicator(
                             value: _progress > 0 ? _progress : null,
-                            backgroundColor: const Color(0xFF22222C),
-                            color: const Color(0xFF0D7FF2),
+                            backgroundColor: AppColors.surfaceElevated,
+                            color: AppColors.tvFocusBlue,
                           ),
                           const SizedBox(height: 10),
                         ],
@@ -292,23 +265,27 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 ],
 
                 const SizedBox(height: 20),
-                if (hasUpdate && !_installing)
+                if (hasUpdate)
                   _buildActionButton(
                     key: const Key('update_install_button'),
                     autoFocus: widget.isTv,
-                    color: const Color(0xFF0D7FF2),
+                    allowFocusWhenDisabled: true,
+                    color: AppColors.tvFocusBlue,
                     icon: Icons.system_update_rounded,
-                    label: 'Click to Update (${info!.latestVersionDisplay})',
-                    onTap: _startInstall,
+                    label: _installing
+                        ? 'Installing (${info!.latestVersionDisplay})...'
+                        : 'Update Now (${info!.latestVersionDisplay})',
+                    onTap: _installing ? null : _startInstall,
                   ),
-                if (!hasUpdate && !_checking && !_installing)
+                if (!hasUpdate)
                   _buildActionButton(
                     key: const Key('update_recheck_button'),
                     autoFocus: widget.isTv,
-                    color: const Color(0xFF2B2B36),
+                    allowFocusWhenDisabled: true,
+                    color: AppColors.surfaceHover,
                     icon: Icons.refresh,
-                    label: 'Check for Updates',
-                    onTap: _checkNow,
+                    label: _checking ? 'Checking...' : 'Check for Updates',
+                    onTap: (_checking || _installing) ? null : _checkNow,
                   ),
               ],
             ),
@@ -322,7 +299,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: AppColors.surfaceCard,
+        color: AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: borderColor, width: 1.5),
       ),
@@ -333,10 +310,11 @@ class _UpdateScreenState extends State<UpdateScreen> {
   Widget _buildActionButton({
     required Key key,
     required bool autoFocus,
+    bool allowFocusWhenDisabled = false,
     required Color color,
     required IconData icon,
     required String label,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
     final content = Row(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -347,11 +325,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
           child: Text(
             label,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-              fontSize: 15,
-            ),
+            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
           ),
         ),
       ],
@@ -361,12 +335,15 @@ class _UpdateScreenState extends State<UpdateScreen> {
       return TvFocusable(
         key: key,
         autoFocus: autoFocus,
-        normalBackgroundColor: color,
-        focusedBackgroundColor: color,
-        focusedBorderColor: Colors.white,
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        allowFocusWhenDisabled: allowFocusWhenDisabled,
+        style: TvFocusableStyle(
+          normalBackgroundColor: color,
+          focusedBackgroundColor: color,
+          focusedBorderColor: Colors.white,
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        ),
         onTap: onTap,
-        child: content,
+        child: Opacity(opacity: onTap == null ? 0.6 : 1.0, child: content),
       );
     }
 

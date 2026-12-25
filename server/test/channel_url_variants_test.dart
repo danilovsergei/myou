@@ -1,37 +1,18 @@
-import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
 import 'package:myou_server/myou_proxy_server.dart';
 import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeChannelRunner implements YtDlpRunner, ChannelVideosRunner {
-  final List<String> requestedChannelIds = [];
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async => const {};
-
-  @override
-  Future<ChannelVideosData> fetchChannelVideos(String channelId, {int limit = 30}) async {
-    requestedChannelIds.add(channelId);
-    return ChannelVideosData(
-      channelId: channelId,
-      channelName: 'Channel $channelId',
-      avatarUrl: '',
-      videos: const [],
-    );
-  }
-}
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
 
 void main() {
   group('ProcessYtDlpRunner.buildChannelVideosArgs URL variants', () {
     test('builds videos tab URLs for @handle, UC id, c:, and user:', () {
       expect(
-        ProcessYtDlpRunner.buildChannelVideosArgs(channelId: '@petrelfimovofficial', limit: 20).last,
+        ProcessYtDlpRunner.buildChannelVideosArgs(channelId: '@petrelfimovofficial', limit: 20)
+            .last,
         'https://www.youtube.com/@petrelfimovofficial/videos',
       );
       expect(
@@ -54,19 +35,21 @@ void main() {
 
   group('MyouProxyServer /api/channel/<id>/videos variants', () {
     test('accepts @handle, UC id, c:, user: and rejects dot-only IDs', () async {
-      final runner = _FakeChannelRunner();
-      final proxy = MyouProxyServer(httpPort: 0, udpPort: 0, runner: runner);
+      final runner = FakeChannelVideosRunner();
+      final proxy = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
+      );
       await proxy.start();
-      final client = HttpClient();
       try {
         Future<int> getStatus(String rawId) async {
           final segment = Uri.encodeComponent(rawId);
-          final req = await client.getUrl(
-            Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}/api/channel/$segment/videos'),
-          );
-          final res = await req.close();
-          await utf8.decodeStream(res);
-          return res.statusCode;
+          return (await getJson(proxy.boundHttpPort, '/api/channel/$segment/videos')).statusCode;
         }
 
         expect(await getStatus('@petrelfimovofficial'), HttpStatus.ok);
@@ -90,7 +73,6 @@ void main() {
         expect(await getStatus('c:..'), HttpStatus.badRequest);
         expect(await getStatus('user:..'), HttpStatus.badRequest);
       } finally {
-        client.close(force: true);
         await proxy.stop();
       }
     });

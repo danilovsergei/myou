@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import java.util.concurrent.atomic.AtomicLong
 
 class MediaPlaybackService : Service() {
     companion object {
@@ -30,17 +31,40 @@ class MediaPlaybackService : Service() {
         const val ACTION_START_OR_UPDATE = "io.github.danilovsergei.myou.ACTION_START_OR_UPDATE"
         const val ACTION_TOGGLE = "io.github.danilovsergei.myou.ACTION_TOGGLE"
         const val ACTION_STOP = "io.github.danilovsergei.myou.ACTION_STOP"
+        const val ACTION_STOP_SILENT = "io.github.danilovsergei.myou.ACTION_STOP_SILENT"
 
         const val EXTRA_TITLE = "title"
         const val EXTRA_CHANNEL = "channel"
         const val EXTRA_IS_PLAYING = "is_playing"
+        const val EXTRA_START_SEQ = "start_seq"
 
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val latestStartSeq = AtomicLong(0L)
+
+        fun nextStartSeq(): Long = latestStartSeq.incrementAndGet()
+        fun currentStartSeq(): Long = latestStartSeq.get()
+        fun rollbackStartSeq(seq: Long) {
+            latestStartSeq.compareAndSet(seq, seq - 1L)
+        }
+
+        @Volatile
+        var isRunning: Boolean = false
+            internal set
+        @Volatile
+        var isStartPending: Boolean = false
+        @Volatile
+        var stopPendingOnStart: Boolean = false
         @Volatile
         private var commandListener: ((String) -> Unit)? = null
 
         fun setCommandListener(listener: ((String) -> Unit)?) {
             commandListener = listener
+        }
+
+        fun clearCommandListenerIfMatches(listener: ((String) -> Unit)?) {
+            if (listener != null && commandListener === listener) {
+                commandListener = null
+            }
         }
 
         fun emitCommand(command: String) {
@@ -59,13 +83,41 @@ class MediaPlaybackService : Service() {
     private var currentTitle: String = "Myou"
     private var currentChannel: String = "YouTube"
     private var currentIsPlaying: Boolean = false
+    private var pausedByTransientFocusLoss: Boolean = false
+    private var awaitingTransientPauseSync: Boolean = false
+    private var lastHandledSeq: Long = 0L
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            handleAudioFocusChange(focusChange)
+        } else {
+            mainHandler.post { handleAudioFocusChange(focusChange) }
+        }
+    }
+
+    private fun handleAudioFocusChange(focusChange: Int) {
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
+                emitCommand("pause")
+            }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasAudioFocus = false
-                emitCommand("pause")
+                if (currentIsPlaying) {
+                    pausedByTransientFocusLoss = true
+                    awaitingTransientPauseSync = true
+                    emitCommand("pause")
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                awaitingTransientPauseSync = false
+                if (pausedByTransientFocusLoss) {
+                    pausedByTransientFocusLoss = false
+                    emitCommand("play")
+                }
             }
         }
     }
@@ -73,13 +125,19 @@ class MediaPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
         val session = MediaSession(this, "MyouMediaSession")
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = emitCommand("play")
-            override fun onPause() = emitCommand("pause")
+            override fun onPause() {
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
+                emitCommand("pause")
+            }
             override fun onStop() {
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
                 emitCommand("stop")
                 stopSelfCleanly()
             }
@@ -91,32 +149,82 @@ class MediaPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE -> {
+                if (!isRunning) {
+                    stopSelfCleanly(startId)
+                    return START_NOT_STICKY
+                }
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
                 emitCommand("toggle")
             }
             ACTION_STOP -> {
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
                 emitCommand("stop")
-                stopSelfCleanly()
+                stopSelfCleanly(startId)
+            }
+            ACTION_STOP_SILENT -> {
+                val intentSeq = intent.getLongExtra(EXTRA_START_SEQ, 0L)
+                if (intentSeq > 0L && intentSeq < latestStartSeq.get()) {
+                    return START_NOT_STICKY
+                }
+                if (intentSeq > lastHandledSeq) lastHandledSeq = intentSeq
+                isStartPending = false
+                stopPendingOnStart = false
+                pausedByTransientFocusLoss = false
+                awaitingTransientPauseSync = false
+                stopSelfCleanly(startId)
             }
             ACTION_START_OR_UPDATE, null -> {
+                val intentSeq = intent?.getLongExtra(EXTRA_START_SEQ, 0L) ?: 0L
+                if (intentSeq > lastHandledSeq) lastHandledSeq = intentSeq
+                val isLatest = intentSeq == 0L || intentSeq >= latestStartSeq.get()
+                isRunning = true
+                if (isLatest) {
+                    isStartPending = false
+                }
                 currentTitle = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: currentTitle
                 currentChannel = intent?.getStringExtra(EXTRA_CHANNEL)?.takeIf { it.isNotBlank() } ?: currentChannel
                 currentIsPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, currentIsPlaying) ?: currentIsPlaying
-                updatePlaybackState()
-                updateWakeLock(currentIsPlaying)
-                if (currentIsPlaying) {
-                    requestAudioFocus()
-                } else {
-                    abandonAudioFocus()
+                val deferStop = stopPendingOnStart
+                if (!deferStop) {
+                    if (currentIsPlaying) {
+                        pausedByTransientFocusLoss = false
+                        awaitingTransientPauseSync = false
+                        val granted = requestAudioFocus()
+                        if (!granted) {
+                            Log.w(TAG, "Audio focus denied; pausing playback")
+                            currentIsPlaying = false
+                            emitCommand("pause")
+                        }
+                    } else if (awaitingTransientPauseSync) {
+                        // Consume the echoed pause state from AUDIOFOCUS_LOSS_TRANSIENT without losing auto-resume.
+                        awaitingTransientPauseSync = false
+                    } else {
+                        pausedByTransientFocusLoss = false
+                        abandonAudioFocus()
+                    }
+                    updatePlaybackState()
+                    updateWakeLock(currentIsPlaying)
                 }
                 val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    if (deferStop || stopPendingOnStart) {
+                        stopPendingOnStart = false
+                        stopSelfCleanly(startId)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "startForeground failed: ${e.message}")
+                    stopSelfCleanly(startId)
                 }
             }
         }
@@ -130,6 +238,13 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        if (lastHandledSeq >= latestStartSeq.get()) {
+            isRunning = false
+            isStartPending = false
+            stopPendingOnStart = false
+        }
+        pausedByTransientFocusLoss = false
+        awaitingTransientPauseSync = false
         releaseWakeLock()
         abandonAudioFocus()
         mediaSession?.isActive = false
@@ -140,11 +255,22 @@ class MediaPlaybackService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun stopSelfCleanly() {
+    private fun stopSelfCleanly(startId: Int? = null) {
+        if (lastHandledSeq >= latestStartSeq.get()) {
+            isRunning = false
+            isStartPending = false
+            stopPendingOnStart = false
+        }
+        pausedByTransientFocusLoss = false
+        awaitingTransientPauseSync = false
         releaseWakeLock()
         abandonAudioFocus()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun updatePlaybackState() {
@@ -261,7 +387,7 @@ class MediaPlaybackService : Service() {
     private fun updateWakeLock(playing: Boolean) {
         if (playing) {
             if (wakeLock == null) {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Myou:AudioWakeLock").apply {
                     setReferenceCounted(false)
                 }
@@ -284,14 +410,15 @@ class MediaPlaybackService : Service() {
                 wakeLock?.release()
             }
         } catch (_: Exception) {
-            // Best-effort wake lock release during service teardown.
+            // Wake lock may already be released by the system during service teardown.
         }
     }
 
-    private fun requestAudioFocus() {
-        if (hasAudioFocus) return
-        val am = audioManager ?: return
+    private fun requestAudioFocus(): Boolean {
+        if (hasAudioFocus) return true
+        val am = audioManager ?: return false
         val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -299,7 +426,7 @@ class MediaPlaybackService : Service() {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                         .build()
                 )
-                .setOnAudioFocusChangeListener(audioFocusListener)
+                .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
                 .build()
             audioFocusRequest = req
             am.requestAudioFocus(req)
@@ -312,17 +439,20 @@ class MediaPlaybackService : Service() {
             )
         }
         hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        return hasAudioFocus
     }
 
     private fun abandonAudioFocus() {
-        if (!hasAudioFocus) return
-        val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            am.abandonAudioFocus(audioFocusListener)
+        val am = audioManager
+        if (am != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else if (hasAudioFocus) {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
         }
+        audioFocusRequest = null
         hasAudioFocus = false
     }
 }

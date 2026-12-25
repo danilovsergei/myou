@@ -5,11 +5,7 @@ class MyouAppIcon extends StatelessWidget {
   final double size;
   final double? borderRadius;
 
-  const MyouAppIcon({
-    super.key,
-    this.size = 30,
-    this.borderRadius,
-  });
+  const MyouAppIcon({super.key, this.size = 30, this.borderRadius});
 
   @override
   Widget build(BuildContext context) {
@@ -18,9 +14,7 @@ class MyouAppIcon extends StatelessWidget {
       dimension: size,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),
-        child: CustomPaint(
-          painter: _MyouClapperIconPainter(),
-        ),
+        child: CustomPaint(painter: _MyouClapperIconPainter()),
       ),
     );
   }
@@ -39,10 +33,7 @@ class _MyouClapperIconPainter extends CustomPainter {
     canvas.scale(size.width / 512.0, size.height / 512.0);
 
     // Background square
-    canvas.drawRect(
-      const Rect.fromLTWH(0, 0, 512, 512),
-      Paint()..color = const Color(0xFF140C0F),
-    );
+    canvas.drawRect(const Rect.fromLTWH(0, 0, 512, 512), Paint()..color = const Color(0xFF140C0F));
 
     final cardRRect = RRect.fromRectAndRadius(
       const Rect.fromLTWH(76, 106, 360, 300),

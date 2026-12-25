@@ -2,23 +2,20 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/log_service.dart';
 import 'tv_focusable.dart';
+import 'app_theme.dart';
 
 class DiagnosticsScreen extends StatefulWidget {
   final String? proxyBaseUrl;
   final bool isTv;
   final http.Client? httpClient;
 
-  const DiagnosticsScreen({
-    super.key,
-    this.proxyBaseUrl,
-    this.isTv = false,
-    this.httpClient,
-  });
+  const DiagnosticsScreen({super.key, this.proxyBaseUrl, this.isTv = false, this.httpClient});
 
   @override
   State<DiagnosticsScreen> createState() => _DiagnosticsScreenState();
@@ -26,6 +23,8 @@ class DiagnosticsScreen extends StatefulWidget {
 
 class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _logFocusNode = FocusNode();
+  bool _logFocused = false;
   bool _isUploading = false;
   String _activeFilter = 'All';
   Timer? _uiThrottleTimer;
@@ -40,19 +39,42 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   void dispose() {
     _uiThrottleTimer?.cancel();
     LogService.instance.removeListener(_onLogsUpdated);
+    _logFocusNode.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
+  KeyEventResult _handleLogKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (!_scrollController.hasClients) return KeyEventResult.ignored;
+    const step = 120.0;
+    final pos = _scrollController.position;
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      final target = (pos.pixels + step).clamp(0.0, pos.maxScrollExtent);
+      if (target == pos.pixels) return KeyEventResult.ignored;
+      _scrollController.jumpTo(target);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      final target = (pos.pixels - step).clamp(0.0, pos.maxScrollExtent);
+      if (target == pos.pixels) return KeyEventResult.ignored;
+      _scrollController.jumpTo(target);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   void _applyLogRefresh() {
     if (!mounted) return;
-    final shouldAutoScroll = _scrollController.hasClients &&
-        _scrollController.position.pixels >=
-            _scrollController.position.maxScrollExtent - 48;
+    final shouldAutoScroll =
+        _scrollController.hasClients &&
+        _scrollController.position.pixels >= _scrollController.position.maxScrollExtent - 48;
     setState(() {});
     if (shouldAutoScroll) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
+        if (mounted && _scrollController.hasClients) {
           _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
         }
       });
@@ -61,7 +83,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
 
   void _onLogsUpdated() {
     if (!mounted) return;
-    if (LogService.instance.logs.isEmpty) {
+    if (LogService.instance.isEmpty) {
       _uiThrottleTimer?.cancel();
       _uiThrottleTimer = null;
       _applyLogRefresh();
@@ -88,10 +110,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       if (!mounted) return;
       setState(() => _isUploading = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Upload failed: $e'),
-          backgroundColor: Colors.red[800],
-        ),
+        SnackBar(content: Text('Upload failed: $e'), backgroundColor: Colors.red[800]),
       );
     }
   }
@@ -100,14 +119,14 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF141F2B),
+        backgroundColor: AppColors.surfaceBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF223649), width: 1.5),
+          side: const BorderSide(color: AppColors.bannerBgFocused, width: 1.5),
         ),
         title: const Row(
           children: [
-            Icon(Icons.share, color: Color(0xFF0D7FF2)),
+            Icon(Icons.share, color: AppColors.tvFocusBlue),
             SizedBox(width: 10),
             Expanded(
               child: Text(
@@ -137,110 +156,126 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                   child: SizedBox(
                     width: 180,
                     height: 180,
-                    child: QrImageView(
-                      data: url,
-                      version: QrVersions.auto,
-                      size: 180.0,
+                    child: QrImageView(data: url, version: QrVersions.auto, size: 180.0),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: AppColors.bannerBgFocused),
+                  ),
+                  child: SelectableText(
+                    url,
+                    style: const TextStyle(
+                      color: AppColors.tvFocusBlue,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
                     ),
                   ),
                 ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0D1319),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFF223649)),
-                ),
-                child: SelectableText(
-                  url,
-                  style: const TextStyle(
-                    color: Color(0xFF0D7FF2),
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
         ),
         actions: [
           TvFocusable(
             autoFocus: widget.isTv,
-            borderRadius: BorderRadius.circular(8),
-            focusedBorderColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            style: TvFocusableStyle(
+              borderRadius: BorderRadius.circular(8),
+              focusedBorderColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            ),
             onTap: () async {
-              await LogService.instance.copyToClipboard(url);
-              if (dialogContext.mounted) {
-                ScaffoldMessenger.of(dialogContext).showSnackBar(
-                  const SnackBar(
-                    content: Text('Link copied to clipboard!'),
-                    duration: Duration(seconds: 2),
-                  ),
-                );
-                Navigator.of(dialogContext).pop();
+              try {
+                await LogService.instance.copyToClipboard(url);
+                if (dialogContext.mounted) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    const SnackBar(
+                      content: Text('Link copied to clipboard!'),
+                      duration: Duration(seconds: 2),
+                    ),
+                  );
+                  Navigator.of(dialogContext).pop();
+                }
+              } catch (e) {
+                LogService.instance.log('[DIAGNOSTICS] Copy link failed: $e');
+                if (dialogContext.mounted) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    SnackBar(
+                      content: Text('Failed to copy link: $e'),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+                }
               }
             },
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.copy, size: 18, color: Color(0xFF38BDF8)),
+                Icon(Icons.copy, size: 18, color: AppColors.accentSky),
                 SizedBox(width: 6),
-                Text('Copy Link', style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.w600)),
+                Text(
+                  'Copy Link',
+                  style: TextStyle(color: AppColors.accentSky, fontWeight: FontWeight.w600),
+                ),
               ],
             ),
           ),
           const SizedBox(width: 8),
           TvFocusable(
-            borderRadius: BorderRadius.circular(8),
-            normalBackgroundColor: const Color(0xFF0D7FF2),
-            focusedBackgroundColor: const Color(0xFF0D7FF2),
-            focusedBorderColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            style: TvFocusableStyle(
+              borderRadius: BorderRadius.circular(8),
+              normalBackgroundColor: AppColors.tvFocusBlue,
+              focusedBackgroundColor: AppColors.tvFocusBlue,
+              focusedBorderColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            ),
             onTap: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Close', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            child: const Text(
+              'Close',
+              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Color _getLogColor(String msg) {
+  static String _classifyLogCategory(String msg) {
     if (msg.contains('EXCEPTION') ||
         msg.contains('ERROR') ||
         msg.contains('error') ||
         msg.contains('Failed') ||
         msg.contains('[CRASH]')) {
-      return const Color(0xFFFF5252);
+      return 'Errors';
     }
-    if (msg.contains('[MPV')) return const Color(0xFF69F0AE);
-    if (msg.contains('[PROXY]') || msg.contains('[UPDATE]')) return const Color(0xFF38BDF8);
-    if (msg.contains('[MYOU_PLAYER]') || msg.contains('[LIFECYCLE]')) {
-      return const Color(0xFFFFD740);
+    if (msg.contains('[MPV')) return 'MPV';
+    if (msg.contains('[PROXY]') || msg.contains('[UPDATE]')) return 'Proxy';
+    if (msg.contains('[MYOU_PLAYER]') || msg.contains('[LIFECYCLE]')) return 'Player';
+    return 'Other';
+  }
+
+  Color _getLogColor(String msg) {
+    switch (_classifyLogCategory(msg)) {
+      case 'Errors':
+        return AppColors.errorRed;
+      case 'MPV':
+        return AppColors.successGreen;
+      case 'Proxy':
+        return AppColors.accentSky;
+      case 'Player':
+        return AppColors.warningAmber;
+      default:
+        return Colors.white70;
     }
-    return Colors.white70;
   }
 
   bool _matchesFilter(LogEntry entry) {
-    final msg = entry.message;
-    switch (_activeFilter) {
-      case 'Player':
-        return msg.contains('[MYOU_PLAYER]') || msg.contains('[LIFECYCLE]');
-      case 'MPV':
-        return msg.contains('[MPV');
-      case 'Proxy':
-        return msg.contains('[PROXY]') || msg.contains('[UPDATE]');
-      case 'Errors':
-        return msg.contains('error') ||
-            msg.contains('ERROR') ||
-            msg.contains('EXCEPTION') ||
-            msg.contains('Failed') ||
-            msg.contains('[CRASH]');
-      default:
-        return true;
-    }
+    if (_activeFilter == 'All') return true;
+    return _classifyLogCategory(entry.message) == _activeFilter;
   }
 
   @override
@@ -248,13 +283,13 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     final filteredLogs = LogService.instance.logs.where(_matchesFilter).toList();
 
     return Scaffold(
-      backgroundColor: const Color(0xFF090D12),
+      backgroundColor: AppColors.scaffoldBg,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF141F2B),
+        backgroundColor: AppColors.surfaceBg,
         surfaceTintColor: Colors.transparent,
         title: const Row(
           children: [
-            Icon(Icons.terminal, color: Color(0xFF0D7FF2)),
+            Icon(Icons.terminal, color: AppColors.tvFocusBlue),
             SizedBox(width: 8),
             Text(
               'Diagnostics & Logs',
@@ -268,7 +303,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
               margin: const EdgeInsets.only(right: 12),
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: const Color(0xFF223649),
+                color: AppColors.bannerBgFocused,
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
@@ -287,7 +322,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
         children: [
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            color: const Color(0xFF0D1319),
+            color: AppColors.surfaceBg,
             child: Row(
               children: [
                 Expanded(
@@ -307,14 +342,15 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 TvFocusable(
                   key: const Key('diagnostics_share_button'),
                   autoFocus: widget.isTv,
-                  borderRadius: BorderRadius.circular(8),
-                  normalBackgroundColor: const Color(0xFF0D7FF2),
-                  focusedBackgroundColor: const Color(0xFF0D7FF2),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  onTap: () {
-                    if (!_isUploading) _handleUpload();
-                  },
+                  allowFocusWhenDisabled: _isUploading,
+                  style: TvFocusableStyle(
+                    borderRadius: BorderRadius.circular(8),
+                    normalBackgroundColor: AppColors.tvFocusBlue,
+                    focusedBackgroundColor: AppColors.tvFocusBlue,
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  ),
+                  onTap: _isUploading ? null : _handleUpload,
                   child: _isUploading
                       ? const SizedBox(
                           width: 16,
@@ -338,73 +374,99 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                         ),
                 ),
                 const SizedBox(width: 6),
-                TvFocusable(
-                  key: const Key('diagnostics_clear_button'),
-                  borderRadius: BorderRadius.circular(8),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.all(8),
-                  onTap: () => LogService.instance.clear(),
-                  child: const Icon(Icons.delete_outline, color: Colors.grey, size: 20),
+                Semantics(
+                  label: 'Clear logs',
+                  button: true,
+                  child: Tooltip(
+                    message: 'Clear logs',
+                    excludeFromSemantics: true,
+                    child: TvFocusable(
+                      key: const Key('diagnostics_clear_button'),
+                      style: TvFocusableStyle(
+                        borderRadius: BorderRadius.circular(8),
+                        focusedBorderColor: Colors.white,
+                        padding: const EdgeInsets.all(12),
+                      ),
+                      onTap: () => LogService.instance.clear(),
+                      child: const Icon(Icons.delete_outline, color: Colors.grey, size: 20),
+                    ),
+                  ),
                 ),
               ],
             ),
           ),
-          Expanded(
-            child: Container(
-              margin: const EdgeInsets.all(8),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: Colors.black,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF223649)),
-              ),
-              child: filteredLogs.isEmpty
-                  ? const Center(
-                      child: Text(
-                        'No logs recorded yet. Play a video to capture logs.',
-                        style: TextStyle(color: Colors.grey, fontSize: 14),
-                      ),
-                    )
-                  : ListView.builder(
-                      controller: _scrollController,
-                      itemCount: filteredLogs.length,
-                      itemBuilder: (context, index) {
-                        final entry = filteredLogs[index];
-                        return SelectableText.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: '[${entry.formattedTime}] ',
-                                style: TextStyle(color: Colors.grey[600], fontSize: 12),
-                              ),
-                              TextSpan(
-                                text: entry.message,
-                                style: TextStyle(
-                                  color: _getLogColor(entry.message),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                          style: const TextStyle(fontFamily: 'monospace'),
-                        );
-                      },
-                    ),
-            ),
-          ),
+          Expanded(child: _buildLogViewer(filteredLogs)),
         ],
       ),
+    );
+  }
+
+  Widget _buildLogViewer(List<LogEntry> filteredLogs) {
+    final container = Container(
+      margin: const EdgeInsets.all(8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: _logFocused ? Colors.white : AppColors.bannerBgFocused,
+          width: _logFocused ? 2 : 1,
+        ),
+      ),
+      child: filteredLogs.isEmpty
+          ? const Center(
+              child: Text(
+                'No logs recorded yet. Play a video to capture logs.',
+                style: TextStyle(color: Colors.grey, fontSize: 14),
+              ),
+            )
+          : ListView.builder(
+              controller: _scrollController,
+              itemCount: filteredLogs.length,
+              itemBuilder: (context, index) {
+                final entry = filteredLogs[index];
+                return SelectableText.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: '[${entry.formattedTime}] ',
+                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                      ),
+                      TextSpan(
+                        text: entry.message,
+                        style: TextStyle(color: _getLogColor(entry.message), fontSize: 12),
+                      ),
+                    ],
+                  ),
+                  style: const TextStyle(fontFamily: 'monospace'),
+                );
+              },
+            ),
+    );
+    if (!widget.isTv) return container;
+    return Focus(
+      key: const Key('diagnostics_log_viewer'),
+      focusNode: _logFocusNode,
+      onFocusChange: (focused) {
+        if (mounted && _logFocused != focused) {
+          setState(() => _logFocused = focused);
+        }
+      },
+      onKeyEvent: _handleLogKeyEvent,
+      child: container,
     );
   }
 
   Widget _buildFilterChip(String label) {
     final isSelected = _activeFilter == label;
     return TvFocusable(
-      borderRadius: BorderRadius.circular(6),
-      normalBackgroundColor: isSelected ? const Color(0xFF0D7FF2) : const Color(0xFF1E2D3D),
-      focusedBackgroundColor: isSelected ? const Color(0xFF0D7FF2) : const Color(0xFF283C52),
-      focusedBorderColor: Colors.white,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      style: TvFocusableStyle(
+        borderRadius: BorderRadius.circular(6),
+        normalBackgroundColor: isSelected ? AppColors.tvFocusBlue : AppColors.bannerBg,
+        focusedBackgroundColor: isSelected ? AppColors.tvFocusBlue : AppColors.bannerBgFocused,
+        focusedBorderColor: Colors.white,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      ),
       onTap: () => setState(() => _activeFilter = label),
       child: Text(
         label,

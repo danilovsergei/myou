@@ -1,43 +1,25 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:media_kit/media_kit.dart';
 
 typedef OnSurfaceCreatedCallback = void Function(int wid);
 typedef OnSurfaceChangedCallback = void Function(int width, int height);
 typedef OnSurfaceDestroyedCallback = FutureOr<void> Function();
 
-class _ConfigShim {
-  const _ConfigShim();
-  String get vo => "gpu";
-}
-
 class NativeSurfaceView extends StatefulWidget {
-  final Player? player;
-  final dynamic controls;
   final OnSurfaceCreatedCallback onSurfaceCreated;
   final OnSurfaceChangedCallback? onSurfaceChanged;
   final OnSurfaceDestroyedCallback? onSurfaceDestroyed;
 
-  @visibleForTesting
-  static bool? isAndroidOverride;
-
   const NativeSurfaceView({
     super.key,
-    this.player,
-    dynamic controller,
-    this.controls,
     required this.onSurfaceCreated,
     this.onSurfaceChanged,
     this.onSurfaceDestroyed,
   });
-
-  dynamic get controller => this;
-  dynamic get configuration => const _ConfigShim();
 
   @override
   State<NativeSurfaceView> createState() => _NativeSurfaceViewState();
@@ -46,6 +28,7 @@ class NativeSurfaceView extends StatefulWidget {
 class _NativeSurfaceViewState extends State<NativeSurfaceView> {
   MethodChannel? _channel;
   int? _lastNotifiedWid;
+  int _eventSeq = 0;
 
   void _notifyCreatedIfNew(dynamic raw) {
     if (raw is! num || raw == 0) return;
@@ -62,24 +45,41 @@ class _NativeSurfaceViewState extends State<NativeSurfaceView> {
     super.dispose();
   }
 
-  void _onPlatformViewCreated(int id) async {
-    _channel = MethodChannel('wtt_native_surface_$id');
+  Future<void> _onPlatformViewCreated(int id) async {
+    if (!mounted) return;
+    _channel = MethodChannel('myou_native_surface_$id');
     _channel?.setMethodCallHandler((call) async {
+      final args = call.arguments;
       if (call.method == 'onSurfaceCreated') {
-        _notifyCreatedIfNew((call.arguments as Map)['wid']);
+        if (!mounted) return;
+        _eventSeq++;
+        if (args is Map) _notifyCreatedIfNew(args['wid']);
       } else if (call.method == 'onSurfaceChanged') {
-        final w = (call.arguments as Map)['width'] as int;
-        final h = (call.arguments as Map)['height'] as int;
-        widget.onSurfaceChanged?.call(w, h);
+        if (!mounted) return;
+        if (args is Map) {
+          final w = args['width'];
+          final h = args['height'];
+          if (w is num && h is num) {
+            widget.onSurfaceChanged?.call(w.toInt(), h.toInt());
+          }
+        }
       } else if (call.method == 'onSurfaceDestroyed') {
+        if (!mounted) {
+          throw PlatformException(
+            code: 'UNMOUNTED',
+            message: 'NativeSurfaceView unmounted before surface destroy',
+          );
+        }
+        _eventSeq++;
         _lastNotifiedWid = null;
         await widget.onSurfaceDestroyed?.call();
       }
     });
 
+    final seqBeforeGet = _eventSeq;
     try {
       final dynamic raw = await _channel?.invokeMethod('getWid');
-      if (!mounted) return;
+      if (!mounted || seqBeforeGet != _eventSeq) return;
       _notifyCreatedIfNew(raw);
     } catch (_) {
       // Native view may already be disposed before getWid completes.
@@ -88,11 +88,11 @@ class _NativeSurfaceViewState extends State<NativeSurfaceView> {
 
   @override
   Widget build(BuildContext context) {
-    if (!(NativeSurfaceView.isAndroidOverride ?? Platform.isAndroid)) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const SizedBox.shrink();
     }
 
-    const viewType = 'wtt_native_surface_view';
+    const viewType = 'myou_native_surface_view';
 
     return PlatformViewLink(
       viewType: viewType,

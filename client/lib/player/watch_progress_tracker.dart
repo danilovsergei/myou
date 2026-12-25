@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-typedef WatchProgressReporterFn = Future<void> Function({
-  required String videoId,
-  required Map<String, dynamic> payload,
-});
+import '../services/log_service.dart';
+
+typedef WatchProgressReporterFn =
+    Future<void> Function({required String videoId, required Map<String, dynamic> payload});
 
 /// Immutable JSON-serializable payload sent to `POST /api/watch-progress/<videoId>`.
 class WatchProgressPayload {
@@ -29,14 +29,14 @@ class WatchProgressPayload {
   });
 
   Map<String, dynamic> toJson() => {
-        'sessionId': sessionId,
-        'event': event,
-        'st': st,
-        'et': et,
-        'positionSec': positionSec,
-        'durationSec': durationSec,
-        'isLive': isLive,
-      };
+    'sessionId': sessionId,
+    'event': event,
+    'st': st,
+    'et': et,
+    'positionSec': positionSec,
+    'durationSec': durationSec,
+    'isLive': isLive,
+  };
 }
 
 /// Tracks playback state and emits best-effort watch-progress segments to the proxy.
@@ -49,6 +49,8 @@ class WatchProgressTracker {
 
   Duration _duration;
   bool _isLive;
+
+  Duration get duration => _duration;
 
   bool _playing = false;
   bool _buffering = false;
@@ -76,9 +78,9 @@ class WatchProgressTracker {
     bool isLive = false,
     this.startThreshold = const Duration(seconds: 5),
     this.heartbeatInterval = const Duration(seconds: 60),
-  })  : sessionId = sessionId ?? _generateSessionId(),
-        _duration = duration,
-        _isLive = isLive {
+  }) : sessionId = sessionId ?? _generateSessionId(),
+       _duration = duration,
+       _isLive = isLive {
     if (initialPosition > Duration.zero) {
       final sec = _toSec(initialPosition);
       _segmentStartSec = sec;
@@ -294,12 +296,7 @@ class WatchProgressTracker {
     _heartbeatTimer = null;
   }
 
-  void _emit(
-    String event, {
-    required double st,
-    required double et,
-    required double positionSec,
-  }) {
+  void _emit(String event, {required double st, required double et, required double positionSec}) {
     final payload = WatchProgressPayload(
       videoId: videoId,
       sessionId: sessionId,
@@ -311,7 +308,9 @@ class WatchProgressTracker {
       isLive: _isLive,
     );
     unawaited(
-      onReport(videoId: videoId, payload: payload.toJson()).catchError((Object _) {}),
+      onReport(videoId: videoId, payload: payload.toJson()).catchError((Object e) {
+        LogService.instance.log('[WATCH] report failed for $videoId ($event): $e');
+      }),
     );
   }
 

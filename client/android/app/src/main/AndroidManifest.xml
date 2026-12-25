@@ -13,6 +13,7 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:label="Myou"
         android:name="${applicationName}"

@@ -38,7 +38,8 @@ void main() {
       expect(content, contains('WorkingDirectory=$serverDir'));
       expect(
         content,
-        contains('ExecStart="$serverDir/start_server.sh" --port 8090 --udp-port 8091 --browser chrome'),
+        contains(
+            'ExecStart="$serverDir/start_server.sh" --port 8090 --udp-port 8091 --browser chrome'),
       );
       expect(content, contains('Restart=always'));
       expect(content, contains('WantedBy=default.target'));
@@ -74,7 +75,8 @@ void main() {
       expect(content, contains('WorkingDirectory=$serverDir'));
       expect(
         content,
-        contains('ExecStart="$serverDir/start_server.sh" --port 9090 --udp-port 9091 --browser firefox'),
+        contains(
+            'ExecStart="$serverDir/start_server.sh" --port 9090 --udp-port 9091 --browser firefox'),
       );
     });
 
@@ -135,7 +137,8 @@ void main() {
       expect(emptyTarget.stderr.toString(), contains('target-dir'));
     });
 
-    test('renders full template fields, quoted ExecStart, and leaves no temp files on overwrite', () async {
+    test('renders full template fields, quoted ExecStart, and leaves no temp files on overwrite',
+        () async {
       final first = await Process.run(
         scriptPath,
         ['--service-name', 'myou-proxy.service', '--no-start', '--target-dir', tempDir.path],
@@ -159,9 +162,11 @@ void main() {
       expect(content, contains('StandardError=journal'));
       expect(
         content,
-        contains('ExecStart="$serverDir/start_server.sh" --port 8090 --udp-port 8091 --browser chrome'),
+        contains(
+            'ExecStart="$serverDir/start_server.sh" --port 8090 --udp-port 8091 --browser chrome'),
       );
-      final updateService = File('${tempDir.path}/myou-proxy-ytdlp-update.service').readAsStringSync();
+      final updateService =
+          File('${tempDir.path}/myou-proxy-ytdlp-update.service').readAsStringSync();
       expect(updateService, contains('Type=oneshot'));
       expect(updateService, contains('ExecStart="$serverDir/update_ytdlp.sh"'));
       final updateTimer = File('${tempDir.path}/myou-proxy-ytdlp-update.timer').readAsStringSync();

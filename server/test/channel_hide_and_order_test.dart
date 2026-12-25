@@ -3,18 +3,13 @@ import 'dart:io';
 
 import 'package:myou_server/channel_feed_checker.dart';
 import 'package:myou_server/channel_stats_store.dart';
-import 'package:myou_server/models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_server/myou_proxy_server.dart';
-import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _NoopYtDlpRunner implements YtDlpRunner {
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async => const {};
-}
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
+import 'test_helpers/innertube_fixtures.dart';
 
 RecommendedVideo _video(String id, String channel, String channelId) => RecommendedVideo(
       id: id,
@@ -26,23 +21,6 @@ RecommendedVideo _video(String id, String channel, String channelId) => Recommen
       durationText: '2:00',
     );
 
-String _atomFeed(List<({String id, String published})> entries) {
-  final buffer = StringBuffer()
-    ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
-    ..writeln('<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">');
-  for (final e in entries) {
-    buffer
-      ..writeln('  <entry>')
-      ..writeln('    <yt:videoId>${e.id}</yt:videoId>')
-      ..writeln('    <title>${e.id}</title>')
-      ..writeln('    <link rel="alternate" href="https://www.youtube.com/watch?v=${e.id}"/>')
-      ..writeln('    <published>${e.published}</published>')
-      ..writeln('  </entry>');
-  }
-  buffer.writeln('</feed>');
-  return buffer.toString();
-}
-
 void main() {
   const chA = 'UCaaaaaaaaaaaaaaaaaaaaaa';
   const chB = 'UCbbbbbbbbbbbbbbbbbbbbbb';
@@ -50,7 +28,9 @@ void main() {
   const chD = 'UCdddddddddddddddddddddd';
 
   group('ChannelStatsStore.hideChannel & setPinnedChannels', () {
-    test('hides by channelId or name, persists, survives new watches, compacts pins, keeps in voice search', () async {
+    test(
+        'hides by channelId or name, persists, survives new watches, compacts pins, keeps in voice search',
+        () async {
       final tmpDir = await Directory.systemTemp.createTemp('myou_hide_');
       addTearDown(() => tmpDir.delete(recursive: true));
       final path = '${tmpDir.path}/stats.json';
@@ -74,7 +54,7 @@ void main() {
       final reloaded = ChannelStatsStore(storagePath: path, logger: (_) {});
       reloaded.load();
       reloaded.recordSubscribedChannels([
-        const ChannelSummary(channelId: chB, name: 'Beta', isSubscribed: true),
+        const WatchedChannelSummary(channelId: chB, name: 'Beta', isSubscribed: true),
       ], now: now.add(const Duration(minutes: 1)));
       reloaded.recordWatchHistory([
         _video('b2', 'Beta', chB),
@@ -113,7 +93,9 @@ void main() {
       expect(all.any((c) => c.channelId == pinnedPassive), isTrue);
     });
 
-    test('pinned channels stay at Tier 0 in exact manual order even over higher watchCount with NEW videos', () async {
+    test(
+        'pinned channels stay at Tier 0 in exact manual order even over higher watchCount with NEW videos',
+        () async {
       final tmpDir = await Directory.systemTemp.createTemp('myou_pin_');
       addTearDown(() => tmpDir.delete(recursive: true));
       final path = '${tmpDir.path}/stats.json';
@@ -141,6 +123,7 @@ void main() {
 
       final reloaded = ChannelStatsStore(storagePath: path, logger: (_) {});
       reloaded.load();
+      // recentUploads is intentionally ephemeral/unserialized, so re-record after reload.
       reloaded.recordRecentUploads(chA, [
         ChannelFeedVideo(videoId: 'a_new', publishedAt: now.subtract(const Duration(hours: 1))),
       ]);
@@ -167,7 +150,13 @@ void main() {
   });
 
   group('MyouProxyServer /api/channels/hide and /api/channels/order', () {
-    test('handles hide, order, RSS eligibility for pinned/hidden, and error status codes', () async {
+    Future<
+        ({
+          int port,
+          String base,
+          HttpClient client,
+          List<String> fetchedFeedIds,
+        })> startHideOrderServer() async {
       final now = DateTime.now().toUtc();
       final recentIso = now.subtract(const Duration(hours: 2)).toIso8601String();
       final tmpDir = await Directory.systemTemp.createTemp('myou_srv_ho_');
@@ -183,24 +172,29 @@ void main() {
           fetchedFeedIds.add(id);
           return (
             statusCode: 200,
-            body: _atomFeed([(id: 'vid_$id', published: recentIso)]),
+            body: atomFeedXml([(id: 'vid_$id', published: recentIso, href: null, title: null)]),
           );
         },
       );
 
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _NoopYtDlpRunner(),
-        channelStatsPath: '${tmpDir.path}/channel_stats.json',
-        voiceContextRefreshInterval: Duration.zero,
-        channelFeedChecker: checker,
-        historyFetcher: ({required int limit}) async => [
-          _video('a1', 'Alpha', chA),
-          _video('a2', 'Alpha', chA),
-          _video('b1', 'Beta', chB),
-          _video('c1', 'Gamma', chC),
-        ],
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+          channelStatsPath: '${tmpDir.path}/channel_stats.json',
+          voiceContextRefreshInterval: Duration.zero,
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner(),
+          channelFeedChecker: checker,
+          browse: MyouBrowseFetchers(
+              history: ({required int limit}) async => [
+                    _video('a1', 'Alpha', chA),
+                    _video('a2', 'Alpha', chA),
+                    _video('b1', 'Beta', chB),
+                    _video('c1', 'Gamma', chC),
+                  ]),
+        ),
       );
       await server.start();
       addTearDown(() async {
@@ -211,76 +205,124 @@ void main() {
       final client = HttpClient();
       addTearDown(() => client.close(force: true));
       final base = 'http://127.0.0.1:${server.boundHttpPort}';
+      return (
+        port: server.boundHttpPort,
+        base: base,
+        client: client,
+        fetchedFeedIds: fetchedFeedIds
+      );
+    }
 
-      Future<({int status, Map<String, dynamic> body})> postJson(String path, Object? payload) async {
-        final req = await client.postUrl(Uri.parse('$base$path'));
-        req.headers.contentType = ContentType.json;
-        req.add(utf8.encode(payload is String ? payload : jsonEncode(payload)));
-        final resp = await req.close();
-        final text = await utf8.decodeStream(resp);
-        return (status: resp.statusCode, body: jsonDecode(text) as Map<String, dynamic>);
-      }
-
-      // 405 on GET for both endpoints.
+    test('returns 405 on GET for hide and order endpoints', () async {
+      final ctx = await startHideOrderServer();
       for (final path in ['/api/channels/hide', '/api/channels/order']) {
-        final getReq = await client.getUrl(Uri.parse('$base$path'));
+        final getReq = await ctx.client.getUrl(Uri.parse('${ctx.base}$path'));
         final getResp = await getReq.close();
         expect(getResp.statusCode, HttpStatus.methodNotAllowed);
         await getResp.drain<void>();
       }
+    });
 
-      // Wait for initial voice context refresh to populate history.
-      final seedReq = await client.getUrl(Uri.parse('$base/api/channels'));
-      final seedResp = await seedReq.close();
-      expect(seedResp.statusCode, HttpStatus.ok);
-      await seedResp.drain<void>();
+    test('validates hide and order payloads with 400, 404, and 413', () async {
+      final ctx = await startHideOrderServer();
+      await getJson(ctx.port, '/api/channels', client: ctx.client);
 
-      // Validation errors.
-      expect((await postJson('/api/channels/hide', 'not-json')).status, HttpStatus.badRequest);
-      expect((await postJson('/api/channels/hide', '[]')).status, HttpStatus.badRequest);
-      expect((await postJson('/api/channels/hide', {'channelId': 123})).status, HttpStatus.badRequest);
-      expect((await postJson('/api/channels/hide', {'channelId': '', 'name': ''})).status, HttpStatus.badRequest);
-      expect((await postJson('/api/channels/hide', {'channelId': chD})).status, HttpStatus.notFound);
-      expect((await postJson('/api/channels/hide', {'channelId': chD, 'name': 'Alpha'})).status, HttpStatus.notFound);
-      expect((await postJson('/api/channels/order', {'pinnedChannelIds': 'bad'})).status, HttpStatus.badRequest);
-      expect((await postJson('/api/channels/order', {'pinnedChannelIds': [123]})).status, HttpStatus.badRequest);
+      Future<int> postStatus(String path, Object? body, {String? contentType}) async =>
+          (await requestJson(
+            'POST',
+            Uri.parse('${ctx.base}$path'),
+            body: body,
+            contentType: contentType,
+            client: ctx.client,
+          ))
+              .statusCode;
+
+      expect(await postStatus('/api/channels/hide', 'not-json', contentType: 'application/json'),
+          HttpStatus.badRequest);
+      expect(await postStatus('/api/channels/hide', '[]', contentType: 'application/json'),
+          HttpStatus.badRequest);
+      expect(await postStatus('/api/channels/hide', {'channelId': 123}), HttpStatus.badRequest);
+      expect(await postStatus('/api/channels/hide', {'channelId': '', 'name': ''}),
+          HttpStatus.badRequest);
+      expect(await postStatus('/api/channels/hide', {'channelId': chD}), HttpStatus.notFound);
+      expect(await postStatus('/api/channels/hide', {'channelId': chD, 'name': 'Alpha'}),
+          HttpStatus.notFound);
+      expect(await postStatus('/api/channels/order', {'pinnedChannelIds': 'bad'}),
+          HttpStatus.badRequest);
       expect(
-        (await postJson('/api/channels/order', {
-          'pinnedChannelIds': List.generate(101, (i) => 'UC$i'),
-        })).status,
+        await postStatus('/api/channels/order', {
+          'pinnedChannelIds': [123],
+        }),
         HttpStatus.badRequest,
       );
       expect(
-        (await postJson('/api/channels/hide', {'name': 'x' * 5000})).status,
+        await postStatus('/api/channels/order', {
+          'pinnedChannelIds': List.generate(101, (i) => 'UC$i'),
+        }),
+        HttpStatus.badRequest,
+      );
+      expect(
+        await postStatus('/api/channels/hide', {'name': 'x' * 5000}),
         HttpStatus.requestEntityTooLarge,
       );
+    });
 
-      // Pin chC (watchCount == 1, unsubscribed) and hide chA (watchCount == 2).
-      final orderRes = await postJson('/api/channels/order', {
-        'pinnedChannelIds': [chC],
-      });
-      expect(orderRes.status, HttpStatus.ok);
-      expect(orderRes.body['pinnedCount'], 1);
+    test('pins, hides, and checks RSS eligibility for pinned vs hidden channels', () async {
+      final ctx = await startHideOrderServer();
+      await getJson(ctx.port, '/api/channels', client: ctx.client);
 
-      final hideRes = await postJson('/api/channels/hide', {'channelId': chA, 'name': 'Alpha'});
-      expect(hideRes.status, HttpStatus.ok);
+      final orderRes = await requestJson(
+        'POST',
+        Uri.parse('${ctx.base}/api/channels/order'),
+        body: {
+          'pinnedChannelIds': [chC],
+        },
+        client: ctx.client,
+      );
+      expect(orderRes.statusCode, HttpStatus.ok);
+      expect(orderRes.json['pinnedCount'], 1);
 
-      fetchedFeedIds.clear();
-      final getReq = await client.getUrl(Uri.parse('$base/api/channels?refresh=1'));
-      final getResp = await getReq.close();
-      expect(getResp.statusCode, HttpStatus.ok);
-      final data = jsonDecode(await utf8.decodeStream(getResp)) as Map<String, dynamic>;
-      final channels = (data['channels'] as List).cast<Map<String, dynamic>>();
+      final hideRes = await requestJson(
+        'POST',
+        Uri.parse('${ctx.base}/api/channels/hide'),
+        body: {'channelId': chA, 'name': 'Alpha'},
+        client: ctx.client,
+      );
+      expect(hideRes.statusCode, HttpStatus.ok);
 
-      expect(data['total'], 2);
+      ctx.fetchedFeedIds.clear();
+      final getRes = await getJson(ctx.port, '/api/channels?refresh=1', client: ctx.client);
+      expect(getRes.statusCode, HttpStatus.ok);
+      final channels = (getRes.json['channels'] as List).cast<Map<String, dynamic>>();
+
+      expect(getRes.json['total'], 2);
       expect(channels.map((c) => c['channelId']).toList(), [chC, chB]);
       expect(channels[0]['isPinned'], isTrue);
       expect(channels[0]['hasNewVideos'], isTrue);
       expect(channels[1]['isPinned'], isFalse);
 
-      // RSS checked pinned chC even with watchCount == 1 and skipped hidden chA.
-      expect(fetchedFeedIds, contains(chC));
-      expect(fetchedFeedIds, isNot(contains(chA)));
+      expect(ctx.fetchedFeedIds, contains(chC));
+      expect(ctx.fetchedFeedIds, isNot(contains(chA)));
+    });
+
+    test('rejects cross-origin POST requests on hide and order routes', () async {
+      final ctx = await startHideOrderServer();
+      for (final entry in {
+        '/api/channels/hide': {'channelId': chA},
+        '/api/channels/order': {
+          'pinnedChannelIds': [chC],
+        },
+      }.entries) {
+        for (final origin in const ['https://evil.example', '']) {
+          final req = await ctx.client.postUrl(Uri.parse('${ctx.base}${entry.key}'));
+          req.headers.set('origin', origin);
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode(entry.value));
+          final resp = await req.close();
+          await resp.drain<void>();
+          expect(resp.statusCode, HttpStatus.forbidden, reason: '${entry.key} origin="$origin"');
+        }
+      }
     });
   });
 }

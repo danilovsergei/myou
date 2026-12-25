@@ -25,7 +25,8 @@ void main() {
       );
     });
 
-    test('selects arm64 APK for arm64 phone and tv APK for tv or 32-bit ABI, reading sidecar JSON', () async {
+    test('selects arm64 APK for arm64 phone and tv APK for tv or 32-bit ABI, reading sidecar JSON',
+        () async {
       await File('${tempDir.path}/myou-arm64.apk').writeAsBytes([1, 2, 3, 4]);
       await File('${tempDir.path}/.myou-arm64.apk.version.json').writeAsString(
         jsonEncode({
@@ -50,7 +51,7 @@ void main() {
       expect(catalog.hasAnyApk(), isTrue);
 
       final phone = catalog.selectLatest(
-        baseUrl: 'http://192.168.31.49:8090',
+        baseUrl: 'http://127.0.0.1:8090',
         target: 'phone',
         abi: 'arm64-v8a',
       )!;
@@ -58,10 +59,10 @@ void main() {
       expect(phone.buildNumber, 1797574800);
       expect(phone.gitCommit, '27f0ca8');
       expect(phone.sizeBytes, 4);
-      expect(phone.downloadUrl, 'http://192.168.31.49:8090/download/myou-arm64.apk');
+      expect(phone.downloadUrl, 'http://127.0.0.1:8090/download/myou-arm64.apk');
 
       final tv = catalog.selectLatest(
-        baseUrl: 'http://192.168.31.49:8090',
+        baseUrl: 'http://127.0.0.1:8090',
         target: 'tv',
         abi: 'arm64-v8a',
       )!;
@@ -70,7 +71,7 @@ void main() {
 
       // 32-bit phone must NOT be served arm64-only APK or IS_TV=true myou-tv.apk
       final arm32NoUniversal = catalog.selectLatest(
-        baseUrl: 'http://192.168.31.49:8090',
+        baseUrl: 'http://127.0.0.1:8090',
         target: 'phone',
         abi: 'armeabi-v7a',
       );
@@ -78,7 +79,7 @@ void main() {
 
       await File('${tempDir.path}/myou-universal.apk').writeAsBytes([10, 11]);
       final arm32Phone = catalog.selectLatest(
-        baseUrl: 'http://192.168.31.49:8090',
+        baseUrl: 'http://127.0.0.1:8090',
         target: 'phone',
         abi: 'armeabi-v7a',
       )!;

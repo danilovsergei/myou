@@ -10,11 +10,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  media_kit: ^1.2.6
 
 flutter:
   plugin:
     platforms:
       android:
-        package: com.example.native_surface_view
+        package: io.github.danilovsergei.myou.native_surface_view
         pluginClass: NativeSurfaceViewPlugin

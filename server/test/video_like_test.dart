@@ -1,37 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'package:myou_server/myou_proxy_server.dart';
-import 'package:myou_server/related_videos_fetcher.dart';
-import 'package:myou_server/ytdlp_runner.dart';
+import 'package:myou_server/innertube_auth.dart';
+import 'package:myou_server/innertube_client.dart';
+import 'package:myou_server/innertube_parsers.dart';
 import 'package:test/test.dart';
 
-class _NoopYtDlpRunner implements YtDlpRunner {
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async => const {};
-}
-
-class _FakeCookieProvider implements RefreshableYouTubeCookieProvider {
-  YouTubeCookieSnapshot? current;
-  YouTubeCookieSnapshot? refreshed;
-  int refreshCalls = 0;
-
-  _FakeCookieProvider({this.current, this.refreshed});
-
-  @override
-  Future<YouTubeCookieSnapshot?> getCookies() async => current;
-
-  @override
-  Future<YouTubeCookieSnapshot?> refreshCookies({YouTubeCookieSnapshot? staleSnapshot}) async {
-    refreshCalls++;
-    current = refreshed;
-    return refreshed;
-  }
-}
+import 'test_helpers/fake_cookie_provider.dart';
+import 'test_helpers/fake_ytdlp_runner.dart';
+import 'test_helpers/http_test_client.dart';
+import 'test_helpers/innertube_fixtures.dart';
 
 class _FakeVideoLikeRunner implements VideoLikeRunner {
   VideoLikeInfo nextInfo;
@@ -44,7 +25,7 @@ class _FakeVideoLikeRunner implements VideoLikeRunner {
   @override
   Future<VideoLikeInfo> fetchVideoLikeStatus(String videoId) async {
     final err = fetchError;
-    if (err != null) throw err;
+    if (err != null) throwTestError(err);
     return nextInfo;
   }
 
@@ -52,8 +33,8 @@ class _FakeVideoLikeRunner implements VideoLikeRunner {
   Future<void> setVideoLikeStatus(String videoId, String status) async {
     setCalls.add((videoId: videoId, status: status));
     final err = setError;
-    if (err != null) throw err;
-    nextInfo = nextInfo.copyWith(status: status);
+    if (err != null) throwTestError(err);
+    nextInfo = nextInfo.copyWith(status: VideoLikeStatus.fromApi(status));
   }
 }
 
@@ -88,16 +69,7 @@ Map<String, dynamic> _nextResponse({
   };
 
   return {
-    'responseContext': {
-      'serviceTrackingParams': [
-        {
-          'service': 'GFEEDBACK',
-          'params': [
-            {'key': 'logged_in', 'value': loggedIn},
-          ],
-        },
-      ],
-    },
+    ...loggedInResponseContext(loggedIn, service: 'GFEEDBACK'),
     'contents': {
       'twoColumnWatchNextResults': {
         'results': {
@@ -143,58 +115,59 @@ Map<String, dynamic> _nextResponse({
 }
 
 void main() {
-  group('InnertubeRelatedVideosFetcher.parseLikeInfoFromNextResponse', () {
+  group('InnertubeParsers.parseLikeInfoFromNextResponse', () {
     test('parses LIKE, DISLIKE, and INDIFFERENT with default and toggled counts', () {
-      final liked = InnertubeRelatedVideosFetcher.parseLikeInfoFromNextResponse(
+      final liked = InnertubeParsers.parseLikeInfoFromNextResponse(
         _nextResponse(likeStatus: 'LIKE', defaultTitle: '41', toggledTitle: '42'),
         videoId: 'vid123',
         authenticated: true,
       );
       expect(liked.videoId, 'vid123');
-      expect(liked.status, 'like');
+      expect(liked.status, VideoLikeStatus.like);
       expect(liked.likeCountText, '41');
       expect(liked.likedCountText, '42');
       expect(liked.authenticated, isTrue);
 
-      final disliked = InnertubeRelatedVideosFetcher.parseLikeInfoFromNextResponse(
+      final disliked = InnertubeParsers.parseLikeInfoFromNextResponse(
         _nextResponse(likeStatus: 'DISLIKE', defaultTitle: '19M', toggledTitle: '19M'),
         videoId: 'vid123',
         authenticated: true,
       );
-      expect(disliked.status, 'dislike');
+      expect(disliked.status, VideoLikeStatus.dislike);
 
-      final none = InnertubeRelatedVideosFetcher.parseLikeInfoFromNextResponse(
+      final none = InnertubeParsers.parseLikeInfoFromNextResponse(
         _nextResponse(likeStatus: 'INDIFFERENT', defaultTitle: 'Like', toggledTitle: 'Liked'),
         videoId: 'vid123',
         authenticated: false,
       );
-      expect(none.status, 'none');
+      expect(none.status, VideoLikeStatus.none);
       expect(none.likeCountText, '');
       expect(none.likedCountText, '');
       expect(none.authenticated, isFalse);
     });
 
     test('falls back to frameworkUpdates likeStatusEntity when inline entity is absent', () {
-      final info = InnertubeRelatedVideosFetcher.parseLikeInfoFromNextResponse(
-        _nextResponse(likeStatus: 'LIKE', defaultTitle: '99', toggledTitle: '100', inlineEntity: false),
+      final info = InnertubeParsers.parseLikeInfoFromNextResponse(
+        _nextResponse(
+            likeStatus: 'LIKE', defaultTitle: '99', toggledTitle: '100', inlineEntity: false),
         videoId: 'vid123',
         authenticated: true,
       );
-      expect(info.status, 'like');
+      expect(info.status, VideoLikeStatus.like);
       expect(info.likeCountText, '99');
       expect(info.likedCountText, '100');
     });
   });
 
-  group('InnertubeRelatedVideosFetcher fetchVideoLikeStatus & setVideoLikeStatus', () {
+  group('InnertubeClient fetchVideoLikeStatus & setVideoLikeStatus', () {
     test('caches authenticated /next result and updates cache after setVideoLikeStatus', () async {
       final requests = <({Uri uri, Map<String, String> headers, Map<String, dynamic> body})>[];
-      final cookies = _FakeCookieProvider(
+      final cookies = FakeRefreshableCookieProvider(
         current: YouTubeCookieSnapshot(cookieHeader: 'SID=ok', sapisid: 'sapi123'),
       );
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: cookies,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           requests.add((
             uri: uri,
             headers: headers,
@@ -203,7 +176,8 @@ void main() {
           if (uri.path.endsWith('/next')) {
             return (
               statusCode: 200,
-              body: jsonEncode(_nextResponse(likeStatus: 'INDIFFERENT', defaultTitle: '10', toggledTitle: '11')),
+              body: jsonEncode(
+                  _nextResponse(likeStatus: 'INDIFFERENT', defaultTitle: '10', toggledTitle: '11')),
             );
           }
           return (statusCode: 200, body: jsonEncode({'responseContext': {}}));
@@ -212,7 +186,7 @@ void main() {
       addTearDown(fetcher.close);
 
       final first = await fetcher.fetchVideoLikeStatus('vid12345');
-      expect(first.status, 'none');
+      expect(first.status, VideoLikeStatus.none);
       expect(first.likeCountText, '10');
       expect(first.likedCountText, '11');
       expect(first.authenticated, isTrue);
@@ -220,7 +194,7 @@ void main() {
 
       // Cached hit: does not POST /next again.
       final second = await fetcher.fetchVideoLikeStatus('vid12345');
-      expect(second.status, 'none');
+      expect(second.status, VideoLikeStatus.none);
       expect(requests.length, 1);
 
       // Set like -> dislike -> none.
@@ -229,15 +203,15 @@ void main() {
       expect(requests.last.headers['Cookie'], 'SID=ok');
       expect(requests.last.headers['Authorization'], startsWith('SAPISIDHASH '));
       expect(requests.last.body['target'], {'videoId': 'vid12345'});
-      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, 'like');
+      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, VideoLikeStatus.like);
 
       await fetcher.setVideoLikeStatus('vid12345', 'dislike');
       expect(requests.last.uri.path, '/youtubei/v1/like/dislike');
-      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, 'dislike');
+      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, VideoLikeStatus.dislike);
 
       await fetcher.setVideoLikeStatus('vid12345', 'none');
       expect(requests.last.uri.path, '/youtubei/v1/like/removelike');
-      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, 'none');
+      expect((await fetcher.fetchVideoLikeStatus('vid12345')).status, VideoLikeStatus.none);
 
       await expectLater(
         () => fetcher.setVideoLikeStatus('vid12345', 'bogus'),
@@ -247,13 +221,13 @@ void main() {
 
     test('refreshes cookies and retries once on HTTP 401/403 or logged_in=0', () async {
       var attempt = 0;
-      final cookies = _FakeCookieProvider(
+      final cookies = FakeRefreshableCookieProvider(
         current: YouTubeCookieSnapshot(cookieHeader: 'SID=stale', sapisid: 'old'),
         refreshed: YouTubeCookieSnapshot(cookieHeader: 'SID=fresh', sapisid: 'new'),
       );
-      final fetcher = InnertubeRelatedVideosFetcher(
+      final fetcher = InnertubeClient(
         cookieProvider: cookies,
-        transportOverride: (uri, headers, body) async {
+        transport: (uri, headers, body) async {
           attempt++;
           if (uri.path.endsWith('/next') && attempt == 1) {
             return (
@@ -266,7 +240,8 @@ void main() {
           }
           return (
             statusCode: 200,
-            body: jsonEncode(_nextResponse(loggedIn: '1', likeStatus: 'LIKE', defaultTitle: '5', toggledTitle: '6')),
+            body: jsonEncode(_nextResponse(
+                loggedIn: '1', likeStatus: 'LIKE', defaultTitle: '5', toggledTitle: '6')),
           );
         },
       );
@@ -275,7 +250,7 @@ void main() {
       final info = await fetcher.fetchVideoLikeStatus('vidRefresh');
       expect(cookies.refreshCalls, 1);
       expect(info.authenticated, isTrue);
-      expect(info.status, 'like');
+      expect(info.status, VideoLikeStatus.like);
 
       // Now simulate stale snapshot returning 403 on POST /like/like.
       cookies.current = YouTubeCookieSnapshot(cookieHeader: 'SID=stale', sapisid: 'old');
@@ -285,9 +260,9 @@ void main() {
     });
 
     test('throws StateError when cookies are missing on setVideoLikeStatus', () async {
-      final fetcher = InnertubeRelatedVideosFetcher(
-        cookieProvider: _FakeCookieProvider(current: null),
-        transportOverride: (_, __, ___) async => (statusCode: 200, body: '{}'),
+      final fetcher = InnertubeClient(
+        cookieProvider: FakeRefreshableCookieProvider(current: null),
+        transport: (_, __, ___) async => (statusCode: 200, body: '{}'),
       );
       addTearDown(fetcher.close);
 
@@ -299,91 +274,213 @@ void main() {
   });
 
   group('MyouProxyServer /api/video/<videoId>/like', () {
-    test('handles GET, POST, validation, 405, 413, 502, and 503', () async {
+    Future<({MyouProxyServer server, _FakeVideoLikeRunner runner, Uri uri})>
+        startLikeServer() async {
       final runner = _FakeVideoLikeRunner(
         nextInfo: const VideoLikeInfo(
           videoId: 'vidOk123',
-          status: 'none',
+          status: VideoLikeStatus.none,
           likeCountText: '1.2K',
           likedCountText: '1.2K',
           authenticated: true,
         ),
       );
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _NoopYtDlpRunner(),
-        videoLikeRunner: runner,
+      final server = MyouProxyServer.forTesting(
+        config: const MyouServerConfig(httpPort: 0, udpPort: 0),
+        deps: MyouServerDeps(runner: FakeYtDlpRunner(), videoLike: runner),
       );
       await server.start();
       addTearDown(server.stop);
+      return (
+        server: server,
+        runner: runner,
+        uri: Uri.parse('http://127.0.0.1:${server.boundHttpPort}/api/video/vidOk123/like'),
+      );
+    }
 
-      final client = HttpClient();
-      addTearDown(() => client.close(force: true));
-      final base = 'http://127.0.0.1:${server.boundHttpPort}';
+    test('GET and POST update like status and persist through runner', () async {
+      final ctx = await startLikeServer();
+      final getRes = await requestJson('GET', ctx.uri);
+      expect(getRes.statusCode, HttpStatus.ok);
+      expect(getRes.json['status'], 'none');
+      expect(getRes.json['likeCountText'], '1.2K');
+      expect(getRes.json['authenticated'], isTrue);
 
-      Future<({int status, Map<String, dynamic> body})> reqJson(
-        String method,
-        String path, {
-        Object? payload,
-      }) async {
-        final req = await client.openUrl(method, Uri.parse('$base$path'));
-        if (payload != null) {
-          req.headers.contentType = ContentType.json;
-          req.add(utf8.encode(payload is String ? payload : jsonEncode(payload)));
-        }
-        final resp = await req.close();
-        final text = await utf8.decodeStream(resp);
-        return (status: resp.statusCode, body: jsonDecode(text) as Map<String, dynamic>);
-      }
+      final postRes = await requestJson('POST', ctx.uri, body: {'status': 'like'});
+      expect(postRes.statusCode, HttpStatus.ok);
+      expect(postRes.json['status'], 'like');
+      expect(ctx.runner.setCalls.single, (videoId: 'vidOk123', status: 'like'));
+    });
 
-      // GET success.
-      final getRes = await reqJson('GET', '/api/video/vidOk123/like');
-      expect(getRes.status, HttpStatus.ok);
-      expect(getRes.body['status'], 'none');
-      expect(getRes.body['likeCountText'], '1.2K');
-      expect(getRes.body['authenticated'], isTrue);
+    test('validates inputs and maps StateError/HttpException to 503/502', () async {
+      final ctx = await startLikeServer();
+      final badIdUri =
+          Uri.parse('http://127.0.0.1:${ctx.server.boundHttpPort}/api/video/bad!id/like');
 
-      // POST success.
-      final postRes = await reqJson('POST', '/api/video/vidOk123/like', payload: {'status': 'like'});
-      expect(postRes.status, HttpStatus.ok);
-      expect(postRes.body['status'], 'like');
-      expect(runner.setCalls.single, (videoId: 'vidOk123', status: 'like'));
-
-      // Invalid videoId / method / payload / size.
-      expect((await reqJson('GET', '/api/video/bad!id/like')).status, HttpStatus.badRequest);
-      expect((await reqJson('DELETE', '/api/video/vidOk123/like')).status, HttpStatus.methodNotAllowed);
-      expect((await reqJson('POST', '/api/video/vidOk123/like', payload: 'not-json')).status, HttpStatus.badRequest);
-      expect((await reqJson('POST', '/api/video/vidOk123/like', payload: {'status': 'love'})).status, HttpStatus.badRequest);
+      expect((await requestJson('GET', badIdUri)).statusCode, HttpStatus.badRequest);
+      expect((await requestJson('DELETE', ctx.uri)).statusCode, HttpStatus.methodNotAllowed);
       expect(
-        (await reqJson('POST', '/api/video/vidOk123/like', payload: {'status': 'x' * 3000})).status,
+        (await requestJson('POST', ctx.uri, body: 'not-json', contentType: 'application/json'))
+            .statusCode,
+        HttpStatus.badRequest,
+      );
+      expect(
+        (await requestJson('POST', ctx.uri, body: {'status': 'love'})).statusCode,
+        HttpStatus.badRequest,
+      );
+      expect(
+        (await requestJson('POST', ctx.uri, body: {'status': 'x' * 3000})).statusCode,
         HttpStatus.requestEntityTooLarge,
       );
 
-      // Error mappings: StateError -> 503, HttpException -> 502.
-      runner.setError = StateError('missing cookies');
-      expect((await reqJson('POST', '/api/video/vidOk123/like', payload: {'status': 'dislike'})).status, HttpStatus.serviceUnavailable);
-      runner.setError = const HttpException('upstream 500');
-      expect((await reqJson('POST', '/api/video/vidOk123/like', payload: {'status': 'dislike'})).status, HttpStatus.badGateway);
-      runner.fetchError = const HttpException('upstream 500');
-      expect((await reqJson('GET', '/api/video/vidOk123/like')).status, HttpStatus.badGateway);
+      ctx.runner.setError = StateError('missing cookies');
+      expect(
+        (await requestJson('POST', ctx.uri, body: {'status': 'dislike'})).statusCode,
+        HttpStatus.serviceUnavailable,
+      );
+      ctx.runner.setError = const HttpException('upstream 500');
+      expect(
+        (await requestJson('POST', ctx.uri, body: {'status': 'dislike'})).statusCode,
+        HttpStatus.badGateway,
+      );
+      ctx.runner.fetchError = const HttpException('upstream 500');
+      expect((await requestJson('GET', ctx.uri)).statusCode, HttpStatus.badGateway);
     });
 
     test('returns 503 when videoLikeRunner is not configured', () async {
-      final server = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _NoopYtDlpRunner(),
+      final server = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner(),
+        ),
       );
       await server.start();
       addTearDown(server.stop);
 
-      final client = HttpClient();
-      addTearDown(() => client.close(force: true));
-      final req = await client.getUrl(Uri.parse('http://127.0.0.1:${server.boundHttpPort}/api/video/vidOk123/like'));
-      final resp = await req.close();
+      final resp = await getJson(server.boundHttpPort, '/api/video/vidOk123/like');
       expect(resp.statusCode, HttpStatus.serviceUnavailable);
-      await resp.drain<void>();
+    });
+  });
+
+  group('InnertubeClient /next race and mutation-gen eviction', () {
+    test(
+        'stale in-flight fetchRelatedVideos /next does not overwrite newer setVideoLikeStatus cache',
+        () async {
+      final slowNext = Completer<({int statusCode, String body})>();
+      final nextStarted = Completer<void>();
+      addTearDown(() {
+        if (!slowNext.isCompleted) slowNext.complete((statusCode: 200, body: '{}'));
+      });
+      var nextCall = 0;
+
+      final fetcher = InnertubeClient(
+        cookieProvider: FakeCookieProvider(
+          YouTubeCookieSnapshot(cookieHeader: 'SID=ok', sapisid: 'sapi123'),
+        ),
+        transport: (uri, headers, body) async {
+          if (uri.path.endsWith('/next')) {
+            nextCall++;
+            if (nextCall == 1) {
+              return (
+                statusCode: 200,
+                body: jsonEncode(
+                  _nextResponse(likeStatus: 'INDIFFERENT', defaultTitle: '50', toggledTitle: '50'),
+                ),
+              );
+            }
+            if (!nextStarted.isCompleted) nextStarted.complete();
+            return slowNext.future;
+          }
+          return (statusCode: 200, body: '');
+        },
+      );
+      addTearDown(fetcher.close);
+
+      final initial = await fetcher.fetchVideoLikeStatus('vidRace');
+      expect(initial.status, VideoLikeStatus.none);
+
+      final relatedFuture = fetcher.fetchRelatedVideos('vidRace');
+      await nextStarted.future;
+      await fetcher.setVideoLikeStatus('vidRace', 'like');
+      expect((await fetcher.fetchVideoLikeStatus('vidRace')).status, VideoLikeStatus.like);
+
+      slowNext.complete((
+        statusCode: 200,
+        body: jsonEncode(
+          _nextResponse(likeStatus: 'INDIFFERENT', defaultTitle: '50', toggledTitle: '50'),
+        ),
+      ));
+      await relatedFuture;
+
+      expect((await fetcher.fetchVideoLikeStatus('vidRace')).status, VideoLikeStatus.like);
+    });
+
+    test(
+        'mutation-gen eviction rejects stale in-flight /next and preserves caching for fresh videos',
+        () async {
+      final slowNext = Completer<({int statusCode, String body})>();
+      final nextStarted = Completer<void>();
+      addTearDown(() {
+        if (!slowNext.isCompleted) slowNext.complete((statusCode: 200, body: '{}'));
+      });
+      final authNextCallsByVideo = <String, int>{};
+
+      final fetcher = InnertubeClient(
+        cookieProvider: FakeCookieProvider(
+          YouTubeCookieSnapshot(cookieHeader: 'SID=ok', sapisid: 'sapi123'),
+        ),
+        transport: (uri, headers, body) async {
+          if (uri.path.endsWith('/next')) {
+            final decoded = jsonDecode(body) as Map<String, dynamic>;
+            final vid = decoded['videoId'] as String;
+            final isAuthed = headers['Cookie'] != null;
+            if (isAuthed) {
+              authNextCallsByVideo[vid] = (authNextCallsByVideo[vid] ?? 0) + 1;
+              if (vid == 'vidAba' && authNextCallsByVideo[vid] == 1) {
+                if (!nextStarted.isCompleted) nextStarted.complete();
+                return slowNext.future;
+              }
+            }
+            return (
+              statusCode: 200,
+              body: jsonEncode(
+                _nextResponse(likeStatus: 'DISLIKE', defaultTitle: '10', toggledTitle: '10'),
+              ),
+            );
+          }
+          return (statusCode: 200, body: '');
+        },
+      );
+      addTearDown(fetcher.close);
+
+      // Start in-flight /next at readSeq=0 returning stale LIKE.
+      final staleFuture = fetcher.fetchRelatedVideos('vidAba');
+      await nextStarted.future;
+      await fetcher.setVideoLikeStatus('vidAba', 'dislike');
+      // Drive >256 distinct mutations so vidAba is evicted from _likeMutationGen and floor advances.
+      for (var i = 0; i < 260; i++) {
+        await fetcher.setVideoLikeStatus('vidFlood$i', 'like');
+      }
+
+      slowNext.complete((
+        statusCode: 200,
+        body: jsonEncode(
+          _nextResponse(likeStatus: 'LIKE', defaultTitle: '10', toggledTitle: '10'),
+        ),
+      ));
+      await staleFuture;
+
+      final after = await fetcher.fetchVideoLikeStatus('vidAba');
+      expect(after.status, VideoLikeStatus.dislike);
+      expect(authNextCallsByVideo['vidAba'], 2);
+
+      // Unmutated videos fetched after floor advancement must still cache normally.
+      await fetcher.fetchVideoLikeStatus('vidFreshAfterEviction');
+      await fetcher.fetchVideoLikeStatus('vidFreshAfterEviction');
+      expect(authNextCallsByVideo['vidFreshAfterEviction'], 1);
     });
   });
 }

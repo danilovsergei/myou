@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 
 @immutable
 class LocalWatchProgress {
@@ -73,6 +73,8 @@ class WatchProgressStore extends ChangeNotifier {
 
     if (prev == null && _entries.length >= maxEntries) {
       _entries.remove(_entries.keys.first);
+    } else if (prev != null) {
+      _entries.remove(videoId);
     }
     _entries[videoId] = next;
 
@@ -83,14 +85,13 @@ class WatchProgressStore extends ChangeNotifier {
     }
   }
 
-  /// Drops local overrides at least [minAge] old for videos returned by an explicit
-  /// server refresh, letting newer cross-device server progress win once sync lag passes.
-  void reconcileWithServer(
-    Iterable<RecommendedVideo> serverVideos, {
-    Duration minAge = const Duration(minutes: 2),
-  }) {
+  static const Duration _serverReconcileMinAge = Duration(minutes: 2);
+
+  /// Drops local overrides at least [_serverReconcileMinAge] old for videos returned by an
+  /// explicit server refresh, letting newer cross-device server progress win once sync lag passes.
+  void reconcileWithServer(Iterable<RecommendedVideo> serverVideos) {
     if (_disposed || _entries.isEmpty) return;
-    final cutoff = _clock().subtract(minAge);
+    final cutoff = _clock().subtract(_serverReconcileMinAge);
     var changed = false;
     for (final video in serverVideos) {
       final entry = _entries[video.id];

@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'http_client_utils.dart';
+import 'myou_server_config.dart';
+import 'python_process.dart' as py;
 import 'ytdlp_runner.dart';
 
 /// Allowed lifecycle event names for `POST /api/watch-progress/<videoId>`.
@@ -53,9 +56,8 @@ class WatchProgressUpdate {
 
     final positionSec = _readNonNegativeDouble(json, 'positionSec', defaultValue: 0);
     final durationSec = _readNonNegativeDouble(json, 'durationSec', defaultValue: 0);
-    final st = json.containsKey('st') && json['st'] != null
-        ? _readNonNegativeDouble(json, 'st')
-        : 0.0;
+    final st =
+        json.containsKey('st') && json['st'] != null ? _readNonNegativeDouble(json, 'st') : 0.0;
     final et = json.containsKey('et') && json['et'] != null
         ? _readNonNegativeDouble(json, 'et')
         : positionSec;
@@ -221,92 +223,40 @@ print(json.dumps({
 ''';
 
   final String browser;
-  final String? ytdlpOverride;
-  final String? pythonOverride;
-  final ProcessRunnerFn? processRunnerOverride;
+  final String? ytdlpPath;
+  final String? pythonPath;
+  final ProcessRunnerFn? processRunner;
   final Duration timeout;
   final void Function(String)? logger;
 
   ProcessWatchSessionExtractor({
     this.browser = 'chrome',
-    this.ytdlpOverride,
-    this.pythonOverride,
-    this.processRunnerOverride,
+    this.ytdlpPath,
+    this.pythonPath,
+    this.processRunner,
     this.timeout = const Duration(seconds: 30),
     this.logger,
   });
 
   String? _resolveYtDlpPath() {
-    return ProcessYtDlpRunner.resolveDefaultYtDlpPath(override: ytdlpOverride);
+    return ProcessYtDlpRunner.resolveDefaultYtDlpPath(customPath: ytdlpPath);
   }
 
-  /// Resolves the Python interpreter matching yt-dlp's `#!` shebang, falling back to `python3`.
-  static String resolvePythonExecutable({String? pythonOverride, String? ytdlpPath}) {
-    if (pythonOverride != null && pythonOverride.isNotEmpty) {
-      return pythonOverride;
-    }
-    if (ytdlpPath != null && ytdlpPath.isNotEmpty) {
-      final file = File(ytdlpPath);
-      if (file.existsSync()) {
-        try {
-          final handle = file.openSync();
-          final List<int> headerBytes;
-          try {
-            headerBytes = handle.readSync(128);
-          } finally {
-            handle.closeSync();
-          }
-          if (headerBytes.length >= 2 && headerBytes[0] == 0x23 && headerBytes[1] == 0x21) {
-            final header = utf8.decode(headerBytes, allowMalformed: true);
-            final firstLine = const LineSplitter().convert(header).first.substring(2).trim();
-            final parts = firstLine.split(RegExp(r'\s+'));
-            if (parts.isNotEmpty && parts[0].toLowerCase().contains('python')) {
-              return parts[0];
-            }
-            if (parts.length > 1 &&
-                (parts[0].endsWith('/env') || parts[0] == 'env') &&
-                parts[1].toLowerCase().contains('python')) {
-              return parts[1];
-            }
-          }
-        } catch (e) {
-          stderr.writeln('[WATCH_PROGRESS] Failed to inspect shebang in $ytdlpPath: $e');
-        }
-      }
-    }
-    return 'python3';
-  }
-
-  Future<ProcessResult> _runPython(String exe, List<String> args) async {
-    if (processRunnerOverride != null) {
-      return processRunnerOverride!(exe, args);
-    }
-    final process = await Process.start(exe, args);
-    final stdoutFuture = process.stdout.transform(utf8.decoder).join();
-    final stderrFuture = process.stderr.transform(utf8.decoder).join();
-    try {
-      final exitCode = await process.exitCode.timeout(timeout);
-      final stdoutText = await stdoutFuture;
-      final stderrText = await stderrFuture;
-      return ProcessResult(process.pid, exitCode, stdoutText, stderrText);
-    } on TimeoutException {
-      process.kill(ProcessSignal.sigkill);
-      await Future.wait([
-        stdoutFuture.catchError((_) => ''),
-        stderrFuture.catchError((_) => ''),
-      ]);
-      return ProcessResult(process.pid, -1, '', 'timed out after ${timeout.inSeconds}s');
-    }
-  }
+  Future<ProcessResult> _runPython(String exe, List<String> args) => py.runProcessWithTimeout(
+        exe,
+        args,
+        timeout: timeout,
+        override: processRunner,
+      );
 
   @override
   Future<YouTubeWatchSession?> extractWatchSession(String videoId) async {
-    final ytdlpPath = _resolveYtDlpPath();
-    final exe = resolvePythonExecutable(
-      pythonOverride: pythonOverride,
-      ytdlpPath: ytdlpPath,
+    final resolvedYtDlp = _resolveYtDlpPath();
+    final exe = py.resolvePythonExecutable(
+      pythonPath: pythonPath,
+      ytdlpPath: resolvedYtDlp,
     );
-    final args = ['-c', extractorScript, browser, videoId, ytdlpPath ?? ''];
+    final args = ['-c', extractorScript, browser, videoId, resolvedYtDlp ?? ''];
     final ProcessResult result;
     try {
       result = await _runPython(exe, args);
@@ -315,9 +265,7 @@ print(json.dumps({
       return null;
     }
     if (result.exitCode != 0) {
-      final err = (result.stderr as String? ?? '').trim();
-      final shortErr = err.length > 240 ? '${err.substring(0, 240)}...' : err;
-      logger?.call('[WATCH] Session extract failed for $videoId (exitCode=${result.exitCode}: $shortErr)');
+      logger?.call('[WATCH] Session extract failed for $videoId (exitCode=${result.exitCode})');
       return null;
     }
 
@@ -334,9 +282,8 @@ print(json.dumps({
       final userAgent = (decoded['userAgent'] ?? '').toString();
       final cpn = (decoded['cpn'] ?? '').toString();
       final lengthRaw = decoded['lengthSec'];
-      final lengthSec = (lengthRaw is num && lengthRaw.isFinite && lengthRaw > 0)
-          ? lengthRaw.toDouble()
-          : 0.0;
+      final lengthSec =
+          (lengthRaw is num && lengthRaw.isFinite && lengthRaw > 0) ? lengthRaw.toDouble() : 0.0;
 
       if (playbackUrl.isEmpty && watchtimeUrl.isEmpty) {
         logger?.call('[WATCH] No playbackTracking URLs found for $videoId');
@@ -359,39 +306,58 @@ print(json.dumps({
   }
 }
 
-/// Manages stateless in-memory YouTube watch-progress sessions and sends
-/// lightweight authenticated GET pings to `s.youtube.com/api/stats/*`.
 class WatchProgressReporter {
-  static const String _defaultUserAgent =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-
   final WatchSessionExtractor extractor;
-  final WatchPingTransport? _pingTransportOverride;
-  final HttpClient? _ownedHttpClient;
-  final void Function()? onReported;
+  final WatchPingTransport? _pingTransport;
+  final HttpClient? _httpClient;
+  final bool _ownsHttpClient;
+  var _closed = false;
+  void Function()? _onReported;
   final void Function(String)? logger;
   final Duration sessionTtl;
   final int maxSessions;
+  final int maxConcurrentExtractions;
 
   final Map<String, YouTubeWatchSession> _sessions = {};
   final Map<String, Future<void>> _sessionQueues = {};
+  int _activeExtractions = 0;
+  final List<Completer<void>> _extractionWaiters = [];
 
   WatchProgressReporter({
     required this.extractor,
     WatchPingTransport? pingTransport,
     HttpClient? httpClient,
-    this.onReported,
+    void Function()? onReported,
     this.logger,
     this.sessionTtl = const Duration(hours: 3),
     this.maxSessions = 64,
-  })  : _pingTransportOverride = pingTransport,
-        _ownedHttpClient = pingTransport == null
+    this.maxConcurrentExtractions = 3,
+  })  : _onReported = onReported,
+        _pingTransport = pingTransport,
+        _ownsHttpClient = pingTransport == null && httpClient == null,
+        _httpClient = pingTransport == null
             ? (httpClient ?? (HttpClient()..connectionTimeout = const Duration(seconds: 10)))
-            : null;
+            : null {
+    if (maxSessions <= 0) {
+      throw ArgumentError.value(maxSessions, 'maxSessions', 'must be positive');
+    }
+    if (maxConcurrentExtractions <= 0) {
+      throw ArgumentError.value(
+        maxConcurrentExtractions,
+        'maxConcurrentExtractions',
+        'must be positive',
+      );
+    }
+  }
+
+  /// Registers a callback invoked after a successful upstream ping if none was set at construction.
+  void setOnReportedIfUnset(void Function() callback) {
+    _onReported ??= callback;
+  }
 
   /// Only permits HTTPS (default port 443) requests to `youtube.com` or its subdomains before attaching cookies.
   static bool isAllowedTrackingUri(Uri uri) {
-    if (uri.scheme != 'https' || uri.host.isEmpty) return false;
+    if (uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
     if (uri.hasPort && uri.port != 443) return false;
     final host = uri.host.toLowerCase();
     return host == 'youtube.com' || host.endsWith('.youtube.com');
@@ -445,12 +411,37 @@ class WatchProgressReporter {
     return base.replace(queryParameters: params);
   }
 
+  Future<T> _withExtractionSlot<T>(Future<T> Function() action) async {
+    if (_activeExtractions >= maxConcurrentExtractions || _extractionWaiters.isNotEmpty) {
+      final waiter = Completer<void>();
+      _extractionWaiters.add(waiter);
+      await waiter.future;
+    } else {
+      _activeExtractions++;
+    }
+    try {
+      return await action();
+    } finally {
+      if (_extractionWaiters.isNotEmpty) {
+        _extractionWaiters.removeAt(0).complete();
+      } else if (_activeExtractions > 0) {
+        _activeExtractions--;
+      }
+    }
+  }
+
   Future<void> handleUpdate(WatchProgressUpdate update) {
+    if (_closed) return Future<void>.value();
     final key = '${update.videoId}:${update.sessionId}';
+    final maxQueues = maxSessions * 2;
+    if (!_sessionQueues.containsKey(key) && _sessionQueues.length >= maxQueues) {
+      logger?.call('[WATCH] Dropping update for $key: session queue saturated ($maxQueues)');
+      return Future<void>.value();
+    }
     final previous = _sessionQueues[key] ?? Future<void>.value();
     late final Future<void> current;
     current = previous.then((_) => _processUpdate(key, update)).catchError((Object e) {
-      logger?.call('[WATCH] Unhandled error for $key: $e');
+      logger?.call('[WATCH] Unhandled error for $key: ${formatSafeUpstreamError(e)}');
     }).whenComplete(() {
       if (identical(_sessionQueues[key], current)) {
         _sessionQueues.remove(key);
@@ -461,6 +452,7 @@ class WatchProgressReporter {
   }
 
   Future<void> _processUpdate(String key, WatchProgressUpdate update) async {
+    if (_closed) return;
     _pruneSessions();
 
     final isExit = update.event == WatchProgressEvent.exit;
@@ -473,8 +465,9 @@ class WatchProgressReporter {
 
     var session = _sessions[key];
     if (session == null) {
-      session = await extractor.extractWatchSession(update.videoId);
-      if (session == null) {
+      session = await _withExtractionSlot(
+          () => _closed ? Future.value(null) : extractor.extractWatchSession(update.videoId));
+      if (session == null || _closed) {
         return;
       }
       session.lastUsedAt = DateTime.now();
@@ -486,7 +479,7 @@ class WatchProgressReporter {
 
     final headers = <String, String>{
       if (session.cookieHeader.isNotEmpty) 'Cookie': session.cookieHeader,
-      'User-Agent': session.userAgent.isNotEmpty ? session.userAgent : _defaultUserAgent,
+      'User-Agent': session.userAgent.isNotEmpty ? session.userAgent : kDesktopUserAgent,
       'Referer': 'https://www.youtube.com/',
     };
 
@@ -512,6 +505,8 @@ class WatchProgressReporter {
         }
       }
 
+      if (_closed) return;
+
       final shouldSkipWatchtime = isExit && update.et <= update.st;
       if (!shouldSkipWatchtime) {
         final watchtimeUri = buildWatchtimePingUri(session, update);
@@ -535,8 +530,8 @@ class WatchProgressReporter {
         }
       }
 
-      if (anySuccess) {
-        onReported?.call();
+      if (anySuccess && !_closed) {
+        _onReported?.call();
       }
     } finally {
       if (isEnded || isExit) {
@@ -546,16 +541,23 @@ class WatchProgressReporter {
   }
 
   Future<int> _sendPing(Uri uri, Map<String, String> headers) async {
-    final transport = _pingTransportOverride;
+    final transport = _pingTransport;
     if (transport != null) {
       return transport(uri, headers);
     }
-    final client = _ownedHttpClient!;
-    final req = await client.getUrl(uri);
-    req.followRedirects = false;
-    headers.forEach(req.headers.set);
-    final resp = await req.close().timeout(const Duration(seconds: 10));
-    await resp.drain<void>().timeout(const Duration(seconds: 5));
+    final client = _httpClient!;
+    final resp = await sendHttpRequestWithTimeout(
+      client,
+      'GET',
+      uri,
+      timeout: const Duration(seconds: 10),
+      timeoutMessage: 'Watch progress ping timed out',
+      configure: (req) {
+        req.followRedirects = false;
+        headers.forEach(req.headers.set);
+      },
+    );
+    await cancelHttpResponse(resp);
     return resp.statusCode;
   }
 
@@ -580,7 +582,14 @@ class WatchProgressReporter {
   }
 
   void close() {
-    _ownedHttpClient?.close(force: true);
+    _closed = true;
+    while (_extractionWaiters.isNotEmpty) {
+      final waiter = _extractionWaiters.removeAt(0);
+      if (!waiter.isCompleted) waiter.complete();
+    }
+    if (_ownsHttpClient) {
+      _httpClient?.close(force: true);
+    }
     _sessions.clear();
   }
 }

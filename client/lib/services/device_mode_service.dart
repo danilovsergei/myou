@@ -2,41 +2,38 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'log_service.dart';
+
 enum NetworkTransport { wifi, cellular }
 
-class DeviceModeService {
-  static const MethodChannel _channel = MethodChannel('myou/device');
+const MethodChannel _deviceChannel = MethodChannel('myou/device');
 
-  static Future<bool> detectIsTv({
-    bool? isTvBuildFlagOverride,
-    bool? isAndroidOverride,
-  }) async {
-    const compileTimeTv = bool.fromEnvironment('IS_TV');
-    if (isTvBuildFlagOverride ?? compileTimeTv) return true;
-    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
-    if (!isAndroid) return false;
+Future<bool> detectIsTv({bool? isAndroid}) async {
+  const compileTimeTv = bool.fromEnvironment('IS_TV');
+  if (compileTimeTv) return true;
+  final onAndroid = isAndroid ?? (!kIsWeb && Platform.isAndroid);
+  if (!onAndroid) return false;
 
-    try {
-      final res = await _channel.invokeMethod<bool>('isTv');
-      return res ?? false;
-    } catch (_) {
-      return false;
-    }
+  try {
+    final res = await _deviceChannel.invokeMethod<bool>('isTv');
+    return res ?? false;
+  } catch (e) {
+    LogService.instance.log('[DEVICE] detectIsTv channel call failed: $e');
+    return false;
   }
+}
 
-  /// Returns `NetworkTransport.cellular` when the device's active or underlying
-  /// VPN transport is mobile data, otherwise `NetworkTransport.wifi`.
-  static Future<NetworkTransport> detectNetworkTransport({
-    bool? isAndroidOverride,
-  }) async {
-    final isAndroid = isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
-    if (!isAndroid) return NetworkTransport.wifi;
+/// Returns `NetworkTransport.cellular` when the device's active or underlying
+/// VPN transport is mobile data, otherwise `NetworkTransport.wifi`.
+Future<NetworkTransport> detectNetworkTransport({bool? isAndroid}) async {
+  final onAndroid = isAndroid ?? (!kIsWeb && Platform.isAndroid);
+  if (!onAndroid) return NetworkTransport.wifi;
 
-    try {
-      final raw = await _channel.invokeMethod<String>('getNetworkType');
-      return raw == 'cellular' ? NetworkTransport.cellular : NetworkTransport.wifi;
-    } catch (_) {
-      return NetworkTransport.wifi;
-    }
+  try {
+    final raw = await _deviceChannel.invokeMethod<String>('getNetworkType');
+    return raw == 'cellular' ? NetworkTransport.cellular : NetworkTransport.wifi;
+  } catch (e) {
+    LogService.instance.log('[DEVICE] detectNetworkTransport channel call failed: $e');
+    return NetworkTransport.wifi;
   }
 }

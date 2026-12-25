@@ -1,15 +1,11 @@
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 
 class ParsedYouTubeLink {
   final String videoId;
   final String originalUrl;
   final Duration? startAt;
 
-  const ParsedYouTubeLink({
-    required this.videoId,
-    required this.originalUrl,
-    this.startAt,
-  });
+  const ParsedYouTubeLink({required this.videoId, required this.originalUrl, this.startAt});
 
   RecommendedVideo toPlaceholderVideo() {
     return RecommendedVideo(
@@ -39,10 +35,7 @@ class ParsedYouTubePlaylistLink {
   final String playlistId;
   final String originalUrl;
 
-  const ParsedYouTubePlaylistLink({
-    required this.playlistId,
-    required this.originalUrl,
-  });
+  const ParsedYouTubePlaylistLink({required this.playlistId, required this.originalUrl});
 }
 
 class YouTubeLinkParser {
@@ -57,10 +50,7 @@ class YouTubeLinkParser {
     r'^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$',
     caseSensitive: false,
   );
-  static final RegExp _fragmentTimePattern = RegExp(
-    r'(?:^|&)t=([^&]+)',
-    caseSensitive: false,
-  );
+  static final RegExp _fragmentTimePattern = RegExp(r'(?:^|&)t=([^&]+)', caseSensitive: false);
 
   static const Set<String> _allowedHosts = {
     'youtube.com',
@@ -173,10 +163,7 @@ class YouTubeLinkParser {
       if (entry.uri.path != '/playlist' && entry.uri.path != '/playlist/') continue;
       final listId = entry.uri.queryParameters['list']?.trim() ?? '';
       if (!_playlistIdPattern.hasMatch(listId)) continue;
-      return ParsedYouTubePlaylistLink(
-        playlistId: listId,
-        originalUrl: entry.cleanedUrl,
-      );
+      return ParsedYouTubePlaylistLink(playlistId: listId, originalUrl: entry.cleanedUrl);
     }
     return null;
   }

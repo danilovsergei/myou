@@ -12,10 +12,7 @@ class VoiceInputResult {
   final String text;
   final bool cancelled;
 
-  const VoiceInputResult({
-    required this.text,
-    this.cancelled = false,
-  });
+  const VoiceInputResult({required this.text, this.cancelled = false});
 }
 
 class VoiceInputException implements Exception {
@@ -67,8 +64,8 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
       await _channel.invokeMethod<void>('setVoiceKeyEnabled', {'enabled': enabled});
     } on MissingPluginException {
       // Ignored on non-Android platforms or tests without a native handler.
-    } on PlatformException {
-      // Best-effort key forwarding toggle.
+    } on PlatformException catch (e) {
+      LogService.instance.log('[VOICE] setVoiceKeyEnabled($enabled) failed: ${e.code}');
     }
   }
 
@@ -107,7 +104,8 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
         }
         break;
       case 'onRecordingError':
-        final map = call.arguments as Map<dynamic, dynamic>?;
+        final rawArgs = call.arguments;
+        final map = rawArgs is Map ? rawArgs : null;
         final code = map?['code']?.toString() ?? 'AUDIO_RECORD_FAILED';
         final message = map?['message']?.toString() ?? 'Recording error';
         onRecordingError?.call(code, message);
@@ -138,8 +136,8 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
       await _channel.invokeMethod<void>('cancelRecording');
     } on MissingPluginException {
       // Ignored on non-Android platforms or tests without a native handler.
-    } on PlatformException {
-      // Best-effort cancellation.
+    } on PlatformException catch (e) {
+      LogService.instance.log('[VOICE] cancelRecording failed: ${e.code}');
     }
   }
 
@@ -156,9 +154,9 @@ class MethodChannelVoicePlatformBridge implements VoicePlatformBridge, VoiceKeyP
     if (_activeStack.isEmpty) {
       _handlerInstalled = false;
       _channel.setMethodCallHandler(null);
-      unawaited(_sendVoiceKeyEnabled(false));
+      unawaited(_sendVoiceKeyEnabled(false).catchError((_) {}));
     } else {
-      unawaited(_sendVoiceKeyEnabled(_activeStack.last._wantsVoiceKey));
+      unawaited(_sendVoiceKeyEnabled(_activeStack.last._wantsVoiceKey).catchError((_) {}));
     }
   }
 }
@@ -178,13 +176,12 @@ class VoiceInputService extends ChangeNotifier {
   VoiceInputState _state = VoiceInputState.idle;
   double _level = 0.0;
   int _sessionId = 0;
+  bool _awaitingStart = false;
   bool _disposed = false;
   Completer<VoiceInputResult>? _activeCompleter;
 
-  VoiceInputService({
-    required this.proxyClient,
-    VoicePlatformBridge? bridge,
-  }) : _bridge = bridge ?? MethodChannelVoicePlatformBridge() {
+  VoiceInputService({required this.proxyClient, VoicePlatformBridge? bridge})
+    : _bridge = bridge ?? MethodChannelVoicePlatformBridge() {
     _bridge.onLevel = _handleLevel;
     _bridge.onRecordingComplete = _handleRecordingComplete;
     _bridge.onRecordingError = _handleRecordingError;
@@ -192,13 +189,12 @@ class VoiceInputService extends ChangeNotifier {
 
   VoiceInputState get state => _state;
   double get level => _level;
+  bool get isAwaitingStart => _awaitingStart;
 
   void setVoiceKeyCallback(VoidCallback? callback) {
-    final bridge = _bridge;
-    if (bridge is VoiceKeyPlatformBridge) {
-      final keyBridge = bridge as VoiceKeyPlatformBridge;
+    if (_bridge case final VoiceKeyPlatformBridge keyBridge) {
       keyBridge.onVoiceKeyPressed = callback;
-      unawaited(keyBridge.setVoiceKeyEnabled(callback != null));
+      unawaited(keyBridge.setVoiceKeyEnabled(callback != null).catchError((_) {}));
     }
   }
 
@@ -240,6 +236,7 @@ class VoiceInputService extends ChangeNotifier {
     }
 
     _setState(VoiceInputState.listening, level: 0.0);
+    _awaitingStart = true;
     try {
       await _bridge.startRecording();
     } on MissingPluginException catch (e) {
@@ -254,6 +251,11 @@ class VoiceInputService extends ChangeNotifier {
       );
     } on PlatformException catch (e) {
       if (sessionId != _sessionId) return completer.future;
+      if (e.code == 'CANCELLED') {
+        LogService.instance.log('[VOICE] Native recording cancelled');
+        _completeResult(sessionId, const VoiceInputResult(text: '', cancelled: true));
+        return completer.future;
+      }
       LogService.instance.log('[VOICE] Native recording failed (${e.code}: ${e.message})');
       _completeError(
         sessionId,
@@ -272,6 +274,8 @@ class VoiceInputService extends ChangeNotifier {
         sessionId,
         VoiceInputException('AUDIO_RECORD_FAILED', 'Failed to start recording: $e'),
       );
+    } finally {
+      if (sessionId == _sessionId) _awaitingStart = false;
     }
 
     return completer.future;
@@ -279,15 +283,23 @@ class VoiceInputService extends ChangeNotifier {
 
   Future<void> stopListening() async {
     if (_disposed || _state != VoiceInputState.listening) return;
+    final sessionId = _sessionId;
     try {
       await _bridge.stopRecording();
     } catch (e) {
       LogService.instance.log('[VOICE] stopRecording error: $e');
+      if (!_disposed && sessionId == _sessionId && _state == VoiceInputState.listening) {
+        _completeError(
+          sessionId,
+          VoiceInputException('AUDIO_STOP_FAILED', 'Failed to stop recording: $e'),
+        );
+      }
     }
   }
 
   Future<void> cancel() async {
     final sessionId = ++_sessionId;
+    _awaitingStart = false;
     final pending = _activeCompleter;
     _activeCompleter = null;
     if (pending != null && !pending.isCompleted) {
@@ -319,6 +331,11 @@ class VoiceInputService extends ChangeNotifier {
     if (_disposed || _activeCompleter == null || _activeCompleter!.isCompleted) return;
     if (_state != VoiceInputState.listening) return;
 
+    if (code == 'CANCELLED') {
+      LogService.instance.log('[VOICE] Recording cancelled ($message)');
+      _completeResult(sessionId, const VoiceInputResult(text: '', cancelled: true));
+      return;
+    }
     LogService.instance.log('[VOICE] Recording error ($code: $message)');
     _completeError(sessionId, VoiceInputException(code, message));
   }
@@ -340,7 +357,10 @@ class VoiceInputService extends ChangeNotifier {
         return;
       }
       LogService.instance.log('[VOICE] Gemini transcription failed: $e');
-      _completeError(sessionId, VoiceInputException('TRANSCRIBE_FAILED', 'Voice search failed: $e'));
+      _completeError(
+        sessionId,
+        VoiceInputException('TRANSCRIBE_FAILED', 'Voice search failed: $e'),
+      );
     }
   }
 
@@ -368,6 +388,7 @@ class VoiceInputService extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _awaitingStart = false;
     ++_sessionId;
     final pending = _activeCompleter;
     _activeCompleter = null;
@@ -375,15 +396,17 @@ class VoiceInputService extends ChangeNotifier {
       pending.complete(const VoiceInputResult(text: '', cancelled: true));
     }
     try {
-      unawaited(_bridge.cancelRecording());
+      unawaited(
+        _bridge.cancelRecording().catchError((_) {
+          // Recorder may already be stopped when service disposes.
+        }),
+      );
     } catch (_) {
-      // Best-effort cancellation during dispose().
+      // Recorder channel may throw synchronously during service teardown.
     }
-    final bridge = _bridge;
-    if (bridge is VoiceKeyPlatformBridge) {
-      final keyBridge = bridge as VoiceKeyPlatformBridge;
-      keyBridge.onVoiceKeyPressed = null;
-      unawaited(keyBridge.setVoiceKeyEnabled(false));
+    switch (_bridge) {
+      case final VoiceKeyPlatformBridge keyBridge:
+        keyBridge.onVoiceKeyPressed = null;
     }
     _bridge.dispose();
     super.dispose();

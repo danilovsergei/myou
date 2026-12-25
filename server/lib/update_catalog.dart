@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:myou_protocol/myou_protocol.dart';
+
+final RegExp _tvApkTokenRegex = RegExp(r'(?:^|[-_.])tv(?:[-_.]|$)', caseSensitive: false);
+
 class ApkCandidate {
   final String name;
   final String filePath;
@@ -23,7 +27,7 @@ class ApkCandidate {
   });
 
   Map<String, dynamic> toUpdateJson() {
-    final formatted = UpdateCatalog.formatTimestamp(buildNumber);
+    final formatted = formatEpochTimestamp(buildNumber);
     final notesDate = formatted.isNotEmpty ? '$formatted • ' : '';
     final commitPart = gitCommit.isNotEmpty ? ' • #$gitCommit' : '';
     return {
@@ -43,11 +47,12 @@ class ApkCandidate {
 class UpdateCatalog {
   static List<String> resolveDefaultBinDirs() {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final envDir = Platform.environment['MYOU_BIN_DIR']?.trim() ?? '';
     final candidates = [
+      if (envDir.isNotEmpty) envDir,
       'bin',
       '../bin',
       '$exeDir/../../bin',
-      '/home/geonix/Build/myou/bin',
     ];
     final seen = <String>{};
     return candidates.where((p) => seen.add(p)).toList();
@@ -61,18 +66,17 @@ class UpdateCatalog {
 
   UpdateCatalog({List<String>? binDirs}) : binDirs = binDirs ?? defaultBinDirs;
 
-  static String formatTimestamp(int epochSeconds) {
-    if (epochSeconds <= 1000000000) return '';
-    final dt = DateTime.fromMillisecondsSinceEpoch(epochSeconds * 1000).toLocal();
-    const monthNames = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-    final month = monthNames[dt.month - 1];
-    final day = dt.day;
-    final hour = dt.hour.toString().padLeft(2, '0');
-    final minute = dt.minute.toString().padLeft(2, '0');
-    return '$month $day, $hour:$minute';
+  File? _resolveContainedFile(String dir, File candidate) {
+    final resolvedDir = Directory(dir).resolveSymbolicLinksSync();
+    final resolvedCandidate = candidate.resolveSymbolicLinksSync();
+    final prefix = resolvedDir.endsWith(Platform.pathSeparator)
+        ? resolvedDir
+        : '$resolvedDir${Platform.pathSeparator}';
+    if (resolvedCandidate.startsWith(prefix) &&
+        FileSystemEntity.typeSync(resolvedCandidate) == FileSystemEntityType.file) {
+      return File(resolvedCandidate);
+    }
+    return null;
   }
 
   bool hasAnyApk() {
@@ -81,7 +85,10 @@ class UpdateCatalog {
         final d = Directory(dir);
         if (!d.existsSync()) continue;
         for (final entity in d.listSync()) {
-          if (entity is File && entity.path.endsWith('.apk')) {
+          if (entity is File &&
+              entity.path.endsWith('.apk') &&
+              _safeApkNameRegex.hasMatch(entity.uri.pathSegments.last) &&
+              _resolveContainedFile(dir, entity) != null) {
             return true;
           }
         }
@@ -110,25 +117,28 @@ class UpdateCatalog {
         final d = Directory(dir);
         if (!d.existsSync()) continue;
         entities = d.listSync();
-      } catch (_) {
+      } catch (e) {
+        stderr.writeln('[UPDATE_CATALOG] Could not scan directory $dir: $e');
         continue;
       }
 
       for (final entity in entities) {
         if (entity is! File || !entity.path.endsWith('.apk')) continue;
         final name = entity.uri.pathSegments.last;
-        if (!seenNames.add(name)) continue;
+        if (!_safeApkNameRegex.hasMatch(name) || seenNames.contains(name)) continue;
 
         final candidate = _readCandidate(entity, dir, name, baseUrl);
         if (candidate == null) continue;
+        seenNames.add(name);
 
-        if (name.contains('tv')) {
+        final lowerName = name.toLowerCase();
+        if (_tvApkTokenRegex.hasMatch(lowerName)) {
           tvCandidate = _pickFresher(tvCandidate, candidate);
-        } else if (name.contains('arm64') || name.contains('pixel9')) {
+        } else if (lowerName.contains('arm64') || lowerName.contains('pixel9')) {
           arm64Candidate = _pickFresher(arm64Candidate, candidate);
-        } else if (name.contains('x64') || name.contains('x86_64')) {
+        } else if (lowerName.contains('x64') || lowerName.contains('x86_64')) {
           x64Candidate = _pickFresher(x64Candidate, candidate);
-        } else if (name.contains('universal') || name.contains('release')) {
+        } else if (lowerName.contains('universal') || lowerName.contains('release')) {
           universalCandidate = _pickFresher(universalCandidate, candidate);
         } else {
           fallbackCandidate = _pickFresher(fallbackCandidate, candidate);
@@ -141,7 +151,8 @@ class UpdateCatalog {
     final isTv = normTarget == 'tv';
     final isX64 = normAbi == 'x86_64';
     final is32Bit = normAbi == 'armeabi-v7a' || normAbi == 'armeabi' || normAbi == 'x86';
-    final wantsArm64 = !isTv && !is32Bit && !isX64 && (normTarget == 'phone' || normAbi == 'arm64-v8a');
+    final wantsArm64 =
+        !isTv && !is32Bit && !isX64 && (normTarget == 'phone' || normAbi == 'arm64-v8a');
 
     if (isTv) {
       return _pickNewest(tvCandidate, universalCandidate) ?? fallbackCandidate;
@@ -160,18 +171,35 @@ class UpdateCatalog {
   }
 
   File? resolveDownloadFile(String rawFilename) {
-    final filename = rawFilename.trim();
-    if (!_safeApkNameRegex.hasMatch(filename)) return null;
+    if (!_safeApkNameRegex.hasMatch(rawFilename)) return null;
     for (final dir in binDirs) {
-      final candidate = File('$dir/$filename');
-      if (candidate.existsSync()) return candidate;
+      final candidate = File('$dir/$rawFilename');
+      if (!candidate.existsSync()) continue;
+      try {
+        final resolved = _resolveContainedFile(dir, candidate);
+        if (resolved != null) {
+          return resolved;
+        }
+      } catch (e) {
+        stderr.writeln('[UPDATE_CATALOG] Symlink check failed for $rawFilename in $dir: $e');
+      }
     }
     return null;
   }
 
   ApkCandidate? _readCandidate(File file, String dir, String name, String baseUrl) {
     try {
-      final stat = file.statSync();
+      final resolvedFile = _resolveContainedFile(dir, file);
+      if (resolvedFile == null) {
+        stderr.writeln('[UPDATE_CATALOG] APK symlink escapes bin directory for $name in $dir');
+        return null;
+      }
+      final resolvedApk = resolvedFile.path;
+      final resolvedDir = Directory(dir).resolveSymbolicLinksSync();
+      final prefix = resolvedDir.endsWith(Platform.pathSeparator)
+          ? resolvedDir
+          : '$resolvedDir${Platform.pathSeparator}';
+      final stat = File(resolvedApk).statSync();
       final mtime = stat.modified;
       final mtimeEpoch = (mtime.millisecondsSinceEpoch / 1000).round();
 
@@ -182,7 +210,15 @@ class UpdateCatalog {
       final sidecar = File('$dir/.$name.version.json');
       if (sidecar.existsSync()) {
         try {
-          final stamp = jsonDecode(sidecar.readAsStringSync()) as Map<String, dynamic>;
+          final resolvedSidecar = sidecar.resolveSymbolicLinksSync();
+          if (!resolvedSidecar.startsWith(prefix)) {
+            throw const FormatException('Sidecar symlink escapes bin directory');
+          }
+          final decoded = jsonDecode(File(resolvedSidecar).readAsStringSync());
+          if (decoded is! Map<String, dynamic>) {
+            throw const FormatException('Expected JSON object');
+          }
+          final stamp = decoded;
           final parsedBuild = int.tryParse(stamp['build_number']?.toString() ?? '');
           if (parsedBuild != null && parsedBuild > 0) buildNumber = parsedBuild;
           final parsedVer = stamp['version_name']?.toString().trim();
@@ -203,7 +239,8 @@ class UpdateCatalog {
         buildNumber: buildNumber,
         gitCommit: gitCommit,
       );
-    } catch (_) {
+    } catch (e) {
+      stderr.writeln('[UPDATE_CATALOG] Could not read APK candidate $name in $dir: $e');
       return null;
     }
   }

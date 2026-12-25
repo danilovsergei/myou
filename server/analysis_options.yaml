@@ -1,1 +1,15 @@
 include: package:lints/recommended.yaml
+
+formatter:
+  page_width: 100
+
+linter:
+  rules:
+    unawaited_futures: true
+    cancel_subscriptions: true
+    close_sinks: true
+    only_throw_errors: true
+    throw_in_finally: true
+    control_flow_in_finally: true
+    literal_only_boolean_expressions: true
+    no_adjacent_strings_in_list: true

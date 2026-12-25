@@ -32,6 +32,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
@@ -94,7 +96,7 @@ class MainActivity : FlutterActivity() {
                     crashFile.parentFile?.mkdirs()
                     crashFile.writeText(capped, Charsets.UTF_8)
                 } catch (_: Throwable) {
-                    // Best-effort crash persistence must never mask the default handler
+                    // Crash persistence must never mask the default uncaught exception handler.
                 } finally {
                     previousHandler?.uncaughtException(thread, throwable)
                 }
@@ -125,12 +127,15 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var deviceChannel: MethodChannel? = null
     private var mediaChannel: MethodChannel? = null
+    private var mediaCommandListener: ((String) -> Unit)? = null
     private var linksChannel: MethodChannel? = null
     private var voiceInputHelper: VoiceInputHelper? = null
     private var pendingIncomingLink: String? = null
     private var initialLinkConsumed = false
     private var requestedNotificationPermission = false
+    private val exitReasonsExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,7 +154,12 @@ class MainActivity : FlutterActivity() {
         val link = extractIncomingLink(intent) ?: return
         val ch = linksChannel
         if (initialLinkConsumed && ch != null) {
-            ch.invokeMethod("onIncomingLink", link)
+            try {
+                ch.invokeMethod("onIncomingLink", link)
+            } catch (e: Exception) {
+                Log.w("MainActivity", "Failed to deliver incoming link: ${e.message}")
+                pendingIncomingLink = link
+            }
         } else {
             pendingIncomingLink = link
         }
@@ -180,60 +190,56 @@ class MainActivity : FlutterActivity() {
         return isTvMode || hasLeanback
     }
 
-    @Suppress("DEPRECATION")
     private fun detectNetworkType(): String {
         return try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return "wifi"
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val active = cm.activeNetwork
-                val caps = if (active != null) cm.getNetworkCapabilities(active) else null
-                if (caps != null) {
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                    ) {
-                        return "wifi"
-                    }
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        return "cellular"
-                    }
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        var hasValidatedWifi = false
-                        var hasValidatedCellular = false
-                        var hasUnvalidatedWifi = false
-                        var hasUnvalidatedCellular = false
+            val active = cm.activeNetwork
+            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    return "wifi"
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    return "cellular"
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    var hasValidatedWifi = false
+                    var hasValidatedCellular = false
+                    var hasUnvalidatedWifi = false
+                    var hasUnvalidatedCellular = false
 
-                        // Evaluate all underlying non-VPN networks because allNetworks order is unspecified.
-                        for (network in cm.allNetworks) {
-                            val netCaps = cm.getNetworkCapabilities(network) ?: continue
-                            if (netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                            if (!netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                            val validated = netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                            val isWifiLike = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                                netCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                            val isCellular = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                            if (isWifiLike) {
-                                if (validated) hasValidatedWifi = true else hasUnvalidatedWifi = true
-                            } else if (isCellular) {
-                                if (validated) hasValidatedCellular = true else hasUnvalidatedCellular = true
-                            }
+                    // Evaluate all underlying non-VPN networks because allNetworks order is unspecified.
+                    for (network in cm.allNetworks) {
+                        val netCaps = cm.getNetworkCapabilities(network) ?: continue
+                        if (netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                        if (!netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                        val validated = netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        val isWifiLike = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            netCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        val isCellular = netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        if (isWifiLike) {
+                            if (validated) hasValidatedWifi = true else hasUnvalidatedWifi = true
+                        } else if (isCellular) {
+                            if (validated) hasValidatedCellular = true else hasUnvalidatedCellular = true
                         }
+                    }
 
-                        return when {
-                            hasValidatedWifi -> "wifi"
-                            hasValidatedCellular -> "cellular"
-                            cm.isActiveNetworkMetered -> "cellular"
-                            hasUnvalidatedWifi -> "wifi"
-                            hasUnvalidatedCellular -> "cellular"
-                            else -> "wifi"
-                        }
+                    return when {
+                        hasValidatedWifi -> "wifi"
+                        hasValidatedCellular -> "cellular"
+                        cm.isActiveNetworkMetered -> "cellular"
+                        hasUnvalidatedWifi -> "wifi"
+                        hasUnvalidatedCellular -> "cellular"
+                        else -> "wifi"
                     }
                 }
-                return "wifi"
             }
-            val info = cm.activeNetworkInfo
-            if (info?.type == ConnectivityManager.TYPE_MOBILE) "cellular" else "wifi"
-        } catch (_: Throwable) {
+            "wifi"
+        } catch (e: Throwable) {
+            Log.w("MainActivity", "detectNetworkType failed; defaulting to wifi", e)
             "wifi"
         }
     }
@@ -259,8 +265,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)
-            .setMethodCallHandler { call, result ->
+        deviceChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)
+        deviceChannel?.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "isTv" -> result.success(isAndroidTvDevice())
                     "getNetworkType" -> result.success(detectNetworkType())
@@ -300,9 +306,15 @@ class MainActivity : FlutterActivity() {
 
         val mediaCh = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL)
         mediaChannel = mediaCh
-        MediaPlaybackService.setCommandListener { command ->
-            mediaCh.invokeMethod("onMediaCommand", command)
+        val listener: (String) -> Unit = { command ->
+            try {
+                mediaCh.invokeMethod("onMediaCommand", command)
+            } catch (e: Exception) {
+                Log.w("MainActivity", "Failed to emit media command: ${e.message}")
+            }
         }
+        mediaCommandListener = listener
+        MediaPlaybackService.setCommandListener(listener)
 
         mediaCh.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -310,24 +322,78 @@ class MainActivity : FlutterActivity() {
                     val title = call.argument<String>("title") ?: "Myou"
                     val channel = call.argument<String>("channel") ?: "YouTube"
                     val isPlaying = call.argument<Boolean>("isPlaying") ?: false
+                    if (MediaPlaybackService.isRunning) {
+                        MediaPlaybackService.isStartPending = false
+                    }
+                    val wasStartPending = MediaPlaybackService.isStartPending
+                    if (!isPlaying && !MediaPlaybackService.isRunning && !wasStartPending) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    val startSeq = MediaPlaybackService.nextStartSeq()
                     val intent = Intent(this, MediaPlaybackService::class.java).apply {
                         action = MediaPlaybackService.ACTION_START_OR_UPDATE
                         putExtra(MediaPlaybackService.EXTRA_TITLE, title)
                         putExtra(MediaPlaybackService.EXTRA_CHANNEL, channel)
                         putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, isPlaying)
+                        putExtra(MediaPlaybackService.EXTRA_START_SEQ, startSeq)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(intent)
-                    } else {
-                        startService(intent)
+                    try {
+                        if (MediaPlaybackService.isRunning) {
+                            startService(intent)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            MediaPlaybackService.isStartPending = true
+                            startForegroundService(intent)
+                        } else {
+                            MediaPlaybackService.isStartPending = true
+                            startService(intent)
+                        }
+                        if (isPlaying) {
+                            MediaPlaybackService.stopPendingOnStart = false
+                        }
+                    } catch (e: IllegalStateException) {
+                        MediaPlaybackService.rollbackStartSeq(startSeq)
+                        if (!wasStartPending) {
+                            MediaPlaybackService.isStartPending = false
+                        }
+                        Log.w("MainActivity", "Foreground service start blocked: ${e.message}")
+                        result.error("FOREGROUND_SERVICE_BLOCKED", e.message, null)
+                        return@setMethodCallHandler
+                    } catch (e: SecurityException) {
+                        MediaPlaybackService.rollbackStartSeq(startSeq)
+                        if (!wasStartPending) {
+                            MediaPlaybackService.isStartPending = false
+                        }
+                        Log.w("MainActivity", "Foreground service start denied: ${e.message}")
+                        result.error("FOREGROUND_SERVICE_BLOCKED", e.message, null)
+                        return@setMethodCallHandler
                     }
                     result.success(null)
                 }
                 "stop" -> {
-                    val intent = Intent(this, MediaPlaybackService::class.java).apply {
-                        action = MediaPlaybackService.ACTION_STOP
+                    val stopIntent = Intent(this, MediaPlaybackService::class.java)
+                    val stopTargetSeq = MediaPlaybackService.currentStartSeq()
+                    if (MediaPlaybackService.isRunning) {
+                        MediaPlaybackService.isRunning = false
+                        MediaPlaybackService.isStartPending = false
+                        MediaPlaybackService.stopPendingOnStart = false
+                        stopService(stopIntent)
+                    } else if (MediaPlaybackService.isStartPending) {
+                        MediaPlaybackService.isStartPending = false
+                        // Deliver ACTION_STOP_SILENT via startService so onStartCommand finishes any queued
+                        // startForeground contract before stopping itself without emitting a stale stop command.
+                        stopIntent.action = MediaPlaybackService.ACTION_STOP_SILENT
+                        stopIntent.putExtra(MediaPlaybackService.EXTRA_START_SEQ, stopTargetSeq)
+                        try {
+                            startService(stopIntent)
+                        } catch (e: IllegalStateException) {
+                            MediaPlaybackService.stopPendingOnStart = true
+                            Log.w("MainActivity", "Deferred service stop blocked: ${e.message}")
+                        } catch (e: SecurityException) {
+                            MediaPlaybackService.stopPendingOnStart = true
+                            Log.w("MainActivity", "Deferred service stop denied: ${e.message}")
+                        }
                     }
-                    stopService(intent)
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -369,59 +435,80 @@ class MainActivity : FlutterActivity() {
             return
         }
         val mainHandler = Handler(Looper.getMainLooper())
-        Thread {
-            val entries = mutableListOf<Map<String, Any?>>()
-            try {
-                val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val reasons = am?.getHistoricalProcessExitReasons(
-                    applicationContext.packageName,
-                    0,
-                    maxCount
-                ) ?: emptyList()
-                for (info in reasons) {
-                    var traceSnippet = ""
-                    if (info.reason == ApplicationExitInfo.REASON_ANR) {
-                        try {
-                            info.traceInputStream?.use { stream ->
-                                val buf = ByteArray(MAX_EXIT_TRACE_BYTES)
-                                var total = 0
-                                while (total < buf.size) {
-                                    val n = stream.read(buf, total, buf.size - total)
-                                    if (n <= 0) break
-                                    total += n
+        try {
+            exitReasonsExecutor.execute {
+                val entries = mutableListOf<Map<String, Any?>>()
+                try {
+                    val am = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    val reasons = am?.getHistoricalProcessExitReasons(
+                        applicationContext.packageName,
+                        0,
+                        maxCount
+                    ) ?: emptyList()
+                    for (info in reasons) {
+                        var traceSnippet = ""
+                        if (info.reason == ApplicationExitInfo.REASON_ANR) {
+                            try {
+                                info.traceInputStream?.use { stream ->
+                                    val buf = ByteArray(MAX_EXIT_TRACE_BYTES)
+                                    var total = 0
+                                    while (total < buf.size) {
+                                        val n = stream.read(buf, total, buf.size - total)
+                                        if (n <= 0) break
+                                        total += n
+                                    }
+                                    if (total > 0) {
+                                        traceSnippet = String(buf, 0, total, Charsets.UTF_8).trim()
+                                    }
                                 }
-                                if (total > 0) {
-                                    traceSnippet = String(buf, 0, total, Charsets.UTF_8).trim()
-                                }
+                            } catch (e: Throwable) {
+                                Log.w("MainActivity", "Failed to read ANR exit trace: ${e.message}")
                             }
-                        } catch (e: Throwable) {
-                            Log.w("MainActivity", "Failed to read ANR exit trace: ${e.message}")
                         }
-                    }
-                    entries.add(
-                        mapOf(
-                            "timestampMs" to info.timestamp,
-                            "pid" to info.pid,
-                            "reasonCode" to info.reason,
-                            "reason" to exitReasonName(info.reason),
-                            "status" to info.status,
-                            "importance" to info.importance,
-                            "pssKb" to info.pss,
-                            "rssKb" to info.rss,
-                            "description" to (info.description ?: ""),
-                            "traceSnippet" to traceSnippet
+                        entries.add(
+                            mapOf(
+                                "timestampMs" to info.timestamp,
+                                "pid" to info.pid,
+                                "reasonCode" to info.reason,
+                                "reason" to exitReasonName(info.reason),
+                                "status" to info.status,
+                                "importance" to info.importance,
+                                "pssKb" to info.pss,
+                                "rssKb" to info.rss,
+                                "description" to (info.description ?: ""),
+                                "traceSnippet" to traceSnippet
+                            )
                         )
-                    )
+                    }
+                } catch (e: Throwable) {
+                    Log.w("MainActivity", "Failed to query historical exit reasons: ${e.message}")
                 }
-            } catch (e: Throwable) {
-                Log.w("MainActivity", "Failed to query historical exit reasons: ${e.message}")
-            }
-            mainHandler.post {
-                if (!isDestroyed && !isFinishing) {
-                    result.success(entries)
+                mainHandler.post {
+                    try {
+                        result.success(if (isDestroyed || isFinishing) emptyList<Map<String, Any?>>() else entries)
+                    } catch (_: IllegalStateException) {
+                        // Reply already submitted or engine detached before background query finished.
+                    }
                 }
             }
-        }.start()
+        } catch (e: RejectedExecutionException) {
+            Log.w("MainActivity", "Exit reasons executor shut down: ${e.message}")
+            result.success(emptyList<Map<String, Any?>>())
+        }
+    }
+
+    private fun launchUnknownSourcesSettings(result: MethodChannel.Result, successValue: Any) {
+        try {
+            val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:${applicationContext.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(settingsIntent)
+            result.success(successValue)
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to open unknown-sources settings: ${e.message}", e)
+            result.error("PERMISSION_SETTINGS_FAILED", e.message, null)
+        }
     }
 
     private fun openInstallPermissionSettings(result: MethodChannel.Result) {
@@ -429,17 +516,7 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
-        try {
-            val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                data = Uri.parse("package:${applicationContext.packageName}")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(settingsIntent)
-            result.success(true)
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Failed to open unknown-sources settings: ${e.message}", e)
-            result.error("PERMISSION_SETTINGS_FAILED", e.message, null)
-        }
+        launchUnknownSourcesSettings(result, true)
     }
 
     private fun handleInstallApk(filePath: String?, result: MethodChannel.Result) {
@@ -448,8 +525,24 @@ class MainActivity : FlutterActivity() {
             return
         }
         val file = File(filePath)
-        if (!file.exists()) {
-            result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null)
+        val allowedRoot = File(filesDir, "updates").canonicalFile
+        val canonicalFile = try {
+            file.canonicalFile
+        } catch (e: Exception) {
+            result.error("INVALID_PATH", "Failed to resolve filePath: ${e.message}", null)
+            return
+        }
+        val allowedPrefix = allowedRoot.path.trimEnd(File.separatorChar) + File.separator
+        if (!canonicalFile.path.startsWith(allowedPrefix)) {
+            result.error("INVALID_PATH", "APK path must reside inside app updates directory", null)
+            return
+        }
+        if (!canonicalFile.exists() || !canonicalFile.isFile) {
+            result.error("FILE_NOT_FOUND", "Update APK file does not exist", null)
+            return
+        }
+        if (!canonicalFile.name.endsWith(".apk", ignoreCase = true)) {
+            result.error("INVALID_PATH", "Update file must be an APK", null)
             return
         }
 
@@ -459,18 +552,13 @@ class MainActivity : FlutterActivity() {
             true
         }
 
+        if (isFinishing || isDestroyed) {
+            result.error("ACTIVITY_UNAVAILABLE", "Activity is finishing", null)
+            return
+        }
+
         if (!canInstall) {
-            try {
-                val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                    data = Uri.parse("package:${applicationContext.packageName}")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(settingsIntent)
-                result.success("NEEDS_PERMISSION")
-            } catch (e: Exception) {
-                Log.e("MainActivity", "Failed to open unknown-sources settings: ${e.message}", e)
-                result.error("PERMISSION_SETTINGS_FAILED", e.message, null)
-            }
+            launchUnknownSourcesSettings(result, "NEEDS_PERMISSION")
             return
         }
 
@@ -478,24 +566,13 @@ class MainActivity : FlutterActivity() {
             val contentUri = FileProvider.getUriForFile(
                 this,
                 "${applicationContext.packageName}.fileprovider",
-                file
+                canonicalFile
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-            }
-            val resolvedActivities = packageManager.queryIntentActivities(
-                intent,
-                PackageManager.MATCH_DEFAULT_ONLY
-            )
-            for (resolveInfo in resolvedActivities) {
-                grantUriPermission(
-                    resolveInfo.activityInfo.packageName,
-                    contentUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
             }
             startActivity(intent)
             result.success("INSTALLING")
@@ -590,10 +667,10 @@ class MainActivity : FlutterActivity() {
             startActivity(intent)
             result.success(true)
         } catch (e: ActivityNotFoundException) {
-            Log.e("MainActivity", "No external browser available for $trimmed", e)
+            Log.e("MainActivity", "No external browser available for host=$host", e)
             result.error("NO_BROWSER", "No external browser available", null)
         } catch (e: Exception) {
-            Log.e("MainActivity", "Failed to open URL $trimmed: ${e.message}", e)
+            Log.e("MainActivity", "Failed to open URL host=$host: ${e.message}", e)
             result.error("OPEN_URL_FAILED", e.message, null)
         }
     }
@@ -605,14 +682,23 @@ class MainActivity : FlutterActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onStop() {
+        voiceInputHelper?.cancelForBackground()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        MediaPlaybackService.setCommandListener(null)
+        MediaPlaybackService.clearCommandListenerIfMatches(mediaCommandListener)
+        mediaCommandListener = null
+        deviceChannel?.setMethodCallHandler(null)
+        deviceChannel = null
         mediaChannel?.setMethodCallHandler(null)
         mediaChannel = null
         linksChannel?.setMethodCallHandler(null)
         linksChannel = null
         voiceInputHelper?.dispose()
         voiceInputHelper = null
+        exitReasonsExecutor.shutdownNow()
         super.onDestroy()
     }
 }

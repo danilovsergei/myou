@@ -3,14 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
-import 'models/video_models.dart';
-import 'player/player_backend.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import 'player/player_screen.dart';
 import 'services/app_settings_service.dart';
 import 'services/device_mode_service.dart';
 import 'services/incoming_link_service.dart';
 import 'services/log_service.dart';
-import 'services/media_service_bridge.dart';
 import 'services/proxy_client.dart';
 import 'services/youtube_link_parser.dart';
 import 'ui/app_theme.dart';
@@ -24,28 +22,43 @@ Future<void> main() async {
   await LogService.instance.initialize();
   MediaKit.ensureInitialized();
 
-  final isTv = await DeviceModeService.detectIsTv();
   final proxyClient = ProxyClient();
-  await proxyClient.loadSavedBaseUrl();
   final settingsService = AppSettingsService();
-  await settingsService.load();
+  final startupResults = await Future.wait<Object?>([
+    detectIsTv(),
+    proxyClient.loadSavedBaseUrl(),
+    settingsService.load(),
+  ]);
+  final isTv = startupResults[0] as bool;
   LogService.instance.log(
     '[APP] Startup isTv=$isTv, baseUrl=${proxyClient.baseUrl}, wifiMaxRes=${AppSettingsService.labelForMaxHeight(settingsService.wifiMaxVideoHeight)}, cellularMaxRes=${AppSettingsService.labelForMaxHeight(settingsService.cellularMaxVideoHeight)}',
   );
 
-  // Best-effort LAN discovery if the saved/default server is not reachable.
-  final reachable = await proxyClient.checkHealth(timeout: const Duration(milliseconds: 1200));
-  if (!reachable) {
-    await proxyClient.discoverOnLan(timeout: const Duration(milliseconds: 1500));
+  if (!proxyClient.hasSavedBaseUrl) {
+    await proxyClient.discoverOnLan(timeout: const Duration(milliseconds: 2000));
   }
 
-  runApp(
-    MyouApp(
-      proxyClient: proxyClient,
-      settingsService: settingsService,
-      isTv: isTv,
-    ),
-  );
+  runApp(MyouApp(proxyClient: proxyClient, settingsService: settingsService, isTv: isTv));
+
+  // Probe the saved server and fall back to LAN discovery without blocking first frame.
+  if (proxyClient.hasSavedBaseUrl) {
+    final initialBaseUrl = proxyClient.baseUrl;
+    unawaited(
+      () async {
+        final reachable = await proxyClient.checkHealth(
+          timeout: const Duration(milliseconds: 1200),
+          maxRetries: 0,
+        );
+        if (!reachable &&
+            !proxyClient.hasExplicitBaseUrl &&
+            proxyClient.baseUrl == initialBaseUrl) {
+          await proxyClient.discoverOnLan(timeout: const Duration(milliseconds: 1500));
+        }
+      }().catchError((Object e) {
+        LogService.instance.log('[APP] Background startup probe failed: $e');
+      }),
+    );
+  }
 }
 
 class MyouApp extends StatefulWidget {
@@ -53,10 +66,6 @@ class MyouApp extends StatefulWidget {
   final AppSettingsService? settingsService;
   final bool isTv;
   final IncomingLinkService? incomingLinkService;
-  @visibleForTesting
-  final PlayerBackend Function()? playerBackendFactory;
-  @visibleForTesting
-  final MediaServiceBridge? mediaServiceBridgeOverride;
 
   const MyouApp({
     super.key,
@@ -64,8 +73,6 @@ class MyouApp extends StatefulWidget {
     this.settingsService,
     required this.isTv,
     this.incomingLinkService,
-    this.playerBackendFactory,
-    this.mediaServiceBridgeOverride,
   });
 
   @override
@@ -105,11 +112,7 @@ class _MyouAppState extends State<MyouApp> {
         '[APP] Opening incoming YouTube video id=${parsed.videoId}'
         '${parsed.startAt != null ? " start=${parsed.startAt!.inSeconds}s" : ""}',
       );
-      _openVideo(
-        parsed.toPlaceholderVideo(),
-        initialPosition: parsed.startAt,
-        replaceStack: true,
-      );
+      _openVideo(parsed.toPlaceholderVideo(), initialPosition: parsed.startAt, replaceStack: true);
       return;
     }
 
@@ -126,8 +129,6 @@ class _MyouAppState extends State<MyouApp> {
           proxyClient: widget.proxyClient,
           settingsService: widget.settingsService,
           isTv: widget.isTv,
-          playerBackendFactory: widget.playerBackendFactory,
-          mediaServiceBridgeOverride: widget.mediaServiceBridgeOverride,
         ),
         replaceStack: true,
       );
@@ -144,6 +145,7 @@ class _MyouAppState extends State<MyouApp> {
           key: ValueKey('playlist_${parsedPlaylist.playlistId}_${++_routeOpenSeq}'),
           playlist: PlaylistSummary(id: parsedPlaylist.playlistId, title: 'Playlist'),
           proxyClient: widget.proxyClient,
+          settingsService: widget.settingsService,
           isTv: widget.isTv,
           onSelectVideo: (v) => _openVideo(v),
         ),
@@ -155,15 +157,10 @@ class _MyouAppState extends State<MyouApp> {
     LogService.instance.log('[APP] Ignored incoming link with no YouTube video ID');
     final messenger = _scaffoldMessengerKey.currentState;
     messenger?.clearSnackBars();
-    messenger?.showSnackBar(
-      const SnackBar(content: Text('No YouTube video link found')),
-    );
+    messenger?.showSnackBar(const SnackBar(content: Text('No YouTube video link found')));
   }
 
-  void _pushRootScreen(
-    Widget Function(BuildContext) builder, {
-    required bool replaceStack,
-  }) {
+  void _pushRootScreen(Widget Function(BuildContext) builder, {required bool replaceStack}) {
     final nav = _navigatorKey.currentState;
     if (nav == null) return;
     if (replaceStack) {
@@ -180,11 +177,7 @@ class _MyouAppState extends State<MyouApp> {
     }
   }
 
-  void _openVideo(
-    RecommendedVideo video, {
-    Duration? initialPosition,
-    bool replaceStack = false,
-  }) {
+  void _openVideo(RecommendedVideo video, {Duration? initialPosition, bool replaceStack = false}) {
     _pushRootScreen(
       (_) => PlayerScreen(
         key: ValueKey('player_${video.id}_${++_routeOpenSeq}'),
@@ -193,8 +186,6 @@ class _MyouAppState extends State<MyouApp> {
         settingsService: widget.settingsService,
         isTv: widget.isTv,
         initialPosition: initialPosition,
-        playerBackend: widget.playerBackendFactory?.call(),
-        mediaServiceBridge: widget.mediaServiceBridgeOverride,
       ),
       replaceStack: replaceStack,
     );
@@ -216,13 +207,7 @@ class _MyouAppState extends State<MyouApp> {
       navigatorKey: _navigatorKey,
       scaffoldMessengerKey: _scaffoldMessengerKey,
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: AppColors.scaffoldBg,
-        colorScheme: const ColorScheme.dark(
-          primary: AppColors.brandRed,
-          secondary: AppColors.tvFocusBlue,
-        ),
-      ),
+      theme: AppTheme.darkTheme(),
       home: FeedScreen(
         proxyClient: widget.proxyClient,
         settingsService: widget.settingsService,

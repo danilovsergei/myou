@@ -1,12 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
-import 'format_selector.dart';
-import 'models.dart';
 
-typedef ProcessRunnerFn = Future<ProcessResult> Function(
-  String executable,
-  List<String> arguments,
-);
+import 'package:myou_protocol/myou_protocol.dart';
+
+import 'format_selector.dart';
+import 'python_process.dart';
+
+typedef ProcessRunnerFn = PythonProcessRunner;
 
 /// Abstraction over yt-dlp execution so tests can inject deterministic responses.
 abstract class YtDlpRunner {
@@ -26,20 +26,28 @@ abstract interface class SearchVideosRunner {
 
 /// Optional interface for runners returning both channels and videos for search queries.
 abstract interface class RichSearchRunner implements SearchVideosRunner {
-  Future<SearchResultsData> searchAll(String query, {int limit = 30});
+  Future<SearchResults> searchAll(String query, {int limit = 30});
 }
 
 class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearchRunner {
   final String browser;
-  final String? ytdlpOverride;
-  final String? denoOverride;
-  final ProcessRunnerFn? processRunnerOverride;
+  final String? ytdlpPath;
+  final String? denoPath;
+  final ProcessRunnerFn? processRunner;
+  final Duration processTimeout;
+  final void Function(String)? logger;
+
+  String? _cachedYtDlpBinary;
+  bool _denoResolved = false;
+  String? _cachedDenoBinary;
 
   ProcessYtDlpRunner({
     this.browser = 'chrome',
-    this.ytdlpOverride,
-    this.denoOverride,
-    this.processRunnerOverride,
+    this.ytdlpPath,
+    this.denoPath,
+    this.processRunner,
+    this.processTimeout = const Duration(seconds: 45),
+    this.logger,
   });
 
   static String? resolveExistingBinary(List<String> candidates) {
@@ -54,13 +62,13 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
   /// Resolves yt-dlp preferring the project-local `server/bin/yt-dlp` binary
   /// before falling back to user/system locations.
   static String? resolveDefaultYtDlpPath({
-    String? override,
+    String? customPath,
     String? resolvedExecutablePath,
     String? currentDirPath,
     String? homeDir,
   }) {
-    if (override != null && override.isNotEmpty) {
-      return override;
+    if (customPath != null && customPath.isNotEmpty) {
+      return customPath;
     }
     final execPath = resolvedExecutablePath ?? Platform.resolvedExecutable;
     final execDir = File(execPath).parent.path;
@@ -77,16 +85,17 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
     ]);
   }
 
-  String _ytdlpBinary() {
-    return resolveDefaultYtDlpPath(override: ytdlpOverride) ?? 'yt-dlp';
-  }
+  String _ytdlpBinary() =>
+      _cachedYtDlpBinary ??= resolveDefaultYtDlpPath(customPath: ytdlpPath) ?? 'yt-dlp';
 
   String? _denoBinary() {
-    if (denoOverride != null && denoOverride!.isNotEmpty) {
-      return denoOverride!;
+    if (_denoResolved) return _cachedDenoBinary;
+    _denoResolved = true;
+    if (denoPath != null && denoPath!.isNotEmpty) {
+      return _cachedDenoBinary = denoPath!;
     }
     final home = Platform.environment['HOME'] ?? '';
-    return resolveExistingBinary([
+    return _cachedDenoBinary = resolveExistingBinary([
       '$home/bin/deno',
       '$home/.local/bin/deno',
       '/usr/local/bin/deno',
@@ -206,18 +215,12 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
     ];
   }
 
-  Future<ProcessResult> _runYtDlp(List<String> args) {
-    final exe = _ytdlpBinary();
-    if (processRunnerOverride != null) {
-      return processRunnerOverride!(exe, args);
-    }
-    return Process.run(
-      exe,
-      args,
-      stdoutEncoding: utf8,
-      stderrEncoding: utf8,
-    );
-  }
+  Future<ProcessResult> _runYtDlp(List<String> args) => runProcessWithTimeout(
+        _ytdlpBinary(),
+        args,
+        timeout: processTimeout,
+        override: processRunner,
+      );
 
   @override
   Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async {
@@ -234,7 +237,7 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
       throw ProcessException(
         'yt-dlp',
         ['recommendations'],
-        'exitCode=${result.exitCode}: ${_truncate(stderrText)}',
+        'exitCode=${result.exitCode}: ${_truncate(_sanitizeStderr(stderrText))}',
         result.exitCode,
       );
     }
@@ -283,12 +286,12 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
   }
 
   @override
-  Future<SearchResultsData> searchAll(String query, {int limit = 30}) {
+  Future<SearchResults> searchAll(String query, {int limit = 30}) {
     final denoPath = _denoBinary();
     final trimmed = query.trim();
-    return _runWithCookieFallback<SearchResultsData>(
-      commandTag: ['search', trimmed],
-      label: 'search for "$trimmed"',
+    return _runWithCookieFallback<SearchResults>(
+      commandTag: ['search', 'queryLen=${trimmed.length}'],
+      label: 'search (queryLen=${trimmed.length})',
       cookielessArgs: buildSearchArgs(
         query: trimmed,
         limit: limit,
@@ -316,9 +319,23 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
     if (cookielessValue != null) {
       return cookielessValue;
     }
+    if (cookielessResult.exitCode == -1) {
+      throw ProcessException(
+        'yt-dlp',
+        commandTag,
+        'cookieless=($cookielessError)',
+        -1,
+      );
+    }
 
     // Fall back to browser cookies when cookieless fails (e.g. bot check / sign-in).
-    print('[MYOU_SERVER] Cookieless $label failed ($cookielessError); retrying with $browser cookies...');
+    final msg =
+        '[MYOU_SERVER] Cookieless $label failed ($cookielessError); retrying with $browser cookies...';
+    if (logger != null) {
+      logger!(msg);
+    } else {
+      stdout.writeln(msg);
+    }
     final cookieResult = await _runYtDlp(cookieArgs);
     final (cookieValue, cookieError) = parser(cookieResult);
     if (cookieValue != null) {
@@ -336,7 +353,7 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
   static (Map<String, dynamic>?, String?) _parseManifestResult(ProcessResult result) {
     if (result.exitCode != 0) {
       final stderrText = (result.stderr as String? ?? '').trim();
-      return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
+      return (null, 'exitCode=${result.exitCode}: ${_truncate(_sanitizeStderr(stderrText))}');
     }
     try {
       final decoded = jsonDecode((result.stdout as String? ?? '').trim());
@@ -360,7 +377,7 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
       }
       return (decoded, null);
     } catch (e) {
-      return (null, 'invalid manifest JSON ($e)');
+      return (null, 'invalid manifest JSON (${e.runtimeType})');
     }
   }
 
@@ -370,23 +387,31 @@ class ProcessYtDlpRunner implements YtDlpRunner, ChannelVideosRunner, RichSearch
   ) {
     if (result.exitCode != 0) {
       final stderrText = (result.stderr as String? ?? '').trim();
-      return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
+      return (null, 'exitCode=${result.exitCode}: ${_truncate(_sanitizeStderr(stderrText))}');
     }
     try {
       final stdoutText = result.stdout as String? ?? '';
-      return (FormatSelector.parseChannelVideosJson(stdoutText, fallbackChannelId: channelId), null);
+      return (
+        FormatSelector.parseChannelVideosJson(stdoutText, fallbackChannelId: channelId),
+        null
+      );
     } catch (e) {
-      return (null, 'invalid channel JSON ($e)');
+      return (null, 'invalid channel JSON (${e.runtimeType})');
     }
   }
 
-  static (SearchResultsData?, String?) _parseRichSearchResult(ProcessResult result) {
+  static (SearchResults?, String?) _parseRichSearchResult(ProcessResult result) {
     if (result.exitCode != 0) {
       final stderrText = (result.stderr as String? ?? '').trim();
-      return (null, 'exitCode=${result.exitCode}: ${_truncate(stderrText)}');
+      return (null, 'exitCode=${result.exitCode}: ${_truncate(_sanitizeStderr(stderrText))}');
     }
     return (FormatSelector.parseSearchNdjson(result.stdout as String? ?? ''), null);
   }
+
+  static final RegExp _urlQueryRegex = RegExp(r'(https?://[^\s?#]+)[?#][^\s]*');
+
+  static String _sanitizeStderr(String value) =>
+      value.replaceAllMapped(_urlQueryRegex, (m) => '${m.group(1)}?[redacted]');
 
   static String _truncate(String value, {int max = 400}) {
     if (value.length <= max) return value;

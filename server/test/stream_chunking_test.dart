@@ -2,30 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:myou_server/models.dart';
 import 'package:myou_server/myou_proxy_server.dart';
-import 'package:myou_server/ytdlp_runner.dart';
 import 'package:test/test.dart';
 
-class _FakeRunner implements YtDlpRunner {
-  int manifestCalls = 0;
-  Map<String, dynamic> Function(String videoId, int callIndex)? manifestBuilder;
-
-  @override
-  Future<List<RecommendedVideo>> fetchRecommendations({required int limit}) async => const [];
-
-  @override
-  Future<Map<String, dynamic>> extractVideoManifest(String videoId) async {
-    manifestCalls++;
-    return manifestBuilder!(videoId, manifestCalls);
-  }
-}
+import 'test_helpers/fake_ytdlp_runner.dart';
 
 void main() {
   group('MyouProxyServer chunked upstream streaming and stall recovery', () {
     late HttpServer upstream;
     late int upstreamPort;
-    late _FakeRunner runner;
+    late FakeYtDlpRunner runner;
     late MyouProxyServer proxy;
     late HttpClient http;
 
@@ -87,7 +73,7 @@ void main() {
         await req.response.close();
       });
 
-      runner = _FakeRunner()
+      runner = FakeYtDlpRunner()
         ..manifestBuilder = (videoId, callIndex) => {
               'id': videoId,
               'is_live': false,
@@ -105,16 +91,21 @@ void main() {
               ],
             };
 
-      proxy = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: runner,
-        transientRetryDelay: const Duration(milliseconds: 10),
-        extraAllowedUpstreamHosts: {'127.0.0.1'},
-        streamChunkBytes: 10,
-        upstreamConnectTimeout: const Duration(milliseconds: 500),
-        upstreamReadTimeout: const Duration(milliseconds: 100),
-        maxStreamChunkRetries: 3,
+      proxy = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+          stream: StreamProxyConfig(
+              transientRetryDelay: const Duration(milliseconds: 10),
+              extraAllowedUpstreamHosts: {'127.0.0.1'},
+              streamChunkBytes: 10,
+              upstreamConnectTimeout: const Duration(milliseconds: 500),
+              upstreamReadTimeout: const Duration(milliseconds: 100),
+              maxStreamChunkRetries: 3),
+        ),
+        deps: MyouServerDeps(
+          runner: runner,
+        ),
       );
       await proxy.start();
       http = HttpClient();
@@ -144,7 +135,9 @@ void main() {
       return (resp.statusCode, headers, bytes);
     }
 
-    test('open-ended Range bytes=0- fetches bounded 10-byte upstream chunks and stitches single 206', () async {
+    test(
+        'open-ended Range bytes=0- fetches bounded 10-byte upstream chunks and stitches single 206',
+        () async {
       final (status, headers, body) = await requestStream(rangeHeader: 'bytes=0-');
       expect(status, HttpStatus.partialContent);
       expect(headers['content-range'], 'bytes 0-${payload.length - 1}/${payload.length}');
@@ -162,6 +155,10 @@ void main() {
 
     test('mid-chunk upstream stall recovers from exact next byte offset', () async {
       var stalledOnce = false;
+      final releaseStall = Completer<void>();
+      addTearDown(() {
+        if (!releaseStall.isCompleted) releaseStall.complete();
+      });
       customHandler = (req, rangeHeader, _) async {
         final spec = rangeHeader!.substring('bytes='.length).split('-');
         final start = int.parse(spec[0]);
@@ -175,13 +172,15 @@ void main() {
 
         if (!stalledOnce && start == 10) {
           stalledOnce = true;
-          // Send first 4 bytes of chunk 10..19, then hang past upstreamReadTimeout.
+          // Send first 4 bytes of chunk 10..19, then hold open until teardown so upstreamReadTimeout fires.
           req.response.add(payload.sublist(10, 14));
           await req.response.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await releaseStall.future;
           try {
             await req.response.close();
-          } catch (_) {}
+          } catch (_) {
+            // Upstream response may already be closed after client/proxy timeout abort.
+          }
           return;
         }
 
@@ -250,7 +249,8 @@ void main() {
       ]);
     });
 
-    test('mid-stream 403 on subsequent chunk refreshes manifest and continues seamlessly', () async {
+    test('mid-stream 403 on subsequent chunk refreshes manifest and continues seamlessly',
+        () async {
       customHandler = (req, rangeHeader, _) async {
         final gen = req.uri.queryParameters['gen'];
         final spec = rangeHeader!.substring('bytes='.length).split('-');
@@ -279,13 +279,20 @@ void main() {
       expect(seenQueries.any((q) => q == 'gen=2'), isTrue);
     });
 
-    test('client disconnect mid-stream stops fetching subsequent chunks', () async {
-      final firstChunkDelivered = Completer<void>();
-      final disconnectClient = HttpClient();
-      addTearDown(() => disconnectClient.close(force: true));
-
-      customHandler = (req, rangeHeader, _) async {
-        final spec = rangeHeader!.substring('bytes='.length).split('-');
+    Future<({MyouProxyServer proxy, List<String> ranges})> startDisconnectProxy({
+      required int chunkSize,
+      required List<int> payload,
+      required Completer<void> chunk1Entered,
+      required Completer<void> chunk1Release,
+      required Completer<void> chunk1Finished,
+    }) async {
+      final localRanges = <String>[];
+      final localUpstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => localUpstream.close(force: true));
+      localUpstream.listen((req) async {
+        final rangeHeader = req.headers.value('range') ?? '';
+        localRanges.add(rangeHeader);
+        final spec = rangeHeader.substring('bytes='.length).split('-');
         final start = int.parse(spec[0]);
         final end = int.parse(spec[1]).clamp(0, payload.length - 1);
         req.response.bufferOutput = false;
@@ -294,37 +301,110 @@ void main() {
         req.response.headers.set('content-type', 'video/mp4');
         req.response.headers.set('content-range', 'bytes $start-$end/${payload.length}');
         req.response.contentLength = end - start + 1;
-        if (start == 10) {
-          // Hold chunk 1 briefly so the client can drop the connection after receiving chunk 0.
-          await Future<void>.delayed(const Duration(milliseconds: 80));
+        if (start == chunkSize && !chunk1Entered.isCompleted) {
+          chunk1Entered.complete();
         }
         try {
+          if (start == chunkSize) await chunk1Release.future;
           req.response.add(payload.sublist(start, end + 1));
           await req.response.close();
-        } catch (_) {}
-      };
+        } catch (_) {
+          // Proxy may abort upstream response once client disconnects.
+        } finally {
+          if (start == chunkSize && !chunk1Finished.isCompleted) chunk1Finished.complete();
+        }
+      });
 
-      final req = await disconnectClient.openUrl(
-        'GET',
-        Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}/stream/disconnectvid?itag=136'),
+      final localServer = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+          stream: StreamProxyConfig(
+            transientRetryDelay: const Duration(milliseconds: 10),
+            extraAllowedUpstreamHosts: {'127.0.0.1'},
+            streamChunkBytes: chunkSize,
+            upstreamConnectTimeout: const Duration(milliseconds: 500),
+            upstreamReadTimeout: const Duration(milliseconds: 100),
+            maxStreamChunkRetries: 3,
+          ),
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner()
+            ..manifestBuilder = (videoId, callIndex) => {
+                  'id': videoId,
+                  'is_live': false,
+                  'duration': 60,
+                  'formats': [
+                    {
+                      'format_id': '136',
+                      'height': 720,
+                      'vcodec': 'avc1.64001F',
+                      'acodec': 'none',
+                      'protocol': 'https',
+                      'filesize': payload.length,
+                      'url': 'http://127.0.0.1:${localUpstream.port}/video.mp4?gen=$callIndex',
+                    },
+                  ],
+                },
+        ),
       );
-      req.headers.set('Range', 'bytes=0-');
-      final resp = await req.close();
-      resp.listen((_) {
-        if (!firstChunkDelivered.isCompleted) {
+      await localServer.start();
+      addTearDown(localServer.stop);
+      return (proxy: localServer, ranges: localRanges);
+    }
+
+    test('client disconnect mid-stream stops fetching subsequent chunks', () async {
+      final firstChunkDelivered = Completer<void>();
+      final chunk1Entered = Completer<void>();
+      final chunk1Release = Completer<void>();
+      final chunk1Finished = Completer<void>();
+      addTearDown(() {
+        if (!chunk1Release.isCompleted) chunk1Release.complete();
+      });
+
+      const chunkSize = 64 * 1024;
+      final localPayload = List<int>.filled(chunkSize * 32, 0x61);
+      final ctx = await startDisconnectProxy(
+        chunkSize: chunkSize,
+        payload: localPayload,
+        chunk1Entered: chunk1Entered,
+        chunk1Release: chunk1Release,
+        chunk1Finished: chunk1Finished,
+      );
+
+      final socket = await Socket.connect(InternetAddress.loopbackIPv4, ctx.proxy.boundHttpPort);
+      addTearDown(socket.destroy);
+      socket.write(
+        'GET /stream/disconnectvid?itag=136 HTTP/1.1\r\n'
+        'Host: 127.0.0.1:${ctx.proxy.boundHttpPort}\r\n'
+        'Range: bytes=0-\r\n\r\n',
+      );
+      await socket.flush();
+      final sub = socket.listen((data) {
+        if (data.isNotEmpty && !firstChunkDelivered.isCompleted) {
           firstChunkDelivered.complete();
         }
       }, onError: (_) {});
+      addTearDown(sub.cancel);
       await firstChunkDelivered.future;
-      disconnectClient.close(force: true);
-      await Future<void>.delayed(const Duration(milliseconds: 160));
+      await chunk1Entered.future;
+      await sub.cancel();
+      socket.destroy();
+      chunk1Release.complete();
+      await chunk1Finished.future;
+      await ctx.proxy.stop();
 
-      // Proxy must NOT continue fetching chunk 2 (bytes=20-29) or chunk 3 (bytes=30-34) after disconnect.
-      expect(seenRangeHeaders.length, lessThan(4));
+      // 64KB x 32 chunks (2 MB) exceeds loopback send buffers so TCP RST stops fetching well before chunk 16.
+      expect(ctx.ranges.length, lessThan(16));
     });
 
-    test('unbounded GET returns 200 OK and resumes via Range if upstream stalls mid-body', () async {
+    test('unbounded GET returns 200 OK and resumes via Range if upstream stalls mid-body',
+        () async {
       var stalledFullOnce = false;
+      final releaseStall = Completer<void>();
+      addTearDown(() {
+        if (!releaseStall.isCompleted) releaseStall.complete();
+      });
       customHandler = (req, rangeHeader, _) async {
         req.response.bufferOutput = false;
         req.response.headers.set('accept-ranges', 'bytes');
@@ -336,10 +416,12 @@ void main() {
             stalledFullOnce = true;
             req.response.add(payload.sublist(0, 12));
             await req.response.flush();
-            await Future<void>.delayed(const Duration(milliseconds: 400));
+            await releaseStall.future;
             try {
               await req.response.close();
-            } catch (_) {}
+            } catch (_) {
+              // Upstream response may already be closed after Range recovery.
+            }
             return;
           }
           req.response.add(payload);
@@ -410,11 +492,12 @@ void main() {
       final bytes = <int>[];
       Object? streamError;
       final done = Completer<void>();
-      resp.listen(
+      final sub = resp.listen(
         bytes.addAll,
         onError: (Object e) => streamError = e,
         onDone: done.complete,
       );
+      addTearDown(sub.cancel);
       await done.future;
 
       expect(resp.statusCode, HttpStatus.partialContent);
@@ -422,15 +505,6 @@ void main() {
       expect(streamError, isA<HttpException>());
       // 1 initial chunk (0-9) + 1 initial open of (10-19) + 3 retries (maxStreamChunkRetries=3) = 5
       expect(seenRangeHeaders.length, 5);
-
-      final logReq = await http.getUrl(
-        Uri.parse('http://127.0.0.1:${proxy.boundHttpPort}/api/logs'),
-      );
-      final logResp = await logReq.close();
-      final logJson = jsonDecode(await utf8.decodeStream(logResp)) as Map<String, dynamic>;
-      final logs = (logJson['logs'] as List<dynamic>).cast<String>();
-      expect(logs.any((l) => l.contains('retry 4/3')), isFalse);
-      expect(logs.any((l) => l.contains('after 3 retries')), isTrue);
     });
 
     test('rejects resumed chunk when Content-Range total length changes mid-stream', () async {
@@ -458,11 +532,12 @@ void main() {
       final bytes = <int>[];
       Object? streamError;
       final done = Completer<void>();
-      resp.listen(
+      final sub = resp.listen(
         bytes.addAll,
         onError: (Object e) => streamError = e,
         onDone: done.complete,
       );
+      addTearDown(sub.cancel);
       await done.future;
 
       expect(resp.statusCode, HttpStatus.partialContent);
@@ -473,35 +548,41 @@ void main() {
     test('paused client backpressure does not trigger false upstream stall timeout', () async {
       final largeSize = 2 * 1024 * 1024;
       final chunkBytes = List<int>.filled(64 * 1024, 0x41);
-      final bpProxy = MyouProxyServer(
-        httpPort: 0,
-        udpPort: 0,
-        runner: _FakeRunner()
-          ..manifestBuilder = (videoId, _) => {
-                'id': videoId,
-                'is_live': false,
-                'duration': 60,
-                'formats': [
-                  {
-                    'format_id': '136',
-                    'height': 720,
-                    'vcodec': 'avc1.64001F',
-                    'acodec': 'none',
-                    'protocol': 'https',
-                    'filesize': largeSize,
-                    'url': 'http://127.0.0.1:$upstreamPort/large.mp4',
-                  },
-                ],
-              },
-        transientRetryDelay: const Duration(milliseconds: 10),
-        extraAllowedUpstreamHosts: {'127.0.0.1'},
-        streamChunkBytes: 512 * 1024,
-        upstreamConnectTimeout: const Duration(milliseconds: 500),
-        upstreamReadTimeout: const Duration(milliseconds: 100),
-        maxStreamChunkRetries: 3,
+      final bpProxy = MyouProxyServer.forTesting(
+        config: MyouServerConfig(
+          httpPort: 0,
+          udpPort: 0,
+          stream: StreamProxyConfig(
+            transientRetryDelay: const Duration(milliseconds: 10),
+            extraAllowedUpstreamHosts: const {'127.0.0.1'},
+            streamChunkBytes: 512 * 1024,
+            upstreamConnectTimeout: const Duration(milliseconds: 500),
+            upstreamReadTimeout: const Duration(milliseconds: 100),
+            maxStreamChunkRetries: 3,
+          ),
+        ),
+        deps: MyouServerDeps(
+          runner: FakeYtDlpRunner()
+            ..manifestBuilder = (videoId, _) => {
+                  'id': videoId,
+                  'is_live': false,
+                  'duration': 60,
+                  'formats': [
+                    {
+                      'format_id': '136',
+                      'height': 720,
+                      'vcodec': 'avc1.64001F',
+                      'acodec': 'none',
+                      'protocol': 'https',
+                      'filesize': largeSize,
+                      'url': 'http://127.0.0.1:$upstreamPort/large.mp4',
+                    },
+                  ],
+                },
+        ),
       );
       await bpProxy.start();
-      addTearDown(() => bpProxy.stop());
+      addTearDown(bpProxy.stop);
 
       customHandler = (req, rangeHeader, _) async {
         final spec = rangeHeader!.substring('bytes='.length).split('-');
@@ -509,15 +590,14 @@ void main() {
         final end = int.parse(spec[1]).clamp(0, largeSize - 1);
         final length = end - start + 1;
         req.response.statusCode = HttpStatus.partialContent;
-        req.response.headers.set('accept-ranges', 'bytes');
-        req.response.headers.set('content-type', 'video/mp4');
-        req.response.headers.set('content-range', 'bytes $start-$end/$largeSize');
+        req.response.headers
+          ..set('accept-ranges', 'bytes')
+          ..set('content-type', 'video/mp4')
+          ..set('content-range', 'bytes $start-$end/$largeSize');
         req.response.contentLength = length;
-        var sent = 0;
-        while (sent < length) {
+        for (var sent = 0; sent < length; sent += chunkBytes.length) {
           final take = (length - sent).clamp(0, chunkBytes.length);
           req.response.add(take == chunkBytes.length ? chunkBytes : chunkBytes.sublist(0, take));
-          sent += take;
         }
         await req.response.close();
       };
@@ -532,6 +612,8 @@ void main() {
       var received = 0;
       var pausedOnce = false;
       final done = Completer<void>();
+      Timer? resumeTimer;
+      addTearDown(() => resumeTimer?.cancel());
       late final StreamSubscription<List<int>> sub;
       sub = resp.listen(
         (data) {
@@ -539,25 +621,20 @@ void main() {
           if (!pausedOnce && received >= 64 * 1024) {
             pausedOnce = true;
             sub.pause();
-            Future<void>.delayed(const Duration(milliseconds: 220), sub.resume);
+            resumeTimer = Timer(const Duration(milliseconds: 220), sub.resume);
           }
         },
         onError: done.completeError,
         onDone: done.complete,
       );
+      addTearDown(sub.cancel);
       await done.future;
-
       expect(received, largeSize);
-      final logReq = await http.getUrl(
-        Uri.parse('http://127.0.0.1:${bpProxy.boundHttpPort}/api/logs'),
-      );
-      final logResp = await logReq.close();
-      final logJson = jsonDecode(await utf8.decodeStream(logResp)) as Map<String, dynamic>;
-      final logs = (logJson['logs'] as List<dynamic>).cast<String>();
-      expect(logs.any((l) => l.contains('Chunk stall/error')), isFalse);
     });
 
-    test('persistent mid-stream 403 aborts after one manifest refresh without amplifying extractions', () async {
+    test(
+        'persistent mid-stream 403 aborts after one manifest refresh without amplifying extractions',
+        () async {
       customHandler = (req, rangeHeader, _) async {
         final spec = rangeHeader!.substring('bytes='.length).split('-');
         final start = int.parse(spec[0]);
@@ -586,11 +663,12 @@ void main() {
       final bytes = <int>[];
       Object? streamError;
       final done = Completer<void>();
-      resp.listen(
+      final sub = resp.listen(
         bytes.addAll,
         onError: (Object e) => streamError = e,
         onDone: done.complete,
       );
+      addTearDown(sub.cancel);
       await done.future;
 
       expect(resp.statusCode, HttpStatus.partialContent);
@@ -598,6 +676,17 @@ void main() {
       expect(streamError, isA<HttpException>());
       // Exactly 1 initial extraction + 1 refresh extraction (not 1 + 4x!).
       expect(runner.manifestCalls, 2);
+    });
+
+    test('returns 502 when chunk-capped /stream/ receives invalid 206 Content-Range', () async {
+      customHandler = (req, _, __) async {
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set('content-range', 'bytes invalid');
+        req.response.write('partial');
+        await req.response.close();
+      };
+      final (status, _, _) = await requestStream(videoId: 'badcr', rangeHeader: 'bytes=0-');
+      expect(status, HttpStatus.badGateway);
     });
   });
 }

@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../services/app_settings_service.dart';
 import '../services/proxy_client.dart';
+import '../services/proxy_http_transport.dart';
 import 'tv_focusable.dart';
+import 'app_theme.dart';
 
 /// Application settings screen for proxy connection details and default playback resolution.
 class SettingsScreen extends StatefulWidget {
@@ -56,12 +58,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _statusMessage = 'Scanning LAN (UDP ${ProxyClient.defaultUdpDiscoveryPort})...';
       _statusOk = null;
     });
+    final prevUrl = widget.proxyClient.baseUrl;
     final found = await widget.proxyClient.discoverOnLan();
     if (!mounted) return;
     setState(() {
       _busy = false;
       if (found != null) {
-        _serverChanged = true;
+        if (ProxyHttpTransport.normalizeBaseUrl(found) != prevUrl) {
+          _serverChanged = true;
+        }
         _urlController.text = found;
         _statusMessage = 'Found proxy at $found';
         _statusOk = true;
@@ -73,22 +78,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveAndTest() async {
+    final validationError = ProxyHttpTransport.validateBaseUrl(_urlController.text);
+    if (validationError != null) {
+      setState(() {
+        _busy = false;
+        _statusMessage = validationError;
+        _statusOk = false;
+      });
+      return;
+    }
     setState(() {
       _busy = true;
       _statusMessage = 'Testing connection...';
       _statusOk = null;
     });
-    _serverChanged = true;
-    await widget.proxyClient.setBaseUrl(_urlController.text);
+    final previousUrl = widget.proxyClient.baseUrl;
+    final persisted = await widget.proxyClient.setBaseUrl(_urlController.text);
+    if (widget.proxyClient.baseUrl != previousUrl) {
+      _serverChanged = true;
+    }
+    if (!mounted) return;
     final ok = await widget.proxyClient.checkHealth();
     if (!mounted) return;
     setState(() {
       _busy = false;
+      final warning = persisted ? '' : ' (warning: failed to save URL locally)';
       if (ok) {
-        _statusMessage = 'Connected to ${widget.proxyClient.baseUrl}';
-        _statusOk = true;
+        _statusMessage = 'Connected to ${widget.proxyClient.baseUrl}$warning';
+        _statusOk = persisted;
       } else {
-        _statusMessage = 'Could not reach ${widget.proxyClient.baseUrl}/health';
+        _statusMessage = 'Could not reach ${widget.proxyClient.baseUrl}/health$warning';
         _statusOk = false;
       }
     });
@@ -104,9 +123,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF0F0F0F),
+        backgroundColor: AppColors.scaffoldBg,
         appBar: AppBar(
-          backgroundColor: const Color(0xFF0F0F0F),
+          backgroundColor: AppColors.scaffoldBg,
           surfaceTintColor: Colors.transparent,
           leading: IconButton(
             key: const Key('settings_back_button'),
@@ -159,7 +178,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF18181F),
+        color: AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white12),
       ),
@@ -171,15 +190,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const Expanded(
                 child: Text(
                   'Proxy Server',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
                 ),
               ),
-              AnimatedBuilder(
-                animation: widget.proxyClient,
+              ListenableBuilder(
+                listenable: widget.proxyClient,
                 builder: (_, _) {
                   final connected = widget.proxyClient.isConnected;
                   return Row(
@@ -188,7 +203,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       Icon(
                         Icons.circle,
                         size: 10,
-                        color: connected ? const Color(0xFF00E676) : const Color(0xFFFFAB40),
+                        color: connected ? AppColors.successGreen : AppColors.warningAmber,
                       ),
                       const SizedBox(width: 6),
                       Text(
@@ -220,7 +235,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               labelStyle: TextStyle(color: Colors.grey[400]),
               hintStyle: TextStyle(color: Colors.grey[600]),
               filled: true,
-              fillColor: const Color(0xFF101014),
+              fillColor: AppColors.scaffoldBg,
               border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
             ),
           ),
@@ -231,8 +246,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               style: TextStyle(
                 fontSize: 13,
                 color: _statusOk == true
-                    ? const Color(0xFF00E676)
-                    : (_statusOk == false ? const Color(0xFFFF5252) : Colors.grey[300]),
+                    ? AppColors.successGreen
+                    : (_statusOk == false ? AppColors.errorRed : Colors.grey[300]),
               ),
             ),
           ],
@@ -276,29 +291,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return TvFocusable(
         key: key,
         autoFocus: autoFocus,
-        normalBackgroundColor: primary ? const Color(0xFFFF0033) : const Color(0xFF121218),
-        normalBorderColor: primary ? Colors.transparent : Colors.white24,
-        focusedBackgroundColor: const Color(0xFF0D7FF2),
-        focusedBorderColor: Colors.white,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        onTap: onTap ?? () {},
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (showSpinner)
-              const SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-              )
-            else if (icon != null)
-              Icon(icon, color: Colors.white, size: 18),
-            if (showSpinner || icon != null) const SizedBox(width: 8),
-            Text(
-              label,
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-            ),
-          ],
+        allowFocusWhenDisabled: showSpinner || _busy,
+        style: TvFocusableStyle(
+          normalBackgroundColor: primary ? AppColors.brandRed : AppColors.scaffoldBg,
+          normalBorderColor: primary ? Colors.transparent : Colors.white24,
+          focusedBackgroundColor: AppColors.tvFocusBlue,
+          focusedBorderColor: Colors.white,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        ),
+        onTap: onTap,
+        child: Opacity(
+          opacity: onTap == null && !showSpinner ? 0.5 : 1.0,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showSpinner)
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              else if (icon != null)
+                Icon(icon, color: Colors.white, size: 18),
+              if (showSpinner || icon != null) const SizedBox(width: 8),
+              Text(
+                label,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -308,7 +329,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         key: key,
         onPressed: onTap,
         style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFFFF0033),
+          backgroundColor: AppColors.brandRed,
           foregroundColor: Colors.white,
         ),
         child: showSpinner
@@ -341,7 +362,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF18181F),
+        color: AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white12),
       ),
@@ -365,13 +386,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
           const SizedBox(height: 6),
-          Text(
-            description,
-            style: TextStyle(color: Colors.grey[400], fontSize: 13),
-          ),
+          Text(description, style: TextStyle(color: Colors.grey[400], fontSize: 13)),
           const SizedBox(height: 12),
-          AnimatedBuilder(
-            animation: widget.settingsService,
+          ListenableBuilder(
+            listenable: widget.settingsService,
             builder: (_, _) {
               final currentMax = selectHeight(widget.settingsService);
               return Column(
@@ -408,7 +426,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         Icon(
           selected ? Icons.radio_button_checked : Icons.radio_button_off,
-          color: selected ? const Color(0xFFFF0033) : Colors.grey[500],
+          color: selected ? AppColors.brandRed : Colors.grey[500],
           size: 20,
         ),
         const SizedBox(width: 12),
@@ -429,10 +447,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               color: Colors.white10,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Text(
-              'Default',
-              style: TextStyle(color: Colors.grey[300], fontSize: 11),
-            ),
+            child: Text('Default', style: TextStyle(color: Colors.grey[300], fontSize: 11)),
           ),
       ],
     );
@@ -442,11 +457,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
         padding: const EdgeInsets.only(bottom: 8),
         child: TvFocusable(
           key: key,
-          normalBackgroundColor: selected ? const Color(0xFF28181D) : const Color(0xFF121218),
-          normalBorderColor: selected ? const Color(0xFFFF0033) : Colors.white12,
-          focusedBackgroundColor: const Color(0xFF163554),
-          focusedBorderColor: Colors.white,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          style: TvFocusableStyle(
+            normalBackgroundColor: selected
+                ? AppColors.brandRed.withValues(alpha: 0.14)
+                : AppColors.scaffoldBg,
+            normalBorderColor: selected ? AppColors.brandRed : Colors.white12,
+            focusedBackgroundColor: AppColors.bannerBg,
+            focusedBorderColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          ),
           onTap: () => onSelect(height),
           child: rowContent,
         ),
@@ -456,12 +475,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: selected ? const Color(0xFF28181D) : const Color(0xFF121218),
+        color: selected ? AppColors.brandRed.withValues(alpha: 0.14) : AppColors.scaffoldBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),
-          side: BorderSide(
-            color: selected ? const Color(0xFFFF0033) : Colors.white12,
-          ),
+          side: BorderSide(color: selected ? AppColors.brandRed : Colors.white12),
         ),
         child: InkWell(
           key: key,
@@ -480,7 +497,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF18181F),
+        color: AppColors.surfaceBg,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white12),
       ),
@@ -494,11 +511,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Expanded(
                 child: Text(
                   'Player Diagnostics',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
                 ),
               ),
             ],
@@ -509,8 +522,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             style: TextStyle(color: Colors.grey[400], fontSize: 13),
           ),
           const SizedBox(height: 12),
-          AnimatedBuilder(
-            animation: widget.settingsService,
+          ListenableBuilder(
+            listenable: widget.settingsService,
             builder: (_, _) {
               final enabled = widget.settingsService.showPlayerDiagnostics;
               final toggleRow = Semantics(
@@ -530,7 +543,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     IgnorePointer(
                       child: Switch(
                         value: enabled,
-                        activeThumbColor: const Color(0xFFFF0033),
+                        activeThumbColor: AppColors.brandRed,
                         onChanged: (_) {},
                       ),
                     ),
@@ -541,23 +554,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
               if (widget.isTv) {
                 return TvFocusable(
                   key: const Key('settings_show_diagnostics_toggle'),
-                  normalBackgroundColor: const Color(0xFF121218),
-                  normalBorderColor: enabled ? const Color(0xFFFF0033) : Colors.white12,
-                  focusedBackgroundColor: const Color(0xFF163554),
-                  focusedBorderColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  style: TvFocusableStyle(
+                    normalBackgroundColor: AppColors.scaffoldBg,
+                    normalBorderColor: enabled ? AppColors.brandRed : Colors.white12,
+                    focusedBackgroundColor: AppColors.bannerBg,
+                    focusedBorderColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  ),
                   onTap: () => widget.settingsService.setShowPlayerDiagnostics(!enabled),
                   child: toggleRow,
                 );
               }
 
               return Material(
-                color: const Color(0xFF121218),
+                color: AppColors.scaffoldBg,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(8),
-                  side: BorderSide(
-                    color: enabled ? const Color(0xFFFF0033) : Colors.white12,
-                  ),
+                  side: BorderSide(color: enabled ? AppColors.brandRed : Colors.white12),
                 ),
                 child: InkWell(
                   key: const Key('settings_show_diagnostics_toggle'),

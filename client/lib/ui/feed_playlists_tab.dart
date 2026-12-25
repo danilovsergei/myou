@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
 import '../services/video_share_service.dart';
 import 'app_theme.dart';
 import 'tv_focusable.dart';
@@ -25,28 +25,28 @@ class FeedPlaylistsTab extends StatelessWidget {
       return GridView.builder(
         key: const Key('tv_playlists_grid'),
         padding: const EdgeInsets.all(24),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: 3,
           mainAxisSpacing: 20,
           crossAxisSpacing: 20,
-          childAspectRatio: 16 / 15,
+          childAspectRatio: tvScaledAspectRatio(context, 16 / 15),
         ),
         itemCount: playlists.length,
         itemBuilder: (context, index) {
           final playlist = playlists[index];
           return TvFocusable(
-            scaleFactor: 1.03,
-            normalBackgroundColor: const Color(0xFF181818),
-            focusedBackgroundColor: AppColors.surfaceElevated,
-            focusedBorderColor: Colors.white,
+            autoFocus: index == 0,
+            style: const TvFocusableStyle(
+              scaleFactor: 1.03,
+              normalBackgroundColor: AppColors.surfaceBg,
+              focusedBackgroundColor: AppColors.surfaceElevated,
+              focusedBorderColor: Colors.white,
+            ),
             onTap: () => onOpenPlaylist(playlist),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: _buildPlaylistThumbnail(playlist),
-                ),
+                AspectRatio(aspectRatio: 16 / 9, child: _buildPlaylistThumbnail(playlist)),
                 Padding(
                   padding: const EdgeInsets.all(8),
                   child: Column(
@@ -86,6 +86,7 @@ class FeedPlaylistsTab extends StatelessWidget {
       onRefresh: onRefresh,
       child: ListView.builder(
         key: const Key('phone_playlists_list'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
         itemCount: playlists.length,
         itemBuilder: (context, index) {
@@ -136,7 +137,7 @@ class FeedPlaylistsTab extends StatelessWidget {
                   IconButton(
                     key: Key('playlist_share_button_${playlist.id}'),
                     tooltip: 'Share playlist',
-                    onPressed: () => VideoShareService.sharePlaylistWithFeedback(
+                    onPressed: () => sharePlaylistWithFeedback(
                       context,
                       playlistId: playlist.id,
                       title: playlist.title,
@@ -199,9 +200,7 @@ class FeedPlaylistsTab extends StatelessWidget {
   }
 
   Widget _playlistFallbackBox() => Container(
-        color: const Color(0xFF1F1F26),
-        child: const Center(
-          child: Icon(Icons.playlist_play_rounded, color: Colors.white54, size: 36),
-        ),
-      );
+    color: AppColors.surfaceElevated,
+    child: const Center(child: Icon(Icons.playlist_play_rounded, color: Colors.white54, size: 36)),
+  );
 }

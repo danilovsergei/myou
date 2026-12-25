@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
-import '../models/video_models.dart';
+import 'package:myou_protocol/myou_protocol.dart';
+import 'feed_formatters.dart';
+import 'app_theme.dart';
 
 /// YouTube-style red watch-progress bar pinned along the bottom edge of a thumbnail.
 class VideoWatchProgressBar extends StatelessWidget {
@@ -26,7 +28,7 @@ class VideoWatchProgressBar extends StatelessWidget {
         child: FractionallySizedBox(
           alignment: Alignment.centerLeft,
           widthFactor: factor,
-          child: const ColoredBox(color: Color(0xFFFF0033)),
+          child: const ColoredBox(color: AppColors.brandRed),
         ),
       ),
     );
@@ -72,7 +74,9 @@ class VideoThumbnailCard extends StatelessWidget {
         AspectRatio(
           aspectRatio: 16 / 9,
           child: ClipRRect(
-            borderRadius: compact ? BorderRadius.zero : const BorderRadius.vertical(top: Radius.circular(8)),
+            borderRadius: compact
+                ? BorderRadius.zero
+                : const BorderRadius.vertical(top: Radius.circular(8)),
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -84,7 +88,7 @@ class VideoThumbnailCard extends StatelessWidget {
                   )
                 else
                   _thumbnailFallback(),
-                if (video.durationText.isNotEmpty)
+                if (video.durationText.isNotEmpty || video.isLive)
                   Positioned(
                     right: 8,
                     bottom: 8,
@@ -92,12 +96,12 @@ class VideoThumbnailCard extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
                         color: video.isLive
-                            ? const Color(0xCCFF0033)
+                            ? AppColors.brandRed.withValues(alpha: 0.8)
                             : Colors.black.withValues(alpha: 0.82),
                         borderRadius: BorderRadius.circular(4),
                       ),
                       child: Text(
-                        video.durationText,
+                        video.durationText.isNotEmpty ? video.durationText : 'LIVE',
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 12,
@@ -119,9 +123,11 @@ class VideoThumbnailCard extends StatelessWidget {
               if (showChannelRow) ...[
                 CircleAvatar(
                   radius: 17,
-                  backgroundColor: const Color(0xFF2B2B33),
+                  backgroundColor: AppColors.surfaceHover,
                   child: Text(
-                    video.channel.isNotEmpty ? video.channel[0].toUpperCase() : 'Y',
+                    video.channel.trim().isNotEmpty
+                        ? video.channel.trim().characters.first.toUpperCase()
+                        : 'Y',
                     style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
                   ),
                 ),
@@ -168,7 +174,7 @@ class VideoThumbnailCard extends StatelessWidget {
   void _showActionsSheet(BuildContext context) {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1A1A22),
+      backgroundColor: AppColors.surfaceBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -187,10 +193,7 @@ class VideoThumbnailCard extends StatelessWidget {
                 ListTile(
                   key: Key('video_action_not_interested_${video.id}'),
                   leading: const Icon(Icons.not_interested_rounded, color: Colors.white),
-                  title: const Text(
-                    'Not interested',
-                    style: TextStyle(color: Colors.white),
-                  ),
+                  title: const Text('Not interested', style: TextStyle(color: Colors.white)),
                   onTap: () => runAndClose(onNotInterested!),
                 ),
               if (onDontRecommendChannel != null)
@@ -207,10 +210,7 @@ class VideoThumbnailCard extends StatelessWidget {
                 ListTile(
                   key: Key('video_action_share_${video.id}'),
                   leading: const Icon(Icons.share_outlined, color: Colors.white),
-                  title: const Text(
-                    'Share',
-                    style: TextStyle(color: Colors.white),
-                  ),
+                  title: const Text('Share', style: TextStyle(color: Colors.white)),
                   onTap: () => runAndClose(onShare!),
                 ),
               const SizedBox(height: 8),
@@ -247,10 +247,7 @@ class VideoThumbnailCard extends StatelessWidget {
         Text(
           ' • $uploadedAgo',
           maxLines: 1,
-          style: TextStyle(
-            color: Colors.grey[400],
-            fontSize: 13,
-          ),
+          style: TextStyle(color: Colors.grey[400], fontSize: 13),
         ),
       ],
     );
@@ -261,10 +258,7 @@ class VideoThumbnailCard extends StatelessWidget {
       text,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        color: Colors.grey[400],
-        fontSize: 13,
-      ),
+      style: TextStyle(color: Colors.grey[400], fontSize: 13),
     );
   }
 
@@ -284,10 +278,8 @@ class VideoThumbnailCard extends StatelessWidget {
 
   Widget _thumbnailFallback() {
     return Container(
-      color: const Color(0xFF1F1F26),
-      child: const Center(
-        child: Icon(Icons.play_circle_outline, color: Colors.white54, size: 42),
-      ),
+      color: AppColors.surfaceElevated,
+      child: const Center(child: Icon(Icons.play_circle_outline, color: Colors.white54, size: 42)),
     );
   }
 }
