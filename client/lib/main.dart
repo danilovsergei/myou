@@ -10,6 +10,7 @@ import 'services/device_mode_service.dart';
 import 'services/incoming_link_service.dart';
 import 'services/log_service.dart';
 import 'services/proxy_client.dart';
+import 'services/thumbnail_http_client.dart';
 import 'services/youtube_link_parser.dart';
 import 'ui/app_theme.dart';
 import 'ui/channel_screen.dart';
@@ -28,6 +29,7 @@ Future<void> main() async {
     detectIsTv(),
     proxyClient.loadSavedBaseUrl(),
     settingsService.load(),
+    ThumbnailHttpClient.instance.initialize(),
   ]);
   final isTv = startupResults[0] as bool;
   LogService.instance.log(

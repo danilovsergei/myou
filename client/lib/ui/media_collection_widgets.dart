@@ -5,6 +5,7 @@ import '../services/video_share_service.dart';
 import '../services/watch_progress_store.dart';
 import 'app_theme.dart';
 import 'feed_chrome_widgets.dart';
+import 'resilient_network_image.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 
@@ -187,12 +188,12 @@ class ChannelAvatar extends StatelessWidget {
         width: size,
         height: size,
         child: imageUrl.isNotEmpty
-            ? Image.network(
-                imageUrl,
+            ? ResilientNetworkImage(
+                url: imageUrl,
                 width: size,
                 height: size,
                 fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _fallback(),
+                fallbackBuilder: (_) => _fallback(),
               )
             : _fallback(),
       ),

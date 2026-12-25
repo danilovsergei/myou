@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:myou_protocol/myou_protocol.dart';
 import 'feed_formatters.dart';
 import 'app_theme.dart';
+import 'resilient_network_image.dart';
 
 /// YouTube-style red watch-progress bar pinned along the bottom edge of a thumbnail.
 class VideoWatchProgressBar extends StatelessWidget {
@@ -81,10 +82,11 @@ class VideoThumbnailCard extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 if (video.thumbnailUrl.isNotEmpty)
-                  Image.network(
-                    video.thumbnailUrl,
+                  ResilientNetworkImage(
+                    url: video.thumbnailUrl,
+                    fallbackUrl: youtubeFallbackThumbnailUrl(video.thumbnailUrl, videoId: video.id),
                     fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => _thumbnailFallback(),
+                    fallbackBuilder: (_) => _thumbnailFallback(),
                   )
                 else
                   _thumbnailFallback(),

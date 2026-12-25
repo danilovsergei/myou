@@ -22,6 +22,7 @@ dependencies:
     path: ../packages/myou_protocol
   native_surface_view:
     path: packages/native_surface_view
+  cronet_http: ^1.10.3
 
 dev_dependencies:
   flutter_test:

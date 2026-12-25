@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:myou_protocol/myou_protocol.dart';
 import '../services/app_settings_service.dart';
 import '../ui/app_theme.dart';
+import '../ui/resilient_network_image.dart';
 import '../ui/tv_focusable.dart';
 import '../ui/video_chapters_widgets.dart';
 import 'android_playback_pipeline.dart';
@@ -23,12 +24,13 @@ class PlayerLoadingCover extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           if (thumbnailUrl.isNotEmpty)
-            Image.network(
-              thumbnailUrl,
+            ResilientNetworkImage(
+              url: thumbnailUrl,
               key: const Key('player_loading_thumbnail'),
               fit: BoxFit.cover,
               gaplessPlayback: true,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              fallbackUrl: youtubeFallbackThumbnailUrl(thumbnailUrl),
+              fallbackBuilder: (_) => const SizedBox.shrink(),
             ),
           Container(color: Colors.black.withValues(alpha: 0.45)),
           const Center(child: CircularProgressIndicator(color: AppColors.brandRed)),

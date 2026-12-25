@@ -5,6 +5,7 @@ import 'feed_formatters.dart';
 import 'tv_focusable.dart';
 import 'video_thumbnail_card.dart';
 import 'app_theme.dart';
+import 'resilient_network_image.dart';
 
 /// Shared thumbnail with bottom-right duration or LIVE badge for related video cards.
 class _RelatedThumbnail extends StatelessWidget {
@@ -24,10 +25,11 @@ class _RelatedThumbnail extends StatelessWidget {
           children: [
             Container(color: AppColors.surfaceElevated),
             if (video.thumbnailUrl.isNotEmpty)
-              Image.network(
-                video.thumbnailUrl,
+              ResilientNetworkImage(
+                url: video.thumbnailUrl,
+                fallbackUrl: youtubeFallbackThumbnailUrl(video.thumbnailUrl, videoId: video.id),
                 fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => const Center(
+                fallbackBuilder: (_) => const Center(
                   child: Icon(Icons.play_arrow_rounded, color: Colors.white30, size: 28),
                 ),
               )

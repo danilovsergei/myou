@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:myou_protocol/myou_protocol.dart';
 import '../services/video_share_service.dart';
 import 'app_theme.dart';
+import 'resilient_network_image.dart';
 import 'tv_focusable.dart';
 
 class FeedPlaylistsTab extends StatelessWidget {
@@ -161,10 +162,11 @@ class FeedPlaylistsTab extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         if (playlist.thumbnailUrl.isNotEmpty)
-          Image.network(
-            playlist.thumbnailUrl,
+          ResilientNetworkImage(
+            url: playlist.thumbnailUrl,
+            fallbackUrl: youtubeFallbackThumbnailUrl(playlist.thumbnailUrl),
             fit: BoxFit.cover,
-            errorBuilder: (_, _, _) => _playlistFallbackBox(),
+            fallbackBuilder: (_) => _playlistFallbackBox(),
           )
         else
           _playlistFallbackBox(),
