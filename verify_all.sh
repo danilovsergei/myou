@@ -4,6 +4,15 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
+if ! command -v dart >/dev/null 2>&1 || ! command -v flutter >/dev/null 2>&1; then
+  for sdk_bin in "${FLUTTER_ROOT:+$FLUTTER_ROOT/bin}" "${HOME:+$HOME/Build/flutter/bin}" "${HOME:+$HOME/flutter/bin}"; do
+    if [[ -n "$sdk_bin" && -x "$sdk_bin/flutter" ]]; then
+      export PATH="$sdk_bin:$PATH"
+      break
+    fi
+  done
+fi
+
 SELECTED_SUITE=""
 RUN_LIVE=false
 while [[ $# -gt 0 ]]; do

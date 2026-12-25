@@ -4,6 +4,15 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+if ! command -v dart >/dev/null 2>&1 || ! command -v flutter >/dev/null 2>&1; then
+  for sdk_bin in "${FLUTTER_ROOT:+$FLUTTER_ROOT/bin}" "${HOME:+$HOME/Build/flutter/bin}" "${HOME:+$HOME/flutter/bin}"; do
+    if [[ -n "$sdk_bin" && -x "$sdk_bin/flutter" ]]; then
+      export PATH="$sdk_bin:$PATH"
+      break
+    fi
+  done
+fi
+
 python3 - "$REPO_ROOT" <<'PYEOF'
 import json
 from pathlib import Path
@@ -61,7 +70,15 @@ for idx, suite in enumerate(suites, start=1):
     except re.error as exc:
         print(f"Error: invalid match regex for suite '{name}': {exc}", file=sys.stderr)
         sys.exit(1)
-    if any(regex.search(path) for path in staged):
+    extra_pattern = suite.get("extra_match")
+    extra_regex = None
+    if extra_pattern:
+        try:
+            extra_regex = re.compile(extra_pattern)
+        except re.error as exc:
+            print(f"Error: invalid extra_match regex for suite '{name}': {exc}", file=sys.stderr)
+            sys.exit(1)
+    if any(regex.search(path) or (extra_regex and extra_regex.search(path)) for path in staged):
         matched.append((name, suite.get("command")))
 
 if not matched:

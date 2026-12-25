@@ -6,7 +6,7 @@ Instructions for running the Dart proxy server (`server/`), building the Android
 
 Requirements on the proxy host:
 
-- Dart SDK `>=3.0.0 <4.0.0` (only needed to compile from source)
+- Dart SDK `>=3.5.0 <4.0.0` (only needed to compile from source)
 - `yt-dlp` (the server prefers `server/bin/yt-dlp`, fetched by `./server/update_ytdlp.sh`) plus `deno` if needed by your `yt-dlp` setup
 - Chrome (or another browser passed to `--browser`) signed into YouTube for authenticated feeds and account actions
 
@@ -52,7 +52,7 @@ Outputs land in `bin/myou-arm64.apk` and `bin/myou-tv.apk`, alongside `.myou-arm
 
 If none of the release signing values (`client/android/key.properties` or `ANDROID_KEYSTORE_*`) are configured, Gradle falls back to debug signing (which affects in-place OTA upgrades if the signing key changes later). Partial signing config or a missing keystore file fails the build with a `GradleException`.
 
-On launch, if `/health` fails for the saved or default proxy URL (`http://192.168.31.49:8090`), Myou broadcasts a UDP discovery ping to port `8091` on the local subnet. Broadcasts do not cross routed VPNs (such as WireGuard), so enter the proxy URL manually in Settings when connecting remotely or on another subnet.
+On launch, if `/health` fails for the saved or default proxy URL (`http://127.0.0.1:8090`), Myou broadcasts a UDP discovery ping to port `8091` on the local subnet. Broadcasts do not cross routed VPNs (such as WireGuard), so enter the proxy URL manually in Settings when connecting remotely or on another subnet.
 
 For opening YouTube links directly (`ACTION_VIEW`, which needs the Android 12+ **Open by default** steps) or via `Share -> Myou` (`ACTION_SEND`, which works without changing defaults), see [client/README.md](client/README.md).
 
@@ -61,8 +61,9 @@ For opening YouTube links directly (`ACTION_VIEW`, which needs the Android 12+ *
 Portable commands using `flutter` and `dart` on `PATH`:
 
 ```bash
+cd packages/myou_protocol && dart test
 cd client && flutter test
 cd server && dart test
 ```
 
-If Flutter/Dart live at `/home/geonix/Build/flutter/bin/`, `./verify_all.sh` runs both suites from `.agents/delivery.json`. Pass `--suite client` or `--suite server` for one suite, or `--live` to also check `http://127.0.0.1:8090/health` after tests pass (override the port with `MYOU_PORT`).
+`./verify_all.sh` runs all three suites (`protocol`, `client`, `server` — format, analyze, and tests) from `.agents/delivery.json` using `flutter`/`dart` on `PATH` (or `FLUTTER_ROOT`). Pass `--suite <name>` for one suite, or `--live` to also check `http://127.0.0.1:8090/health` after tests pass (override the port with `MYOU_PORT`).

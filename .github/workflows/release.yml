@@ -101,6 +101,7 @@ jobs:
         working-directory: client
         run: |
           flutter pub get
+          dart format --output=none --set-exit-if-changed lib packages/native_surface_view/lib test
           flutter analyze --no-fatal-infos
           flutter test
 
@@ -155,11 +156,22 @@ jobs:
 
       - name: Set up Dart
         uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.14.3"
+
+      - name: Install dependencies, format, analyze, and test protocol
+        working-directory: packages/myou_protocol
+        run: |
+          dart pub get
+          dart format --output=none --set-exit-if-changed lib test
+          dart analyze
+          dart test
 
       - name: Install dependencies, analyze, and test server
         working-directory: server
         run: |
           dart pub get
+          dart format --output=none --set-exit-if-changed bin lib test
           dart analyze
           dart test
 

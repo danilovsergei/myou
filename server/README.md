@@ -104,8 +104,8 @@ curl -sS http://127.0.0.1:8090/health
 ./server/start_server.sh
 
 # Server unit tests (including updater, resolver, zipapp import, and systemd installer tests)
-cd server && /home/geonix/Build/flutter/bin/dart test
+cd server && dart test
 
-# Full repo verification (client + server + live /health check on :8090)
+# Full repo verification (protocol + client + server + live /health check on :8090)
 ./verify_all.sh --live
 ```

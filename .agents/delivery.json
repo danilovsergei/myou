@@ -29,7 +29,7 @@
       "name": "myou-proxy-server",
       "source_match": "^(packages/myou_protocol/lib/.*\\.dart|server/(lib|bin)/.*\\.dart)$",
       "artifact_path": "server/bin/myou-proxy-server",
-      "hint": "Run /home/geonix/Build/flutter/bin/dart compile exe server/bin/main.dart -o server/bin/myou-proxy-server.tmp && mv -f server/bin/myou-proxy-server.tmp server/bin/myou-proxy-server && systemctl --user restart myou-proxy"
+      "hint": "Run dart compile exe server/bin/main.dart -o server/bin/myou-proxy-server.tmp && mv -f server/bin/myou-proxy-server.tmp server/bin/myou-proxy-server && systemctl --user restart myou-proxy"
     },
     {
       "name": "ota-phone-apk",
@@ -48,17 +48,19 @@
     {
       "name": "protocol",
       "match": "^packages/myou_protocol/",
-      "command": "cd packages/myou_protocol && /home/geonix/Build/flutter/bin/dart test"
+      "command": "export PATH=\"${FLUTTER_ROOT:+$FLUTTER_ROOT/bin:}$PATH\" && cd packages/myou_protocol && dart format --output=none --set-exit-if-changed lib test && dart analyze && dart test"
     },
     {
       "name": "client",
       "match": "^client/",
-      "command": "cd client && /home/geonix/Build/flutter/bin/flutter test"
+      "extra_match": "^packages/myou_protocol/(lib/|pubspec\\.yaml)",
+      "command": "export PATH=\"${FLUTTER_ROOT:+$FLUTTER_ROOT/bin:}$PATH\" && cd client && dart format --output=none --set-exit-if-changed lib packages/native_surface_view/lib test && flutter analyze --no-fatal-infos && flutter test"
     },
     {
       "name": "server",
       "match": "^server/",
-      "command": "cd server && /home/geonix/Build/flutter/bin/dart test"
+      "extra_match": "^packages/myou_protocol/(lib/|pubspec\\.yaml)",
+      "command": "export PATH=\"${FLUTTER_ROOT:+$FLUTTER_ROOT/bin:}$PATH\" && cd server && dart format --output=none --set-exit-if-changed bin lib test && dart analyze && dart test"
     }
   ]
 }

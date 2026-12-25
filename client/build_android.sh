@@ -4,9 +4,24 @@ set -euo pipefail
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$DIR"
 
-FLUTTER_BIN="flutter"
-if [ -x "/home/geonix/Build/flutter/bin/flutter" ]; then
-    FLUTTER_BIN="/home/geonix/Build/flutter/bin/flutter"
+if [ -n "${FLUTTER_BIN:-}" ] && [ ! -x "$FLUTTER_BIN" ]; then
+    FLUTTER_BIN="$(command -v "$FLUTTER_BIN" 2>/dev/null || true)"
+fi
+if [ -z "${FLUTTER_BIN:-}" ]; then
+    if command -v flutter >/dev/null 2>&1; then
+        FLUTTER_BIN="$(command -v flutter)"
+    else
+        for candidate in "${FLUTTER_ROOT:+$FLUTTER_ROOT/bin/flutter}" "${HOME:+$HOME/Build/flutter/bin/flutter}" "${HOME:+$HOME/flutter/bin/flutter}"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+                FLUTTER_BIN="$candidate"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "${FLUTTER_BIN:-}" ] || [ ! -x "$FLUTTER_BIN" ]; then
+    echo "Error: flutter binary not found. Add flutter to PATH, set FLUTTER_BIN, or set FLUTTER_ROOT." >&2
+    exit 1
 fi
 
 ROOT_DIR="$(dirname "$DIR")"

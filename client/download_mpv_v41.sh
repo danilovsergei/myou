@@ -3,17 +3,9 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JNI_DIR="$DIR/android/app/src/main/jniLibs"
-REF_JNI="/home/geonix/Build/wtt-youtube-organizer/frontend/android/app/src/main/jniLibs"
 
 if [ -f "$JNI_DIR/arm64-v8a/libmpv.so" ] && [ -f "$JNI_DIR/armeabi-v7a/libmpv.so" ]; then
     echo "MPV v0.41 native libraries already present in $JNI_DIR"
-    exit 0
-fi
-
-if [ -d "$REF_JNI/arm64-v8a" ] && [ -f "$REF_JNI/arm64-v8a/libmpv.so" ]; then
-    echo "Copying patched MPV v0.41 native libraries from $REF_JNI..."
-    mkdir -p "$JNI_DIR"
-    cp -a "$REF_JNI/." "$JNI_DIR/"
     exit 0
 fi
 
@@ -50,6 +42,12 @@ for abi in abis:
             with open(out_path, 'wb') as f:
                 f.write(zh.read(name))
 
+# Binary patches for mpv-android release 2026-09-17:
+# Fixes video getting stuck/frozen during playback on the XGIMI Horizon projector.
+# We originally hit this while working on wtt-youtube-organizer; patching the
+# prebuilt libmpv.so binaries in-place across all three ABIs was faster than
+# rebuilding libmpv from source. These offsets are specific to the pinned
+# 2026-09-17 release and must be re-verified if upgraded.
 with open(os.path.join(target_dir, "armeabi-v7a/libmpv.so"), "r+b") as f:
     f.seek(0x318998)
     f.write(bytes.fromhex("2000a0e3"))
